@@ -1,0 +1,15 @@
+# Python packages for the reference comparison test (tests/compare_reference.py).
+# Install into ./.venv with:
+#   py -3.12 -m venv .venv
+#   .venv\Scripts\python -m pip install -r tests/requirements.txt
+#
+# The CUDA 12.6 build of PyTorch is used because it still supports older
+# NVIDIA GPUs (e.g. GTX 10-series, compute capability 6.1); the CUDA 12.8+
+# builds dropped them. It also runs fine on machines without a GPU, falling
+# back to the CPU. On macOS, pip uses the regular PyPI build instead.
+--extra-index-url https://download.pytorch.org/whl/cu126
+torch==2.14.1
+torchvision==0.29.1
+cvvdp==0.5.7
+numpy
+pillow

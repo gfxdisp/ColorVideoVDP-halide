@@ -7,12 +7,12 @@ namespace {
 class CvvdpGenerator : public Halide::Generator<CvvdpGenerator> {
 public:
     Input<Buffer<float, 3>> test{"test"};
-    Input<Buffer<float, 3>> reference{"reference"};
+    Input<Buffer<float, 3>> ref{"ref"};
     Output<Buffer<float, 3>> output{"output"};
 
     void generate() {
         Var x("x"), y("y"), c("c");
-        output(x, y, c) = abs(test(x, y, c) - reference(x, y, c));
+        output(x, y, c) = abs(test(x, y, c) - ref(x, y, c));
     }
 
     void schedule() {
