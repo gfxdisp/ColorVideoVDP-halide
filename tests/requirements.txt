@@ -13,3 +13,4 @@ torchvision==0.29.1
 cvvdp==0.5.7
 numpy
 pillow
+av

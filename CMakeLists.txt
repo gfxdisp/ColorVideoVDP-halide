@@ -10,21 +10,55 @@ find_package(Halide 21 REQUIRED)
 # enables formats whose CMake targets exist.
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
+# FFmpeg (libavformat/libavcodec/libavutil) for video input, from vcpkg.
+find_package(FFMPEG REQUIRED)
 
-# ---- Build-time: generator -> static library + header ----------------------
-# The generator links libHalide and runs during the build, emitting
-# cvvdp_pipeline.lib/.h for Halide_TARGET (default: this machine's CPU).
+# ---- Version parameters: data/cvvdp_versions.json -> cvvdp_versions.h -------
+include(cmake/generate_versions.cmake)
+cvvdp_generate_versions("${CMAKE_SOURCE_DIR}/data/cvvdp_versions.json"
+                        "${CMAKE_BINARY_DIR}/generated/cvvdp_versions.h")
+
+# ---- Display models: data/display_models.json + color_spaces.json -----------
+include(cmake/generate_displays.cmake)
+cvvdp_generate_displays("${CMAKE_SOURCE_DIR}/data/display_models.json"
+                        "${CMAKE_SOURCE_DIR}/data/color_spaces.json"
+                        "${CMAKE_BINARY_DIR}/generated/display_models.h")
+
+# ---- Build-time: generator -> static libraries + headers -------------------
+# The generator links libHalide and runs during the build, emitting one
+# library + header per pipeline, compiled for Halide_TARGET (default: this
+# machine's CPU).
 add_halide_generator(cvvdp.generator SOURCES src/generators/cvvdp_generator.cpp)
 # The Halide install is Release-only, so the generator always uses the Release
 # C++ runtime; otherwise Debug builds fail to link it.
 set_target_properties(cvvdp.generator PROPERTIES MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
-add_halide_library(cvvdp_pipeline FROM cvvdp.generator GENERATOR cvvdp)
+target_include_directories(cvvdp.generator PRIVATE src)  # display_model.h
+
+# One Halide runtime shared by all the pipelines.
+add_halide_runtime(cvvdp_runtime TARGETS host)
+
+# cvvdp_pad (padding frames), cvvdp_frame (video frames) and cvvdp_image,
+# each for 8-bit (_u8) and 16-bit (_u16) input samples.
+set(cvvdp_pipelines "")
+foreach (pipeline IN ITEMS pad frame image)
+  foreach (bits IN ITEMS u8 u16)
+    add_halide_library(cvvdp_${pipeline}_${bits} FROM cvvdp.generator
+                       GENERATOR cvvdp_${pipeline}_${bits}
+                       USE_RUNTIME cvvdp_runtime)
+    list(APPEND cvvdp_pipelines cvvdp_${pipeline}_${bits})
+  endforeach ()
+endforeach ()
 
 # ---- Run-time: the application ---------------------------------------------
 # No Halide::Halide here: the app only needs the generated pipeline and its
 # runtime, not the large LLVM-based Halide.dll.
-add_executable(cvvdp_halide src/main.cpp)
-target_link_libraries(cvvdp_halide PRIVATE cvvdp_pipeline Halide::ImageIO Halide::Tools)
+add_executable(cvvdp_halide src/main.cpp src/video_reader.cpp src/display_model.cpp)
+target_link_libraries(cvvdp_halide PRIVATE ${cvvdp_pipelines} cvvdp_runtime
+                      Halide::ImageIO Halide::Tools)
+target_include_directories(cvvdp_halide PRIVATE "${CMAKE_BINARY_DIR}/generated"
+                           ${FFMPEG_INCLUDE_DIRS})
+target_link_directories(cvvdp_halide PRIVATE ${FFMPEG_LIBRARY_DIRS})
+target_link_libraries(cvvdp_halide PRIVATE ${FFMPEG_LIBRARIES})
 
 if (MSVC)
   target_compile_options(cvvdp_halide PRIVATE /W4 /permissive-)
@@ -34,6 +68,15 @@ endif ()
 
 # ---- Tests (run with: ctest --preset release) --------------------------------
 enable_testing()
+
+# Developer tool: runs stages 1-3 on a video's first frame and saves the
+# result, for tests/compare_colour.py.
+add_executable(dump_colour tests/dump_colour.cpp src/video_reader.cpp src/display_model.cpp)
+target_include_directories(dump_colour PRIVATE src "${CMAKE_BINARY_DIR}/generated"
+                           ${FFMPEG_INCLUDE_DIRS})
+target_link_directories(dump_colour PRIVATE ${FFMPEG_LIBRARY_DIRS})
+target_link_libraries(dump_colour PRIVATE cvvdp_pad_u8 cvvdp_pad_u16 cvvdp_runtime
+                      ${FFMPEG_LIBRARIES})
 
 add_test(NAME missing_ref_is_an_error COMMAND cvvdp_halide --test images/parrot.jpg
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -55,6 +98,11 @@ if (EXISTS "${CVVDP_TEST_PYTHON}")
                    $<TARGET_FILE:cvvdp_halide>
                    --work-dir "${CMAKE_BINARY_DIR}/test_cases"
                    ${force_cpu_arg}
+           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  # Stages 1-3 (input -> display model -> A, RG, YV) against the official code.
+  add_test(NAME colour_transform_matches_pytorch
+           COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_colour.py $<TARGET_FILE:dump_colour>
+                   --work-dir "${CMAKE_BINARY_DIR}/colour_cases"
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 else ()
   message(STATUS "No Python at CVVDP_TEST_PYTHON; skipping the PyTorch reference test")
