@@ -76,13 +76,11 @@ def make_clips(source, work_dir):
     return paths
 
 
-def official_dkl(path, display):
-    """Decodes the first frame with PyAV and runs the official conversion."""
-    with av.open(str(path)) as container:
-        stream = container.streams.video[0]
-        colorspace = stream.codec_context.colorspace
-        frame = next(container.decode(video=0))
-
+def official_rgb(frame, colorspace):
+    """Converts one PyAV-decoded YUV frame to display-encoded RGB with the
+    official code (video_reader_yuv_pytorch.unpack). `colorspace` is the
+    stream's colour space (codec_context.colorspace). Returns the H x W x 3
+    float32 tensor and the official reader object (for its settings)."""
     pix_fmt = frame.format.name                      # e.g. yuv420p10le
     bit_depth = 8 if "p1" not in pix_fmt else int(pix_fmt.split("p")[-1][:2])
     dtype = np.uint8 if bit_depth == 8 else np.uint16
@@ -110,11 +108,20 @@ def official_dkl(path, display):
     reader.uv_pixels = uv_w * uv_h
     reader.uv_shape = (uv_h, uv_w)
 
-    rgb = reader.unpack(flat, torch.device("cpu"))       # H x W x 3, display-encoded
+    return reader.unpack(flat, torch.device("cpu")), reader
+
+
+def official_dkl(path, display):
+    """Decodes the first frame with PyAV and runs the official conversion."""
+    with av.open(str(path)) as container:
+        colorspace = container.streams.video[0].codec_context.colorspace
+        frame = next(container.decode(video=0))
+
+    rgb, reader = official_rgb(frame, colorspace)        # H x W x 3, display-encoded
     rgb = rgb.permute(2, 0, 1)[None, :, None, :, :]      # B C F H W
     dm = pycvvdp.vvdp_display_photometry.load(display, [])
     dkl = dm.source_2_target_colorspace(rgb, "DKLd65")   # 1 x 3 x 1 x H x W
-    expected_read = (f"{frame.width} {frame.height} {bit_depth} "
+    expected_read = (f"{frame.width} {frame.height} {reader.bit_depth} "
                      f"{0 if reader.chroma_ss == '444' else 1}{1 if reader.chroma_ss == '420' else 0} "
                      f"{reader.color_space.replace('nc', '')}")
     return dkl[0, :, 0].numpy(), expected_read

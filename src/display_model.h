@@ -10,17 +10,10 @@
 #include <optional>
 #include <string>
 
-namespace cvvdp {
+#include "HalideBuffer.h"
+#include "eotf.h"
 
-// Transfer function from display-encoded values V (0..1) to relative linear
-// light (0..1). The numbers are passed to the Halide pipelines as an int.
-enum class Eotf : int {
-    Srgb = 0,
-    Pq = 1,      // absolute: V maps directly to cd/m^2 (HDR)
-    Hlg = 2,     // includes the HLG system gamma (HDR)
-    Linear = 3,  // values are already linear
-    Gamma = 4,   // V^gamma
-};
+namespace cvvdp {
 
 // One display model, as listed in data/display_models.json.
 struct DisplayModel {
@@ -32,11 +25,18 @@ struct DisplayModel {
     Eotf eotf;
     double gamma;          // for Eotf::Gamma only
     double rgb2xyz[3][3];  // the colour space's primaries
+    // Geometry, for the pixels per degree.
+    int resolution[2];       // width, height in pixels
+    double distance_m;       // viewing distance
+    double diagonal_inches;  // screen diagonal; 0 if given by fov_diagonal
+    double fov_diagonal;     // diagonal field of view in degrees; 0 if not given
 };
 
 // What the Halide pipelines need to apply a display model: the values in
-// Eq. 1 and the RGB -> A, RG, YV matrix.
+// Eq. 1 and the RGB -> A, RG, YV matrix. Also the display's pixels per
+// degree, which main uses to choose the spatial frequency bands.
 struct DisplayParams {
+    double ppd;  // pixels per visual degree at the centre of the screen
     Eotf eotf;
     float y_peak;
     float y_black;     // y_peak / contrast
@@ -48,6 +48,10 @@ struct DisplayParams {
 // Looks up a display by name (from kDisplayModels) and computes its
 // DisplayParams. Returns nullopt if there is no such display.
 std::optional<DisplayParams> display_params(const std::string &name);
+
+// The 3x3 RGB -> A, RG, YV matrix as a Halide buffer indexed (column, row),
+// which is how the pipelines read it.
+Halide::Runtime::Buffer<float, 2> rgb2dkl_buffer(const DisplayParams &params);
 
 // Prints the names of all known displays, separated by spaces.
 void print_display_names();

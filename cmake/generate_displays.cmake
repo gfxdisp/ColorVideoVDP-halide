@@ -6,7 +6,8 @@
 #
 # Missing keys get the official defaults (pycvvdp/display_model.py):
 # colorspace "sRGB", contrast max_luminance/min_luminance or else 500,
-# E_ambient 0, k_refl 0.005.
+# E_ambient 0, k_refl 0.005, viewing distance 3 m for displays given by
+# fov_diagonal. diagonal_inches and fov_diagonal are 0 when not given.
 
 # Reads `key` of `object_json` into `out_var`, or `default` if it's missing.
 function(_cvvdp_json_or_default out_var object_json key default)
@@ -32,7 +33,7 @@ function(cvvdp_generate_displays displays_file colorspaces_file out_header)
 
     # Keys the official supports but no official display uses; refuse them
     # rather than silently ignoring them.
-    foreach (unsupported IN ITEMS exposure EOTF)
+    foreach (unsupported IN ITEMS exposure EOTF pixels_per_degree)
       string(JSON ignored ERROR_VARIABLE missing GET "${model}" ${unsupported})
       if (NOT missing)
         message(FATAL_ERROR "${displays_file}: display '${name}' sets '${unsupported}', "
@@ -93,6 +94,35 @@ function(cvvdp_generate_displays displays_file colorspaces_file out_header)
     endforeach ()
     list(JOIN rows ", " rows)
 
+    # Geometry, read as the official display_model.py does. Lengths in inches
+    # are converted to metres in the generated C++ (CMake has no float maths).
+    string(JSON width GET "${model}" resolution 0)
+    string(JSON height GET "${model}" resolution 1)
+    _cvvdp_json_or_default(fov_diagonal "${model}" fov_diagonal 0)
+    string(JSON distance ERROR_VARIABLE missing GET "${model}" viewing_distance_meters)
+    if (missing)
+      string(JSON distance ERROR_VARIABLE missing GET "${model}" viewing_distance_inches)
+      if (NOT missing)
+        set(distance "${distance} * 0.0254")
+      elseif (NOT fov_diagonal STREQUAL "0")
+        set(distance 3)  # the official default for headsets given by field of view
+      else ()
+        message(FATAL_ERROR "${displays_file}: display '${name}' has no viewing distance")
+      endif ()
+    endif ()
+    string(JSON diagonal ERROR_VARIABLE missing GET "${model}" diagonal_size_inches)
+    if (missing)
+      string(JSON diagonal ERROR_VARIABLE missing GET "${model}" diagonal_size_meters)
+      if (NOT missing)
+        set(diagonal "${diagonal} / 0.0254")
+      elseif (fov_diagonal STREQUAL "0")
+        message(FATAL_ERROR "${displays_file}: display '${name}' needs diagonal_size_inches "
+                            "or fov_diagonal")
+      else ()
+        set(diagonal 0)
+      endif ()
+    endif ()
+
     string(APPEND body "    {\n"
                        "        /* name */ \"${name}\",\n"
                        "        /* y_peak */ ${y_peak},\n"
@@ -102,6 +132,10 @@ function(cvvdp_generate_displays displays_file colorspaces_file out_header)
                        "        /* eotf (${colorspace}) */ ${eotf},\n"
                        "        /* gamma */ ${gamma},\n"
                        "        /* rgb2xyz */ {${rows}},\n"
+                       "        /* resolution */ {${width}, ${height}},\n"
+                       "        /* distance_m */ ${distance},\n"
+                       "        /* diagonal_inches */ ${diagonal},\n"
+                       "        /* fov_diagonal */ ${fov_diagonal},\n"
                        "    },\n")
   endforeach ()
 

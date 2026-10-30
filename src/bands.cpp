@@ -1,0 +1,54 @@
+#include "bands.h"
+
+#include <algorithm>
+#include <cmath>
+
+#include "cvvdp_params.h"
+
+namespace cvvdp {
+
+namespace {
+
+// The peak frequency of band b, in cycles/degree: band 0 at ppd/2 (the
+// highest frequency the pixels can show), band b >= 1 at 0.3228 * ppd/2 /
+// 2^(b-1), halving each level.
+double band_frequency(int b, double ppd) {
+    if (b == 0) {
+        return 0.5 * ppd;
+    }
+    return 0.3228 * 0.5 * ppd / static_cast<double>(1 << (b - 1));
+}
+
+}  // namespace
+
+std::vector<double> band_frequencies(int width, int height, double ppd,
+                                     int bands_below_min_freq) {
+    // The first band at or below kMinFrequency (the official "invalid_bands"
+    // search). Any band from kMaxBands on would be cut off by the cap anyway.
+    int first_low_band = 0;
+    while (first_low_band < kMaxBands && band_frequency(first_low_band, ppd) > kMinFrequency) {
+        first_low_band++;
+    }
+    // The bands above kMinFrequency, plus bands_below_min_freq more:
+    //   0.5.6: 2 (the official keeps the first low band and the baseband below it)
+    //   0.6.0: 0 (it stops just before the first low band)
+    const int bands_for_ppd = first_low_band + bands_below_min_freq;
+    // The image can be halved floor(log2(min(width, height))) - 1 times
+    // (official max_levels), giving that many bands plus the baseband.
+    const int bands_for_resolution =
+        static_cast<int>(std::floor(std::log2(std::min(width, height))));
+    const int band_count = std::max(0, std::min({bands_for_ppd, bands_for_resolution, kMaxBands}));
+
+    // The 0.6.0 code also refuses a pyramid that is only a baseband.
+    if (bands_below_min_freq == 0 && band_count < 2) {
+        return {};
+    }
+
+    std::vector<double> frequencies(band_count);
+    for (int b = 0; b < band_count; b++) {
+        frequencies[b] = band_frequency(b, ppd);
+    }
+    return frequencies;
+}
+
+}  // namespace cvvdp

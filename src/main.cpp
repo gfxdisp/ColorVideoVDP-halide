@@ -15,9 +15,9 @@
 //      padding frames (only written into the ring buffers), then the real
 //      frames, each of which returns a quality value Q.
 //   4. It pools the per-frame Q values into the final JOD score.
-// The Halide pipelines (src/generators/cvvdp_generator.cpp) so far only do
-// stages 1-3 (input -> display model -> A, RG, YV); Q and the pooling are not
-// written yet.
+// The Halide pipelines (src/generators/cvvdp_generator.cpp) so far do stages
+// 1-4 (input -> display model -> A, RG, YV -> temporal filtering); Q and the
+// pooling are not written yet.
 
 #include <algorithm>
 #include <cctype>
@@ -32,6 +32,7 @@
 #include <vector>
 
 #include "HalideBuffer.h"
+#include "bands.h"
 #include "cvvdp_frame_u16.h"
 #include "cvvdp_frame_u8.h"
 #include "cvvdp_image_u16.h"
@@ -42,6 +43,7 @@
 #include "cvvdp_versions.h"
 #include "display_model.h"
 #include "halide_image_io.h"
+#include "temporal.h"
 #include "video_reader.h"
 
 namespace {
@@ -150,75 +152,24 @@ bool is_image_path(const std::string &path) {
     return ext == "png" || ext == "jpg" || ext == "jpeg";
 }
 
-// ---- Buffers -----------------------------------------------------------------
-
-// The last fl colour-transformed frames of test and reference, as
-// (x, y, channel, slot) with 3 channels (ColorVideoVDP's colour-opponent
-// space). Slots are used round-robin: each new frame overwrites the oldest.
-struct RingBuffers {
-    Halide::Runtime::Buffer<float, 4> test;
-    Halide::Runtime::Buffer<float, 4> ref;
-    int length = 0;     // fl
-    int next_slot = 0;  // where the next frame goes
-
-    RingBuffers(int width, int height, int filter_length)
-        : test(width, height, 3, filter_length),
-          ref(width, height, 3, filter_length),
-          length(filter_length) {}
-
-    // Returns the slot for the next frame and moves on to the one after.
-    int take_slot() {
-        const int slot = next_slot;
-        next_slot = (next_slot + 1) % length;
-        return slot;
+// Chooses the spatial frequency bands for a width x height input (stage 5)
+// and prints them. Returns nullopt (after printing why) if the input is too
+// small. The count depends on the version (see band_frequencies()).
+std::optional<std::vector<double>> choose_bands(int width, int height, double ppd,
+                                                const cvvdp::VersionParams &version) {
+    std::vector<double> frequencies =
+        cvvdp::band_frequencies(width, height, ppd, version.bands_below_min_freq);
+    if (frequencies.empty()) {
+        std::fprintf(stderr, "error: %dx%d is too small to compare\n", width, height);
+        return std::nullopt;
     }
-
-    double megabytes() const {
-        return 2.0 * static_cast<double>(test.size_in_bytes()) / (1024.0 * 1024.0);
+    std::printf("Spatial bands: %zu at %.4g pixels/degree; peaks (cycles/degree):",
+                frequencies.size(), ppd);
+    for (double frequency : frequencies) {
+        std::printf(" %.4g", frequency);
     }
-};
-
-// fl = 2*ceil(0.125*fps) + 1, i.e. about 0.25 s of video, always odd.
-// Same as the official: int(ceil(0.250 * fps / 2) * 2) + 1.
-int temporal_filter_length(double fps) {
-    return 2 * static_cast<int>(std::ceil(0.125 * fps)) + 1;
-}
-
-// The display's 3x3 RGB -> A, RG, YV matrix as a Halide buffer indexed
-// (column, row), which is how the pipelines read it.
-Halide::Runtime::Buffer<float, 2> matrix_buffer(const float matrix[3][3]) {
-    Halide::Runtime::Buffer<float, 2> buffer(3, 3);
-    for (int row = 0; row < 3; row++) {
-        for (int col = 0; col < 3; col++) {
-            buffer(col, row) = matrix[row][col];
-        }
-    }
-    return buffer;
-}
-
-// ---- Padding -------------------------------------------------------------------
-
-// Python's % (result has the sign of the divisor, so never negative here).
-// C++'s % keeps the sign of the dividend, e.g. -3 % 2 == -1 instead of 1.
-int python_mod(int a, int b) {
-    return ((a % b) + b) % b;
-}
-
-// Which real frame stands in for padding frame `frame_index` (negative:
-// -1 is the frame just before frame 0) with symmetric padding. A port of the
-// official _get_symmetric_frame_index: frame -k is frame k, and if the video
-// has fewer frames than needed it bounces back and forth (0,1,2,1,0,1,...).
-int symmetric_frame_index(int frame_index, int frame_count) {
-    if (frame_count == 1) {
-        return 0;  // only one frame to mirror (the official divides by zero here)
-    }
-    const int period = frame_count - 1;
-    const int distance = std::abs(frame_index) - 1;
-    const bool is_even = (distance / period) % 2 == 0;
-    if (is_even) {
-        return distance % period + 1;
-    }
-    return python_mod(frame_index, period);
+    std::printf("\n");
+    return frequencies;
 }
 
 // ---- Images ----------------------------------------------------------------------
@@ -261,12 +212,17 @@ std::optional<std::vector<float>> run_images(const Options &options) {
     const bool is_16_bit = test->type() == halide_type_of<uint16_t>();
     decltype(&cvvdp_image_u8) image_pipeline = is_16_bit ? cvvdp_image_u16 : cvvdp_image_u8;
     std::printf("Images: %dx%d, %d-bit\n", test->width(), test->height(), is_16_bit ? 16 : 8);
+    const std::optional<std::vector<double>> bands =
+        choose_bands(test->width(), test->height(), options.display_params.ppd, *options.version);
+    if (!bands) {
+        return std::nullopt;
+    }
 
     // The pipeline always outputs a heatmap; --heatmap only decides whether
     // it's saved.
     Halide::Runtime::Buffer<float, 2> heatmap(test->width(), test->height());
     Halide::Runtime::Buffer<float, 0> q = Halide::Runtime::Buffer<float, 0>::make_scalar();
-    Halide::Runtime::Buffer<float, 2> rgb2dkl = matrix_buffer(options.display_params.rgb2dkl);
+    Halide::Runtime::Buffer<float, 2> rgb2dkl = cvvdp::rgb2dkl_buffer(options.display_params);
     const cvvdp::DisplayParams &dm = options.display_params;
     const int err = image_pipeline(*test, *ref, static_cast<int>(dm.eotf), dm.y_peak, dm.y_black,
                                    dm.y_refl, dm.gamma, rgb2dkl, q, heatmap);
@@ -318,11 +274,13 @@ struct VideoPipelines {
     decltype(&cvvdp_pad_u8) pad;
     decltype(&cvvdp_frame_u8) frame;
     int bit_depth;
-    int chroma_shift_x;  // 1 if U/V are half width (4:2:0, 4:2:2)
-    int chroma_shift_y;  // 1 if U/V are half height (4:2:0)
+    bool chroma_subsampling_x;  // U/V are half width (4:2:0, 4:2:2)
+    bool chroma_subsampling_y;  // U/V are half height (4:2:0)
     bool bt2020;
     cvvdp::DisplayParams display;
     Halide::Runtime::Buffer<float, 2> rgb2dkl;
+    Halide::Runtime::Buffer<float, 2> temporal_filters;  // (fl, 4), from the fps
+    int band_count;  // spatial frequency bands, from choose_bands()
 };
 
 VideoPipelines make_video_pipelines(const VideoReader &reader, const cvvdp::DisplayParams &display) {
@@ -331,25 +289,27 @@ VideoPipelines make_video_pipelines(const VideoReader &reader, const cvvdp::Disp
     p.pad = is_16_bit ? cvvdp_pad_u16 : cvvdp_pad_u8;
     p.frame = is_16_bit ? cvvdp_frame_u16 : cvvdp_frame_u8;
     p.bit_depth = reader.bit_depth();
-    p.chroma_shift_x = reader.chroma_subsampling() == ChromaSubsampling::Yuv444 ? 0 : 1;
-    p.chroma_shift_y = reader.chroma_subsampling() == ChromaSubsampling::Yuv420 ? 1 : 0;
+    p.chroma_subsampling_x = reader.chroma_subsampling() != ChromaSubsampling::Yuv444;
+    p.chroma_subsampling_y = reader.chroma_subsampling() == ChromaSubsampling::Yuv420;
     p.bt2020 = reader.color_matrix() == ColorMatrix::Bt2020;
     p.display = display;
-    p.rgb2dkl = matrix_buffer(display.rgb2dkl);
+    p.rgb2dkl = cvvdp::rgb2dkl_buffer(display);
+    p.temporal_filters = cvvdp::temporal_filters(reader.frames_per_second());
+    p.band_count = 0;  // set by run_videos once the bands are chosen
     return p;
 }
 
-// A padding frame: colour-transforms the pair into ring slot `slot` (the
-// output buffers are one-slot crops of the rings, so Halide writes straight
-// into them). Returns false on error.
-bool run_pad(VideoPipelines &p, FramePair &pair, RingBuffers &rings, int slot) {
-    Halide::Runtime::Buffer<float, 4> test_slot = rings.test.cropped(3, slot, 1);
-    Halide::Runtime::Buffer<float, 4> ref_slot = rings.ref.cropped(3, slot, 1);
+// A padding frame: colour-transforms the pair into ring slot `slot`. The
+// output buffers are slices of the rings (one slot each, as a 3D view with no
+// copy), so Halide writes straight into them. Returns false on error.
+bool run_pad(VideoPipelines &p, FramePair &pair, cvvdp::RingBuffers &rings, int slot) {
+    Halide::Runtime::Buffer<float, 3> test_ring_write_slot = rings.test.sliced(3, slot);
+    Halide::Runtime::Buffer<float, 3> ref_ring_write_slot = rings.ref.sliced(3, slot);
     const cvvdp::DisplayParams &dm = p.display;
     const int err = p.pad(pair.test.y, pair.test.u, pair.test.v, pair.ref.y, pair.ref.u, pair.ref.v,
-                          p.bit_depth, p.chroma_shift_x, p.chroma_shift_y, p.bt2020,
+                          p.bit_depth, p.chroma_subsampling_x, p.chroma_subsampling_y, p.bt2020,
                           static_cast<int>(dm.eotf), dm.y_peak, dm.y_black, dm.y_refl, dm.gamma,
-                          p.rgb2dkl, test_slot, ref_slot);
+                          p.rgb2dkl, test_ring_write_slot, ref_ring_write_slot);
     if (err != 0) {
         std::fprintf(stderr, "error: the padding pipeline failed (%d)\n", err);
         return false;
@@ -361,17 +321,18 @@ bool run_pad(VideoPipelines &p, FramePair &pair, RingBuffers &rings, int slot) {
 // slots, and returns the frame's Q (nullopt on error). The whole rings are
 // passed as inputs and only the write slot as outputs; the pipeline never
 // reads the write slot, so reads and writes don't touch the same memory.
-std::optional<float> run_frame(VideoPipelines &p, FramePair &pair, RingBuffers &rings, int slot,
+std::optional<float> run_frame(VideoPipelines &p, FramePair &pair, cvvdp::RingBuffers &rings, int slot,
                                Halide::Runtime::Buffer<float, 2> &heatmap) {
-    Halide::Runtime::Buffer<float, 4> test_slot = rings.test.cropped(3, slot, 1);
-    Halide::Runtime::Buffer<float, 4> ref_slot = rings.ref.cropped(3, slot, 1);
+    Halide::Runtime::Buffer<float, 3> test_ring_write_slot = rings.test.sliced(3, slot);
+    Halide::Runtime::Buffer<float, 3> ref_ring_write_slot = rings.ref.sliced(3, slot);
     Halide::Runtime::Buffer<float, 0> q = Halide::Runtime::Buffer<float, 0>::make_scalar();
     const cvvdp::DisplayParams &dm = p.display;
     const int err = p.frame(pair.test.y, pair.test.u, pair.test.v, pair.ref.y, pair.ref.u,
-                            pair.ref.v, p.bit_depth, p.chroma_shift_x, p.chroma_shift_y, p.bt2020,
+                            pair.ref.v, p.bit_depth, p.chroma_subsampling_x, p.chroma_subsampling_y,
+                            p.bt2020,
                             static_cast<int>(dm.eotf), dm.y_peak, dm.y_black, dm.y_refl, dm.gamma,
-                            p.rgb2dkl, rings.test, rings.ref, slot, test_slot, ref_slot, q,
-                            heatmap);
+                            p.rgb2dkl, rings.test, rings.ref, slot, p.temporal_filters,
+                            p.band_count, test_ring_write_slot, ref_ring_write_slot, q, heatmap);
     if (err != 0) {
         std::fprintf(stderr, "error: the frame pipeline failed (%d)\n", err);
         return std::nullopt;
@@ -410,7 +371,7 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
     const int width = test->width();
     const int height = test->height();
     const double fps = test->frames_per_second();
-    const int fl = temporal_filter_length(fps);
+    const int fl = cvvdp::temporal_filter_length(fps);
     const cvvdp::TemporalPadding padding = options.version->temporal_padding;
 
     // Decode the first min(fl, N) frames ahead. Symmetric padding needs
@@ -450,24 +411,24 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
     // The frame pipeline always outputs a heatmap; --heatmap only decides
     // whether it's saved.
     Halide::Runtime::Buffer<float, 2> heatmap(width, height);
-    RingBuffers rings(width, height, fl);
+    cvvdp::RingBuffers rings(width, height, fl);
     std::printf("Video: %dx%d, %g fps, %d-bit %s %s\n", width, height, fps, test->bit_depth(),
                 chroma_name(test->chroma_subsampling()),
                 test->color_matrix() == ColorMatrix::Bt2020 ? "BT.2020" : "BT.709");
     std::printf("Temporal filter: %d frames, %s padding; ring buffers %.1f MB\n", fl,
                 padding == cvvdp::TemporalPadding::Symmetric ? "symmetric" : "replicate",
                 rings.megabytes());
+    const std::optional<std::vector<double>> bands =
+        choose_bands(width, height, options.display_params.ppd, *options.version);
+    if (!bands) {
+        return std::nullopt;
+    }
+    pipelines.band_count = static_cast<int>(bands->size());
 
     // Padding: fill the fl-1 slots before frame 0, oldest first. Padding
     // frame -k (k = fl-1 down to 1) is frame 0 (replicate) or frame k
     // (symmetric; it bounces back and forth if the video is shorter).
-    for (int k = fl - 1; k >= 1; k--) {
-        int source = 0;
-        if (padding == cvvdp::TemporalPadding::Symmetric) {
-            // Only needs N when the video ended within the look-ahead; for
-            // longer videos the index is always k < fl <= N.
-            source = ended_early ? symmetric_frame_index(-k, known_frame_count) : k;
-        }
+    for (int source : cvvdp::padding_frame_sources(fl, known_frame_count, padding)) {
         if (!run_pad(pipelines, lookahead[source], rings, rings.take_slot())) {
             return std::nullopt;
         }

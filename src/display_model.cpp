@@ -23,6 +23,38 @@ constexpr double kLms2006ToDklD65[3][3] = {
     {-1.000000000000000, -1.000000000000000, 50.977571328718781},
 };
 
+double degrees(double radians) { return radians * 180.0 / kPi; }
+double radians(double degrees) { return degrees * kPi / 180.0; }
+
+// Pixels per degree, as the official vvdp_display_geometry computes it:
+// the angle one pixel covers at the centre of the screen.
+double pixels_per_degree(const DisplayModel &model) {
+    const double width = model.resolution[0];
+    const double height = model.resolution[1];
+    const double aspect = width / height;
+
+    // Physical width of the screen in metres.
+    double width_m = 0.0;
+    if (model.fov_diagonal > 0.0) {
+        // From the field of view: the distance (in pixels) at which the
+        // diagonal covers fov_diagonal degrees gives the height in degrees,
+        // which at distance_m gives the height in metres.
+        const double distance_px = std::sqrt(width * width + height * height) /
+                                   (2.0 * std::tan(radians(model.fov_diagonal * 0.5)));
+        const double height_deg = degrees(std::atan(height / 2.0 / distance_px)) * 2.0;
+        const double height_m = 2.0 * std::tan(radians(height_deg / 2.0)) * model.distance_m;
+        width_m = height_m * aspect;
+    } else {
+        // From the diagonal: height = diagonal / sqrt(1 + aspect^2).
+        const double diagonal_mm = model.diagonal_inches * 25.4;
+        const double height_mm = std::sqrt(diagonal_mm * diagonal_mm / (1.0 + aspect * aspect));
+        width_m = aspect * height_mm / 1000.0;
+    }
+
+    const double pixel_deg = 2.0 * degrees(std::atan(0.5 * width_m / width / model.distance_m));
+    return 1.0 / pixel_deg;
+}
+
 // out = a * b for 3x3 matrices.
 void multiply(const double a[3][3], const double b[3][3], double out[3][3]) {
     for (int r = 0; r < 3; r++) {
@@ -40,6 +72,7 @@ std::optional<DisplayParams> display_params(const std::string &name) {
             continue;
         }
         DisplayParams params;
+        params.ppd = pixels_per_degree(model);
         params.eotf = model.eotf;
         params.y_peak = static_cast<float>(model.y_peak);
         params.y_black = static_cast<float>(model.y_peak / model.contrast);
@@ -70,6 +103,16 @@ std::optional<DisplayParams> display_params(const std::string &name) {
         return params;
     }
     return std::nullopt;
+}
+
+Halide::Runtime::Buffer<float, 2> rgb2dkl_buffer(const DisplayParams &params) {
+    Halide::Runtime::Buffer<float, 2> buffer(3, 3);
+    for (int row = 0; row < 3; row++) {
+        for (int col = 0; col < 3; col++) {
+            buffer(col, row) = params.rgb2dkl[row][col];
+        }
+    }
+    return buffer;
 }
 
 void print_display_names() {
