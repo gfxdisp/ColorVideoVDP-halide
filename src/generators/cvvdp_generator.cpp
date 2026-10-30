@@ -135,15 +135,43 @@ Expr is_eotf(const Expr &eotf, cvvdp::Eotf which) {
     return eotf == static_cast<int>(which);
 }
 
-// Schedules a ring slot output: channels innermost (all 3 come from the same
-// RGB values), rows in parallel, and one specialized copy of the loop per
-// EOTF. Without specialize(), every pixel would evaluate the select() over
-// all five EOTF formulas; with it, each copy only has its own formula.
-// A simple CPU schedule for now; tuned (and GPU) schedules come once the
-// whole metric is in place.
-void schedule_slot(Func slot, const Expr &eotf) {
+// ---- Schedule building blocks ------------------------------------------------------
+
+// How many rows each parallel task computes. One row per task (plain
+// parallel(y)) spends a lot of time handing out tasks and waiting for them;
+// a strip of rows per task amortises that.
+constexpr int kRowsPerTask = 8;
+
+// How every split below handles a last vector or strip that's only partly
+// needed (a width that isn't a multiple of the vector size, a height that
+// isn't a multiple of kRowsPerTask): compute only the points that are
+// needed. Halide's default for internal Funcs rounds the computed region up
+// instead, which grows what each Func asks of the Funcs it reads, and at
+// level 0 that reaches the input ring buffers past their edge.
+constexpr TailStrategy kTail = TailStrategy::GuardWithIf;
+
+// The basic CPU schedule for a stored Func whose first two arguments are x
+// and y: computed once over everything that's read of it (compute_root), x
+// in vectors of `vector_size` floats (one SIMD instruction per operation:
+// the target's natural vector size, e.g. 8 with AVX2), rows in parallel in
+// strips of kRowsPerTask.
+void store_vectorized(Func f, int vector_size) {
+    Var x = f.args()[0], y = f.args()[1];
+    f.compute_root().vectorize(x, vector_size, kTail).parallel(y, kRowsPerTask, kTail);
+}
+
+// Schedules the colour stage (or a ring slot output): channels innermost
+// (all 3 come from the same RGB values), x in vectors, rows in parallel, and
+// one specialized copy of the loop per EOTF. Without specialize(), every
+// pixel would evaluate the select() over all five EOTF formulas; with it,
+// each copy only has its own formula.
+void schedule_slot(Func slot, const Expr &eotf, int vector_size) {
     Var x = slot.args()[0], y = slot.args()[1], c = slot.args()[2];
-    slot.bound(c, 0, 3).reorder(c, x, y).unroll(c).parallel(y);
+    slot.bound(c, 0, 3)
+        .reorder(c, x, y)
+        .unroll(c)
+        .vectorize(x, vector_size, kTail)
+        .parallel(y, kRowsPerTask, kTail);
     for (cvvdp::Eotf which : {cvvdp::Eotf::Srgb, cvvdp::Eotf::Pq, cvvdp::Eotf::Hlg,
                               cvvdp::Eotf::Linear}) {
         slot.specialize(is_eotf(eotf, which));
@@ -452,11 +480,12 @@ SpatialPyramid spatial_decomposition(const Func &channels, const Expr &width, co
 
 // A simple CPU schedule for a pyramid: every Gaussian level, every expanded
 // level and the first pass of each are computed once over their whole level
-// and stored, rows in parallel. (Left inline, Halide would recompute each
-// level inside every read of the next, which grows exponentially with the
-// number of levels.) contrast and log_background stay inline: they are
-// computed where they're read.
-void schedule_pyramid(const SpatialPyramid &pyr) {
+// and stored, x in vectors and rows in parallel (store_vectorized). (Left
+// inline, Halide would recompute each level inside every read of the next,
+// which grows exponentially with the number of levels.) contrast and
+// log_background stay inline: they are computed where they're read. The
+// baseband mean (a single value) is summed on one thread.
+void schedule_pyramid(const SpatialPyramid &pyr, int vector_size) {
     for (int b = 0; b < cvvdp::kMaxBands; b++) {
         // g[0] is the input: its producer schedules it.
         std::vector<Func> funcs = {pyr.baseband_mean[b]};
@@ -469,9 +498,10 @@ void schedule_pyramid(const SpatialPyramid &pyr) {
             funcs.push_back(pyr.expand_vertical[b]);
         }
         for (Func f : funcs) {
-            f.compute_root();
             if (f.dimensions() >= 2) {
-                f.parallel(f.args()[1]);
+                store_vectorized(f, vector_size);
+            } else {
+                f.compute_root();
             }
         }
     }
@@ -752,28 +782,43 @@ PoolingFuncs pool_frame(const std::vector<MaskingLevel> &differences, const Spat
     return pooling;
 }
 
-// The schedule for stage 8's sums: each level's sum is split into one sum
-// per row (Halide's rfactor), computed in parallel, then the row sums are
-// added. Besides the speed, this keeps float32 rounding small: no single
-// running total covers more than one row or one column of row totals.
-void schedule_pooling(const PoolingFuncs &pooling) {
+// The schedule for stage 8's sums, in two splits (Halide's rfactor):
+//   1. each level's sum becomes one sum per row, rows(row, c), computed in
+//      parallel strips of rows; then the row sums are added;
+//   2. each row's sum is split into vector_size running sums, one per SIMD
+//      lane, lanes(lane, row, c): pixel x goes to lane x % vector_size, so
+//      a whole vector of consecutive pixels is added at once. The lanes are
+//      added at the end of the row.
+// A sum can't be vectorised directly, because every lane would add into the
+// same total; the lane sums fix that. This loop is where D (and everything
+// inline before it: contrast, S, the second blur pass) is evaluated, so it
+// is the one that most needs vectors. Besides the speed, the splits keep
+// float32 rounding small: no running total covers more than 1/vector_size
+// of a row, or one column of row totals.
+void schedule_pooling(const PoolingFuncs &pooling, int vector_size) {
     for (int b = 0; b < cvvdp::kMaxBands; b++) {
         Func sum = pooling.band_sum[b];
-        Var row("row");
-        Func rows = sum.update().rfactor(pooling.pixels[b].y, row);
+        const RDom &pixels = pooling.pixels[b];
+        Var row("row"), lane("lane");
+        RVar x_vector("x_vector"), x_lane("x_lane");
+        Func rows = sum.update().rfactor(pixels.y, row);
+        Func lanes = rows.update().split(pixels.x, x_vector, x_lane, vector_size).rfactor(x_lane, lane);
         sum.compute_root();
-        rows.compute_root().update().parallel(row);
+        rows.compute_root().update().parallel(row, kRowsPerTask, kTail);
+        lanes.compute_at(rows, row).vectorize(lane);
+        lanes.update().vectorize(lane);
     }
 }
 
 // A simple CPU schedule for stage 7: the masker (read by every tap of the
 // blur), the blur's first pass and the masker powers (read by every channel's
-// cross-channel sum) are each computed once over their level and stored.
-void schedule_masking(const std::vector<MaskingLevel> &levels) {
+// cross-channel sum) are each computed once over their level and stored, x
+// in vectors and rows in parallel (store_vectorized).
+void schedule_masking(const std::vector<MaskingLevel> &levels, int vector_size) {
     for (const MaskingLevel &level : levels) {
         for (Func f : {level.masker, level.blur_vertical, level.masker_power}) {
             if (f.defined()) {
-                f.compute_root().parallel(f.args()[1]);
+                store_vectorized(f, vector_size);
             }
         }
     }
@@ -831,8 +876,9 @@ public:
     }
 
     void schedule() {
-        schedule_slot(test_ring_write_slot, eotf);
-        schedule_slot(ref_ring_write_slot, eotf);
+        const int vector_size = this->template natural_vector_size<float>();
+        schedule_slot(test_ring_write_slot, eotf, vector_size);
+        schedule_slot(ref_ring_write_slot, eotf, vector_size);
     }
 
 private:
@@ -979,26 +1025,42 @@ public:
     }
 
     void schedule() {
-        // A simple CPU schedule, not tuned yet: every stage is computed over
-        // its whole frame or level once and stored, rows in parallel.
+        // A simple CPU schedule: every stage is computed over its whole
+        // frame or level once and stored, x in vectors of the target's
+        // natural size (8 floats with AVX2), rows in parallel strips.
+        const int vector_size = this->template natural_vector_size<float>();
         //
         // The new frame's A, RG, YV are used by both the ring slot and the
         // temporal filters, so they're stored; one copy of their loop per
         // EOTF (see schedule_slot).
         for (Func f : {test_dkl, ref_dkl}) {
             f.compute_root();
-            schedule_slot(f, eotf);
+            schedule_slot(f, eotf, vector_size);
         }
-        test_ring_write_slot.bound(c, 0, 3).reorder(c, x, y).unroll(c).parallel(y);
-        ref_ring_write_slot.bound(c, 0, 3).reorder(c, x, y).unroll(c).parallel(y);
+        // The ring slots just copy dkl.
+        test_ring_write_slot.bound(c, 0, 3)
+            .reorder(c, x, y)
+            .unroll(c)
+            .vectorize(x, vector_size, kTail)
+            .parallel(y, kRowsPerTask, kTail);
+        ref_ring_write_slot.bound(c, 0, 3)
+            .reorder(c, x, y)
+            .unroll(c)
+            .vectorize(x, vector_size, kTail)
+            .parallel(y, kRowsPerTask, kTail);
+        // Temporal filtering: the first frame's term (the pure definition),
+        // then the sum over the older frames (the update), each with x in
+        // vectors and rows in parallel; the frame loop runs inside.
         for (Func f : {test_temporal, ref_temporal}) {
-            f.compute_root().parallel(f.args()[1]);
-            f.update().parallel(f.args()[1]);
+            store_vectorized(f, vector_size);
+            f.update()
+                .vectorize(f.args()[0], vector_size, kTail)
+                .parallel(f.args()[1], kRowsPerTask, kTail);
         }
-        schedule_pyramid(test_pyr);
-        schedule_pyramid(ref_pyr);
-        schedule_masking(differences);
-        schedule_pooling(pooling);
+        schedule_pyramid(test_pyr, vector_size);
+        schedule_pyramid(ref_pyr, vector_size);
+        schedule_masking(differences, vector_size);
+        schedule_pooling(pooling, vector_size);
     }
 
 private:
@@ -1189,12 +1251,15 @@ public:
     }
 
     void schedule() {
+        // The pyramid and masking use the real pipeline's schedule, so the
+        // tests also check it; the rest is kept simple.
+        const int vector_size = this->template natural_vector_size<float>();
         for (Func f : {test_dkl, ref_dkl, test_temporal, ref_temporal}) {
             f.compute_root().parallel(f.args()[1]);
         }
-        schedule_pyramid(test_pyr);
-        schedule_pyramid(ref_pyr);
-        schedule_masking(masking);  // empty unless stage 7
+        schedule_pyramid(test_pyr, vector_size);
+        schedule_pyramid(ref_pyr, vector_size);
+        schedule_masking(masking, vector_size);  // empty unless stage 7
         const int channels = (stage == 5) ? 10 : (stage == 6) ? 8 : 4;
         for (int b = 0; b < cvvdp::kMaxBands; b++) {
             levels[b].bound(c, 0, channels).parallel(y);

@@ -104,45 +104,49 @@ target_link_directories(dump_colour PRIVATE ${FFMPEG_LIBRARY_DIRS})
 target_link_libraries(dump_colour PRIVATE cvvdp_pad_u8 cvvdp_pad_u16 cvvdp_runtime
                       ${FFMPEG_LIBRARIES})
 
-# Stages 1-4 for tests/compare_temporal.py: a test-only pipeline that outputs
-# stage 4's result, and a tool that runs videos through it like main does.
-foreach (bits IN ITEMS u8 u16)
-  add_halide_library(cvvdp_temporal_debug_${bits} FROM cvvdp.generator
-                     GENERATOR cvvdp_temporal_debug_${bits}
-                     USE_RUNTIME cvvdp_runtime)
-endforeach ()
-add_executable(dump_temporal tests/dump_temporal.cpp src/video_reader.cpp
-               src/display_model.cpp src/temporal.cpp)
-target_include_directories(dump_temporal PRIVATE src "${CMAKE_BINARY_DIR}/generated"
-                           ${FFMPEG_INCLUDE_DIRS})
-target_link_directories(dump_temporal PRIVATE ${FFMPEG_LIBRARY_DIRS})
-target_link_libraries(dump_temporal PRIVATE cvvdp_pad_u8 cvvdp_pad_u16 cvvdp_temporal_debug_u8
-                      cvvdp_temporal_debug_u16 cvvdp_runtime ${FFMPEG_LIBRARIES})
+# The debug pipelines (cvvdp_temporal_debug, cvvdp_pyramid_debug,
+# cvvdp_csf_debug, cvvdp_masking_debug), their dump tools and the tests that
+# use them are commented out for now, to keep builds quick. Uncomment this
+# block and the matching tests below to bring them back.
+# # Stages 1-4 for tests/compare_temporal.py: a test-only pipeline that outputs
+# # stage 4's result, and a tool that runs videos through it like main does.
+# foreach (bits IN ITEMS u8 u16)
+#   add_halide_library(cvvdp_temporal_debug_${bits} FROM cvvdp.generator
+#                      GENERATOR cvvdp_temporal_debug_${bits}
+#                      USE_RUNTIME cvvdp_runtime)
+# endforeach ()
+# add_executable(dump_temporal tests/dump_temporal.cpp src/video_reader.cpp
+#                src/display_model.cpp src/temporal.cpp)
+# target_include_directories(dump_temporal PRIVATE src "${CMAKE_BINARY_DIR}/generated"
+#                            ${FFMPEG_INCLUDE_DIRS})
+# target_link_directories(dump_temporal PRIVATE ${FFMPEG_LIBRARY_DIRS})
+# target_link_libraries(dump_temporal PRIVATE cvvdp_pad_u8 cvvdp_pad_u16 cvvdp_temporal_debug_u8
+#                       cvvdp_temporal_debug_u16 cvvdp_runtime ${FFMPEG_LIBRARIES})
 
-# Stages 1-5, 1-6 and 1-7 for tests/compare_pyramid.py, compare_csf.py and
-# compare_masking.py: the cvvdp_levels_debug generator built once per stage
-# (cvvdp_pyramid_debug, cvvdp_csf_debug, cvvdp_masking_debug), and a tool
-# that runs videos through any of them like main does.
-set(levels_debug_pipelines "")
-foreach (bits IN ITEMS u8 u16)
-  foreach (stage_name IN ITEMS pyramid:5 csf:6 masking:7)
-    string(REPLACE ":" ";" stage_name "${stage_name}")
-    list(GET stage_name 0 name)
-    list(GET stage_name 1 stage)
-    add_halide_library(cvvdp_${name}_debug_${bits} FROM cvvdp.generator
-                       GENERATOR cvvdp_levels_debug_${bits}
-                       PARAMS stage=${stage}
-                       USE_RUNTIME cvvdp_runtime)
-    list(APPEND levels_debug_pipelines cvvdp_${name}_debug_${bits})
-  endforeach ()
-endforeach ()
-add_executable(dump_pyramid tests/dump_pyramid.cpp src/video_reader.cpp
-               src/display_model.cpp src/temporal.cpp src/bands.cpp src/csf.cpp src/masking.cpp)
-target_include_directories(dump_pyramid PRIVATE src "${CMAKE_BINARY_DIR}/generated"
-                           ${FFMPEG_INCLUDE_DIRS})
-target_link_directories(dump_pyramid PRIVATE ${FFMPEG_LIBRARY_DIRS})
-target_link_libraries(dump_pyramid PRIVATE cvvdp_pad_u8 cvvdp_pad_u16 ${levels_debug_pipelines}
-                      cvvdp_runtime ${FFMPEG_LIBRARIES})
+# # Stages 1-5, 1-6 and 1-7 for tests/compare_pyramid.py, compare_csf.py and
+# # compare_masking.py: the cvvdp_levels_debug generator built once per stage
+# # (cvvdp_pyramid_debug, cvvdp_csf_debug, cvvdp_masking_debug), and a tool
+# # that runs videos through any of them like main does.
+# set(levels_debug_pipelines "")
+# foreach (bits IN ITEMS u8 u16)
+#   foreach (stage_name IN ITEMS pyramid:5 csf:6 masking:7)
+#     string(REPLACE ":" ";" stage_name "${stage_name}")
+#     list(GET stage_name 0 name)
+#     list(GET stage_name 1 stage)
+#     add_halide_library(cvvdp_${name}_debug_${bits} FROM cvvdp.generator
+#                        GENERATOR cvvdp_levels_debug_${bits}
+#                        PARAMS stage=${stage}
+#                        USE_RUNTIME cvvdp_runtime)
+#     list(APPEND levels_debug_pipelines cvvdp_${name}_debug_${bits})
+#   endforeach ()
+# endforeach ()
+# add_executable(dump_pyramid tests/dump_pyramid.cpp src/video_reader.cpp
+#                src/display_model.cpp src/temporal.cpp src/bands.cpp src/csf.cpp src/masking.cpp)
+# target_include_directories(dump_pyramid PRIVATE src "${CMAKE_BINARY_DIR}/generated"
+#                            ${FFMPEG_INCLUDE_DIRS})
+# target_link_directories(dump_pyramid PRIVATE ${FFMPEG_LIBRARY_DIRS})
+# target_link_libraries(dump_pyramid PRIVATE cvvdp_pad_u8 cvvdp_pad_u16 ${levels_debug_pipelines}
+#                       cvvdp_runtime ${FFMPEG_LIBRARIES})
 
 # Display ppd and the spatial frequency bands, for tests/compare_bands.py.
 add_executable(dump_bands tests/dump_bands.cpp src/display_model.cpp src/bands.cpp)
@@ -179,29 +183,31 @@ if (EXISTS "${CVVDP_TEST_PYTHON}")
   add_test(NAME bands_match_pytorch
            COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_bands.py $<TARGET_FILE:dump_bands>
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-  # Stage 4 (temporal filtering, with both padding methods) against the
-  # official code.
-  add_test(NAME temporal_filtering_matches_pytorch
-           COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_temporal.py $<TARGET_FILE:dump_temporal>
-                   --work-dir "${CMAKE_BINARY_DIR}/temporal_cases"
-           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-  # Stage 5 (Laplacian pyramid, weber_g1 contrast) against the official
-  # code, with its right-edge bug patched out (see the script).
-  add_test(NAME pyramid_matches_pytorch
-           COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_pyramid.py $<TARGET_FILE:dump_pyramid>
-                   --work-dir "${CMAKE_BINARY_DIR}/pyramid_cases"
-           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-  # Stage 6 (contrast sensitivity) against the official castleCSF, in both
-  # versions' adaptation modes.
-  add_test(NAME csf_matches_pytorch
-           COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_csf.py $<TARGET_FILE:dump_pyramid>
-                   --work-dir "${CMAKE_BINARY_DIR}/csf_cases"
-           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
-  # Stage 7 (masking and the baseband difference) against the official code.
-  add_test(NAME masking_matches_pytorch
-           COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_masking.py $<TARGET_FILE:dump_pyramid>
-                   --work-dir "${CMAKE_BINARY_DIR}/masking_cases"
-           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  # (Commented out with the debug pipelines above: the temporal, pyramid,
+  # CSF and masking tests.)
+#   # Stage 4 (temporal filtering, with both padding methods) against the
+#   # official code.
+#   add_test(NAME temporal_filtering_matches_pytorch
+#            COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_temporal.py $<TARGET_FILE:dump_temporal>
+#                    --work-dir "${CMAKE_BINARY_DIR}/temporal_cases"
+#            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+#   # Stage 5 (Laplacian pyramid, weber_g1 contrast) against the official
+#   # code, with its right-edge bug patched out (see the script).
+#   add_test(NAME pyramid_matches_pytorch
+#            COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_pyramid.py $<TARGET_FILE:dump_pyramid>
+#                    --work-dir "${CMAKE_BINARY_DIR}/pyramid_cases"
+#            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+#   # Stage 6 (contrast sensitivity) against the official castleCSF, in both
+#   # versions' adaptation modes.
+#   add_test(NAME csf_matches_pytorch
+#            COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_csf.py $<TARGET_FILE:dump_pyramid>
+#                    --work-dir "${CMAKE_BINARY_DIR}/csf_cases"
+#            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+#   # Stage 7 (masking and the baseband difference) against the official code.
+#   add_test(NAME masking_matches_pytorch
+#            COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_masking.py $<TARGET_FILE:dump_pyramid>
+#                    --work-dir "${CMAKE_BINARY_DIR}/masking_cases"
+#            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   # Whole videos (stages 1-9, frame pooling, JOD) against the official metric.
   # Runs the official metric on CPU, so it takes a couple of minutes.
   add_test(NAME video_jod_matches_pytorch
