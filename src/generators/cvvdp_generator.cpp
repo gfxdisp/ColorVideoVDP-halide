@@ -8,7 +8,8 @@
 //   cvvdp_image_*  Images: no ring buffers or temporal channels.
 //   cvvdp_temporal_debug_*  Tests only: stages 1-4, outputting stage 4's
 //                  result so it can be checked against the official code.
-//   cvvdp_pyramid_debug_*   Tests only: stages 1-5, outputting stage 5's.
+//   cvvdp_levels_debug_*    Tests only: stages 1-5, 1-6 or 1-7, outputting
+//                  that stage's result per pyramid level.
 // Each is built for 8-bit (_u8) and 16-bit (_u16) input samples, because the
 // type of a Halide input is fixed when the pipeline is compiled.
 //
@@ -29,10 +30,12 @@
 #include "Halide.h"
 
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <string>
 #include <vector>
 
+#include "csf_lut.h"       // cvvdp::kCsfLutLuminance (generated from data/)
 #include "cvvdp_params.h"  // cvvdp::kMaxBands
 #include "eotf.h"          // cvvdp::Eotf: the values of the eotf input
 
@@ -474,6 +477,308 @@ void schedule_pyramid(const SpatialPyramid &pyr) {
     }
 }
 
+// ---- Stage 6: contrast sensitivity (castleCSF, csf "weber_fixed_size") ----------
+
+// S at one level for one image, (x, y, ch), from the level's log10 L_bkg:
+// castleCSF.sensitivity's second step, the lookup at the background
+// luminance. (Its first step, at the band's frequency, is done by main:
+// csf_curves() in src/csf.cpp gives curves(i, ch, band) = log10 S at the
+// table's i-th luminance, with the sensitivity correction included.)
+//
+// The table's luminances are evenly spaced in log10, so the position of
+// log L_bkg on it is
+//   pos = (log L_bkg - log L[0]) / (log L[31] - log L[0]) * 31
+// and log S is the straight line between the two rows either side of pos:
+//   extrapolate false (0.5.6, interp1q): pos clamped to 0..31 first, so
+//       outside the table it holds the end value;
+//   extrapolate true (0.6.0, interp1d_equally_spaced): only the row is
+//       clamped (0..30) and the weight isn't, so it continues the end
+//       segment. Blended with torch.lerp's formula.
+// S = 10^(log S).
+template<typename Curves>
+Func sensitivity(const Func &log_background, const Curves &curves, int band,
+                 const Expr &extrapolate, const std::string &name) {
+    Var x("x"), y("y"), ch("ch");
+    const int last = cvvdp::kCsfLutSize - 1;
+    // In float32, like the official (torch.log10 of the float32 table).
+    const float start = std::log10(static_cast<float>(cvvdp::kCsfLutLuminance[0]));
+    const float end = std::log10(static_cast<float>(cvvdp::kCsfLutLuminance[last]));
+    Expr pos = (log_background(x, y) - start) / (end - start) * static_cast<float>(last);
+
+    // 0.5.6: interp1q (get_interpolants_quick). pos >= 0 after the clamp,
+    // so the cast to int rounds down.
+    Expr held_pos = clamp(pos, 0.0f, static_cast<float>(last));
+    Expr held_row = cast<int>(held_pos);
+    Expr held_frac = held_pos - cast<float>(held_row);
+    Expr held_next = min(held_row + 1, last);
+    Expr held = curves(held_row, ch, band) * (1.0f - held_frac) +
+                curves(held_next, ch, band) * held_frac;
+
+    // 0.6.0: interp1d_equally_spaced, finishing with torch.lerp(y0, y1, w).
+    Expr row = clamp(cast<int>(floor(pos)), 0, last - 1);
+    Expr weight = pos - cast<float>(row);
+    Expr y0 = curves(row, ch, band);
+    Expr y1 = curves(row + 1, ch, band);
+    Expr extrapolated = select(abs(weight) < 0.5f, y0 + weight * (y1 - y0),
+                               y1 - (y1 - y0) * (1.0f - weight));
+
+    Func s(name + "_sensitivity");
+    s(x, y, ch) = pow(10.0f, select(extrapolate, extrapolated, held));
+    return s;
+}
+
+// Stage 6's result: S_test[b] and S_ref[b] (x, y, ch) per level, ch the 4
+// temporal channels. Levels from band_count on are unused (curves is 0 there).
+struct Sensitivities {
+    std::vector<Func> test, ref;
+};
+
+// compute_CSF: the sensitivities of every level for both images.
+//   lum_adapt_reference true (0.5.6): both use the reference's L_bkg;
+//   false (0.6.0): each uses its own.
+template<typename Curves>
+Sensitivities contrast_sensitivity(const SpatialPyramid &test_pyr, const SpatialPyramid &ref_pyr,
+                                   const Curves &curves, const Expr &lum_adapt_reference,
+                                   const Expr &extrapolate) {
+    Var x("x"), y("y");
+    Sensitivities s;
+    for (int b = 0; b < cvvdp::kMaxBands; b++) {
+        const std::string level = "_l" + std::to_string(b);
+        Func test_adapt("test" + level + "_adapt_log_bkg");
+        test_adapt(x, y) = select(lum_adapt_reference, ref_pyr.log_background[b](x, y),
+                                  test_pyr.log_background[b](x, y));
+        s.test.push_back(sensitivity(test_adapt, curves, b, extrapolate, "test" + level));
+        s.ref.push_back(
+            sensitivity(ref_pyr.log_background[b], curves, b, extrapolate, "ref" + level));
+    }
+    return s;
+}
+
+// ---- Stage 7: masking ("mult-mutual") -> per-pixel differences D ----------------
+
+// The phase-uncertainty blur's 1D kernel, as the official builds it
+// (torchvision's GaussianBlur in 0.5.6, SeparableGaussianBlur in 0.6.0; the
+// same kernel): size = int(4 * pu_dilate) + 1 taps at -half..half, Gaussian
+// with sigma = pu_dilate, normalised to sum 1, in float32.
+std::vector<float> phase_uncertainty_kernel() {
+    const float sigma = static_cast<float>(cvvdp::kPuDilate);
+    const int size = 4 * cvvdp::kPuDilate + 1;
+    const float half = (size - 1) * 0.5f;
+    std::vector<float> kernel(size);
+    float sum = 0.0f;
+    for (int i = 0; i < size; i++) {
+        const float t = (static_cast<float>(i) - half) / sigma;
+        kernel[i] = std::exp(-0.5f * t * t);
+        sum += kernel[i];
+    }
+    for (float &k : kernel) {
+        k /= sum;
+    }
+    return kernel;
+}
+
+// Stage 7's Funcs for one level: the result D and the intermediate steps, kept
+// so the schedule can decide where each is computed.
+struct MaskingLevel {
+    Func masker;          // min(|T'|, |R'|), (x, y, c)
+    Func blur_vertical;   // the blur's first pass
+    Func masker_power;    // safe_pow(phase-uncertain masker, q), (x, y, c)
+    Func difference;      // D, (x, y, c)
+};
+
+// apply_masking_model with "mult-mutual" (both versions), and the baseband's
+// unmasked difference, for every level. channels: 4 for video (3 for images).
+//
+// Per Laplacian band, channel c and pixel, with T, R the stage 5 contrasts
+// and S_test, S_ref the stage 6 sensitivities:
+//   T' = T * S_test * g_c,  R' = R * S_ref * g_c      g = [1, 1.45, 1, 1]
+//   m  = min(|T'|, |R'|)                              the mutual masker
+//   m  = blur(m) * 10^mask_c                          phase uncertainty: a
+//        13-tap Gaussian, sigma pu_dilate, edges mirrored without repeating
+//        the edge pixel (torch "reflect"); not blurred if the level is 6
+//        pixels or smaller either way
+//   m_q[k] = safe_pow(m[k], q[k])                     safe_pow(x, p) = (x + 1e-5)^p - 1e-5^p
+//   M[c] = sum over k of m_q[k] * 2^xcm[k][c]         cross-channel masking
+//   D_u = safe_pow(|T' - R'|, p) / (1 + M[c])
+//   D   = D_max * D_u / (D_max + D_u)                 soft clamp, D_max = 10^d_max
+// Baseband (no masking): lum_adapt_reference true (0.5.6): |T - R| * S_ref
+// (S_test is S_ref then); false (0.6.0): |T * S_test - R * S_ref|.
+// Levels from band_count on are 0.
+template<typename MaskQ, typename XcmPow>
+std::vector<MaskingLevel> masked_differences(const SpatialPyramid &test_pyr,
+                                             const SpatialPyramid &ref_pyr,
+                                             const Sensitivities &s, const Expr &band_count,
+                                             const Expr &lum_adapt_reference, const Expr &mask_p,
+                                             const MaskQ &mask_q, const XcmPow &xcm_pow,
+                                             const Expr &d_max_pow, int channels) {
+    Var x("x"), y("y"), c("c");
+    const std::vector<float> kernel = phase_uncertainty_kernel();
+    const int radius = static_cast<int>(kernel.size()) / 2;
+    const float mask_c_pow = std::pow(10.0f, cvvdp::kMaskC);
+    const float epsilon = 0.00001f;  // safe_pow's
+
+    std::vector<MaskingLevel> levels;
+    for (int b = 0; b < cvvdp::kMaxBands; b++) {
+        const std::string name = "l" + std::to_string(b);
+        MaskingLevel level;
+        Expr T = test_pyr.contrast[b](x, y, c);
+        Expr R = ref_pyr.contrast[b](x, y, c);
+        Expr S_test = s.test[b](x, y, c);
+        Expr S_ref = s.ref[b](x, y, c);
+
+        // Baseband version (used if b == band_count - 1).
+        Expr baseband = select(lum_adapt_reference, abs(T - R) * S_ref, abs(T * S_test - R * S_ref));
+        Expr is_baseband = b == band_count - 1;
+
+        if (b + 1 == cvvdp::kMaxBands) {
+            // The last possible level can only be the baseband.
+            level.difference = Func(name + "_difference");
+            level.difference(x, y, c) = select(is_baseband, baseband, 0.0f);
+            levels.push_back(level);
+            continue;
+        }
+
+        // Laplacian band version (used if b < band_count - 1).
+        Expr gain = select(c == 1, 1.45f, 1.0f);
+        Expr T_p = T * S_test * gain;
+        Expr R_p = R * S_ref * gain;
+
+        level.masker = Func(name + "_masker");
+        level.masker(x, y, c) = min(abs(T_p), abs(R_p));
+
+        // Phase uncertainty. mirror_interior is torch's "reflect" padding.
+        Expr w = test_pyr.width[b];
+        Expr h = test_pyr.height[b];
+        Func mirrored = BoundaryConditions::mirror_interior(level.masker, {Range(0, w), Range(0, h)});
+        Expr vertical = 0.0f;
+        for (int i = 0; i < static_cast<int>(kernel.size()); i++) {
+            vertical += kernel[i] * mirrored(x, y + i - radius, c);
+        }
+        level.blur_vertical = Func(name + "_masker_blur_y");
+        level.blur_vertical(x, y, c) = vertical;
+        Expr blurred = 0.0f;
+        for (int i = 0; i < static_cast<int>(kernel.size()); i++) {
+            blurred += kernel[i] * level.blur_vertical(x + i - radius, y, c);
+        }
+        Expr big_enough = w > 2 * cvvdp::kPuDilate && h > 2 * cvvdp::kPuDilate;
+        Expr masker = select(big_enough, blurred, level.masker(x, y, c)) * mask_c_pow;
+
+        Expr q = mask_q(c);
+        level.masker_power = Func(name + "_masker_power");
+        level.masker_power(x, y, c) = pow(masker + epsilon, q) - pow(epsilon, q);
+
+        // Cross-channel masking: every channel's masker, weighted.
+        Expr M = 0.0f;
+        for (int k = 0; k < channels; k++) {
+            M += level.masker_power(x, y, k) * xcm_pow(k, c);
+        }
+        Expr D_u = (pow(abs(T_p - R_p) + epsilon, mask_p) - pow(epsilon, mask_p)) / (1.0f + M);
+        Expr band = d_max_pow * D_u / (d_max_pow + D_u);
+        Expr is_band = b < band_count - 1;
+
+        level.difference = Func(name + "_difference");
+        level.difference(x, y, c) = select(is_band, band, is_baseband, baseband, 0.0f);
+        levels.push_back(level);
+    }
+    return levels;
+}
+
+// ---- Stages 8-9: pooling -> this frame's Q -----------------------------------------
+
+// The official safe_pow: x^p with a small offset so it has a derivative at 0,
+//   safe_pow(x, p) = (x + 1e-5)^p - 1e-5^p.
+// All the official pooling (lp_norm) goes through it.
+Expr safe_pow(const Expr &x, float p) {
+    const float epsilon = 0.00001f;
+    return pow(x + epsilon, p) - std::pow(epsilon, p);
+}
+
+// Stage 8's sums, kept with their reduction domains for the schedule.
+struct PoolingFuncs {
+    std::vector<Func> band_sum;   // per level: sum over pixels of safe_pow(D, beta), (c)
+    std::vector<RDom> pixels;     // the domain each sum runs over
+    Func q;                       // the frame's Q, ()
+};
+
+// Stages 8 and 9: the frame's Q from stage 7's differences, as the official
+// process_block_of_frames (spatial pooling) and do_pooling_and_jods (without
+// the frame pooling and JOD mapping, which main does). With
+// lp_norm(x, p) = safe_pow(sum of safe_pow(x, p) [/ N], 1/p):
+//   Stage 8, per band b and channel c, averaged over the level's pixels:
+//     Q[b][c] = lp_norm over pixels of D, beta (2), normalised
+//   Stage 9, over bands, then channels (summed, not averaged):
+//     Q_sc[c] = lp_norm over b of Q[b][c] * w_c * bw[b][c], beta_sch (4)
+//       w = [1, ch_chrom_w, ch_chrom_w, ch_trans_w]
+//       bw = baseband_weight[c] for the baseband, 1 for the other bands
+//     Q = lp_norm over c of Q_sc[c], beta_tch (4)
+// Only the band_count bands in use are pooled.
+template<typename BasebandWeight>
+PoolingFuncs pool_frame(const std::vector<MaskingLevel> &differences, const SpatialPyramid &pyr,
+                        const Expr &band_count, const Expr &ch_trans_w,
+                        const BasebandWeight &baseband_weight, int channels) {
+    Var c("c");
+    PoolingFuncs pooling;
+    std::vector<Expr> band_terms(channels, Expr(0.0f));
+    for (int b = 0; b < cvvdp::kMaxBands; b++) {
+        const std::string name = "l" + std::to_string(b);
+        // Stage 8.
+        RDom r(0, pyr.width[b], 0, pyr.height[b], name + "_pixels");
+        Func sum(name + "_band_sum");
+        sum(c) = 0.0f;
+        sum(c) += safe_pow(differences[b].difference(r.x, r.y, c), cvvdp::kBeta);
+        pooling.band_sum.push_back(sum);
+        pooling.pixels.push_back(r);
+
+        // Stage 9's sum over bands, one term per band in use.
+        for (int ch = 0; ch < channels; ch++) {
+            Expr pixel_count = cast<float>(pyr.width[b] * pyr.height[b]);
+            Expr band_q = safe_pow(sum(ch) / pixel_count, 1.0f / cvvdp::kBeta);
+            Expr channel_weight = (ch == 0) ? Expr(1.0f)
+                                  : (ch < 3) ? Expr(cvvdp::kChChromW)
+                                             : ch_trans_w;
+            Expr band_weight = select(b == band_count - 1, baseband_weight(ch), 1.0f);
+            band_terms[ch] += select(b < band_count,
+                                     safe_pow(band_q * channel_weight * band_weight, cvvdp::kBetaSch),
+                                     0.0f);
+        }
+    }
+    Expr channel_sum = 0.0f;
+    for (int ch = 0; ch < channels; ch++) {
+        Expr q_channel = safe_pow(band_terms[ch], 1.0f / cvvdp::kBetaSch);
+        channel_sum += safe_pow(q_channel, cvvdp::kBetaTch);
+    }
+    pooling.q = Func("frame_q");
+    pooling.q() = safe_pow(channel_sum, 1.0f / cvvdp::kBetaTch);
+    return pooling;
+}
+
+// The schedule for stage 8's sums: each level's sum is split into one sum
+// per row (Halide's rfactor), computed in parallel, then the row sums are
+// added. Besides the speed, this keeps float32 rounding small: no single
+// running total covers more than one row or one column of row totals.
+void schedule_pooling(const PoolingFuncs &pooling) {
+    for (int b = 0; b < cvvdp::kMaxBands; b++) {
+        Func sum = pooling.band_sum[b];
+        Var row("row");
+        Func rows = sum.update().rfactor(pooling.pixels[b].y, row);
+        sum.compute_root();
+        rows.compute_root().update().parallel(row);
+    }
+}
+
+// A simple CPU schedule for stage 7: the masker (read by every tap of the
+// blur), the blur's first pass and the masker powers (read by every channel's
+// cross-channel sum) are each computed once over their level and stored.
+void schedule_masking(const std::vector<MaskingLevel> &levels) {
+    for (const MaskingLevel &level : levels) {
+        for (Func f : {level.masker, level.blur_vertical, level.masker_power}) {
+            if (f.defined()) {
+                f.compute_root().parallel(f.args()[1]);
+            }
+        }
+    }
+}
+
 // Note on syntax: the generators are class templates (for the sample type T),
 // so the usual shorthand Input<...>/Output<...> isn't visible inside them (C++
 // doesn't look names up in a base class that depends on a template
@@ -569,6 +874,19 @@ public:
     // How many spatial frequency bands to use, from band_frequencies()
     // (bands.h). Default 1, allowed 1 to kMaxBands.
     Halide::GeneratorInput<int> band_count{"band_count", 1, 1, cvvdp::kMaxBands};
+    // Stage 6: the CSF curves, (32, 4, kMaxBands), from csf_curves() (csf.h),
+    // and the version's lum_adapt_reference and csf_extrapolate.
+    Halide::GeneratorInput<Buffer<float, 3>> csf_curves{"csf_curves"};
+    Halide::GeneratorInput<bool> lum_adapt_reference{"lum_adapt_reference"};
+    Halide::GeneratorInput<bool> csf_extrapolate{"csf_extrapolate"};
+    // Stage 7: the version's masking values, from masking_params() (masking.h).
+    Halide::GeneratorInput<float> mask_p{"mask_p"};
+    Halide::GeneratorInput<Buffer<float, 1>> mask_q{"mask_q"};      // (4)
+    Halide::GeneratorInput<Buffer<float, 2>> xcm_pow{"xcm_pow"};    // (4, 4): 2^xcm_weights
+    Halide::GeneratorInput<float> d_max_pow{"d_max_pow"};           // 10^d_max
+    // Stage 9: the version's transient channel weight and baseband weights (4).
+    Halide::GeneratorInput<float> ch_trans_w{"ch_trans_w"};
+    Halide::GeneratorInput<Buffer<float, 1>> baseband_weight{"baseband_weight"};
 
     // = ring.sliced(3, write_ring_index)
     Halide::GeneratorOutput<Buffer<float, 3>> test_ring_write_slot{"test_ring_write_slot"};
@@ -603,69 +921,92 @@ public:
         // Sustained A, RG, YV and transient A, from the new frame and the
         // previous fl-1 frames in the ring. (tests/compare_temporal.py
         // checks them through the cvvdp_temporal_debug pipeline.)
-        Func test_temporal = temporal_channels(test_dkl, test_ring, write_ring_index,
-                                               temporal_filters, "test");
-        Func ref_temporal = temporal_channels(ref_dkl, ref_ring, write_ring_index,
-                                              temporal_filters, "ref");
+        test_temporal = temporal_channels(test_dkl, test_ring, write_ring_index,
+                                          temporal_filters, "test");
+        ref_temporal = temporal_channels(ref_dkl, ref_ring, write_ring_index,
+                                         temporal_filters, "ref");
 
         // ---- 5. Spatial decomposition (weber_g1 contrast) ----
         // Laplacian pyramid of each channel -> frequency bands, as contrast:
         // band / L_bkg, where L_bkg is the blurred sustained A channel of the
         // same image (expand(g[b+1])), or its mean for the baseband (the last
-        // band). See spatial_decomposition(). (Unused until stage 6 exists,
-        // so Halide leaves stages 4 and 5 out for now;
-        // tests/compare_pyramid.py checks them through the
-        // cvvdp_pyramid_debug pipeline.)
+        // band). See spatial_decomposition(). (tests/compare_pyramid.py
+        // checks it through the cvvdp_pyramid_debug pipeline.)
         Expr width = test_y.dim(0).extent();
         Expr height = test_y.dim(1).extent();
-        const SpatialPyramid test_pyr =
-            spatial_decomposition(test_temporal, width, height, band_count, "test");
-        const SpatialPyramid ref_pyr =
-            spatial_decomposition(ref_temporal, width, height, band_count, "ref");
-        (void)test_pyr;
-        (void)ref_pyr;
+        test_pyr = spatial_decomposition(test_temporal, width, height, band_count, "test");
+        ref_pyr = spatial_decomposition(ref_temporal, width, height, band_count, "ref");
 
         // ---- 6. Contrast sensitivity (castleCSF, "weber_fixed_size") ----
         // Sensitivity S per band and channel from the band's frequency, the
         // temporal frequency (0 Hz sustained, 5 Hz transient) and log L_bkg,
-        // times 10^(sensitivity_correction/20).
+        // times 10^(sensitivity_correction/20): main interpolates the CSF
+        // table at each band's frequency (csf_curves), and this looks the
+        // result up at each pixel's L_bkg. See contrast_sensitivity().
         //   0.5.6 (lum_adapt_reference = true): S from the reference's L_bkg,
         //         used for both test and reference.
         //   0.6.0 (false): S_test from the test's L_bkg, S_ref from the
         //         reference's.
+        // (tests/compare_csf.py checks it through cvvdp_csf_debug.)
+        const Sensitivities sensitivities = contrast_sensitivity(
+            test_pyr, ref_pyr, csf_curves, lum_adapt_reference, csf_extrapolate);
 
         // ---- 7. Masking ("mult-mutual") -> per-pixel differences D ----
         // Bands: contrasts times S; mutual masking signal from min(|T|,|R|),
         // blurred (pu_dilate) and mixed across channels (xcm_weights); masked
         // difference using mask_p, mask_q, mask_c; soft clamp to d_max.
-        // Baseband: D = |T * S_test - R * S_ref| (no masking).
+        // Baseband: |T - R| * S (0.5.6) or |T * S_test - R * S_ref| (0.6.0),
+        // no masking. See masked_differences(). (tests/compare_masking.py
+        // checks it through cvvdp_masking_debug.)
+        differences = masked_differences(test_pyr, ref_pyr, sensitivities, band_count,
+                                         lum_adapt_reference, mask_p, mask_q, xcm_pow, d_max_pow, 4);
 
         // ---- 8. Spatial pooling per band ----
         // Q_band[channel] = mean over pixels of D^beta, then ^(1/beta).
-
         // ---- 9. Pool bands, then channels -> this frame's Q ----
         // Over bands (beta_sch), weighting the baseband by baseband_weight and
         // channels by ch_chrom_w / ch_trans_w; then over the 4 channels
-        // (beta_tch). (main then pools Q over frames with beta_t and turns it
-        // into a JOD score with jod_a, jod_exp.)
+        // (beta_tch). See pool_frame(). (main then pools Q over frames with
+        // beta_t and turns it into a JOD score with jod_a, jod_exp;
+        // tests/compare_jod.py checks the per-frame Q and the JOD.)
+        pooling = pool_frame(differences, test_pyr, band_count, ch_trans_w, baseband_weight, 4);
+        q() = pooling.q();
 
         // ---- 10. Heatmap ----
         // Per-pixel D combined over channels (beta_tch) and bands, mapped
-        // through the JOD formula.
-
-        // Placeholders until stages 5-10 exist.
-        q() = 0.0f;
+        // through the JOD formula. (Placeholder until it exists.)
         heatmap(x, y) = 0.0f;
     }
 
     void schedule() {
-        schedule_slot(test_ring_write_slot, eotf);
-        schedule_slot(ref_ring_write_slot, eotf);
+        // A simple CPU schedule, not tuned yet: every stage is computed over
+        // its whole frame or level once and stored, rows in parallel.
+        //
+        // The new frame's A, RG, YV are used by both the ring slot and the
+        // temporal filters, so they're stored; one copy of their loop per
+        // EOTF (see schedule_slot).
+        for (Func f : {test_dkl, ref_dkl}) {
+            f.compute_root();
+            schedule_slot(f, eotf);
+        }
+        test_ring_write_slot.bound(c, 0, 3).reorder(c, x, y).unroll(c).parallel(y);
+        ref_ring_write_slot.bound(c, 0, 3).reorder(c, x, y).unroll(c).parallel(y);
+        for (Func f : {test_temporal, ref_temporal}) {
+            f.compute_root().parallel(f.args()[1]);
+            f.update().parallel(f.args()[1]);
+        }
+        schedule_pyramid(test_pyr);
+        schedule_pyramid(ref_pyr);
+        schedule_masking(differences);
+        schedule_pooling(pooling);
     }
 
 private:
     Var x{"x"}, y{"y"}, c{"c"};
-    Func test_dkl, ref_dkl;
+    Func test_dkl, ref_dkl, test_temporal, ref_temporal;
+    SpatialPyramid test_pyr, ref_pyr;
+    std::vector<MaskingLevel> differences;
+    PoolingFuncs pooling;
 };
 
 // ---- cvvdp_temporal_debug: stages 1-4 only, for tests -----------------------------
@@ -736,14 +1077,29 @@ private:
     Func test_dkl, ref_dkl, test_temporal, ref_temporal;
 };
 
-// ---- cvvdp_pyramid_debug: stages 1-5 only, for tests ------------------------------
+// ---- cvvdp_levels_debug: stages 1-5, 1-6 or 1-7, for tests ------------------------
 
-// The same inputs as cvvdp_frame, but outputs the result of stage 5 so
-// tests/compare_pyramid.py can check it against the official code. Built for
-// the tests only; the program doesn't use it.
+// The same inputs as cvvdp_frame, but outputs one stage's result per pyramid
+// level so a test can check it against the official code. Built for the
+// tests only; the program doesn't use it. CMake builds it twice, with the
+// generator parameter `stage`:
+//   cvvdp_pyramid_debug_*  stage=5, for tests/compare_pyramid.py, 10 channels:
+//       0-3  test contrast: sustained A, RG, YV, transient A
+//       4-7  reference contrast, the same channels
+//       8    test log10 L_bkg
+//       9    reference log10 L_bkg
+//   cvvdp_csf_debug_*      stage=6, for tests/compare_csf.py, 8 channels:
+//       0-3  S_test: sustained A, RG, YV, transient A
+//       4-7  S_ref, the same channels
+//   cvvdp_masking_debug_*  stage=7, for tests/compare_masking.py, 4 channels:
+//       0-3  D: sustained A, RG, YV, transient A
+// All have the same inputs and outputs, so they share one C++ signature
+// (the earlier stages just don't use the later stages' inputs).
 template<typename T>
-class CvvdpPyramidDebug : public Halide::Generator<CvvdpPyramidDebug<T>> {
+class CvvdpLevelsDebug : public Halide::Generator<CvvdpLevelsDebug<T>> {
 public:
+    Halide::GeneratorParam<int> stage{"stage", 5};
+
     Halide::GeneratorInput<Buffer<T, 2>> test_y{"test_y"};
     Halide::GeneratorInput<Buffer<T, 2>> test_u{"test_u"};
     Halide::GeneratorInput<Buffer<T, 2>> test_v{"test_v"};
@@ -765,19 +1121,21 @@ public:
     Halide::GeneratorInput<int> write_ring_index{"write_ring_index"};
     Halide::GeneratorInput<Buffer<float, 2>> temporal_filters{"temporal_filters"};
     Halide::GeneratorInput<int> band_count{"band_count", 1, 1, cvvdp::kMaxBands};
+    Halide::GeneratorInput<Buffer<float, 3>> csf_curves{"csf_curves"};
+    Halide::GeneratorInput<bool> lum_adapt_reference{"lum_adapt_reference"};
+    Halide::GeneratorInput<bool> csf_extrapolate{"csf_extrapolate"};
+    Halide::GeneratorInput<float> mask_p{"mask_p"};
+    Halide::GeneratorInput<Buffer<float, 1>> mask_q{"mask_q"};
+    Halide::GeneratorInput<Buffer<float, 2>> xcm_pow{"xcm_pow"};
+    Halide::GeneratorInput<float> d_max_pow{"d_max_pow"};
 
     Halide::GeneratorOutput<Buffer<float, 3>> test_ring_write_slot{"test_ring_write_slot"};
     Halide::GeneratorOutput<Buffer<float, 3>> ref_ring_write_slot{"ref_ring_write_slot"};
-    // Stage 5's result, one output per level b (pyramid_0 ... pyramid_13 in
-    // the compiled function), each (x, y, channel) at level b's size with 10
-    // channels:
-    //   0-3  test contrast: sustained A, RG, YV, transient A
-    //   4-7  reference contrast, the same channels
-    //   8    test log10 L_bkg
-    //   9    reference log10 L_bkg
-    // Levels from band_count on aren't used; pass any size (e.g. 1x1x10) and
-    // they're filled with 0.
-    Halide::GeneratorOutput<Buffer<float, 3>[cvvdp::kMaxBands]> pyramid{"pyramid"};
+    // One output per level b (levels_0 ... levels_13 in the compiled
+    // function), each (x, y, channel) at level b's size, with the channels
+    // listed above. Levels from band_count on aren't used; pass any size
+    // (e.g. 1x1) and they're filled with 0 (stage 5) or 1 (stage 6).
+    Halide::GeneratorOutput<Buffer<float, 3>[cvvdp::kMaxBands]> levels{"levels"};
 
     void generate() {
         const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma};
@@ -800,14 +1158,33 @@ public:
         test_pyr = spatial_decomposition(test_temporal, width, height, band_count, "test");
         ref_pyr = spatial_decomposition(ref_temporal, width, height, band_count, "ref");
 
-        for (int b = 0; b < cvvdp::kMaxBands; b++) {
-            // The clamps change nothing for the channels each branch is used
-            // for; they stop Halide thinking contrast channels 4-9 are read
-            // (the same reason as min(ch, 2) in temporal_channels).
-            pyramid[b](x, y, c) = select(c < 4, test_pyr.contrast[b](x, y, clamp(c, 0, 3)),
-                                         c < 8, ref_pyr.contrast[b](x, y, clamp(c - 4, 0, 3)),
-                                         c == 8, test_pyr.log_background[b](x, y),
-                                         ref_pyr.log_background[b](x, y));
+        if (stage == 5) {
+            for (int b = 0; b < cvvdp::kMaxBands; b++) {
+                // The clamps change nothing for the channels each branch is
+                // used for; they stop Halide thinking contrast channels 4-9
+                // are read (the same reason as min(ch, 2) in temporal_channels).
+                levels[b](x, y, c) = select(c < 4, test_pyr.contrast[b](x, y, clamp(c, 0, 3)),
+                                            c < 8, ref_pyr.contrast[b](x, y, clamp(c - 4, 0, 3)),
+                                            c == 8, test_pyr.log_background[b](x, y),
+                                            ref_pyr.log_background[b](x, y));
+            }
+        } else if (stage == 6) {
+            const Sensitivities s = contrast_sensitivity(test_pyr, ref_pyr, csf_curves,
+                                                         lum_adapt_reference, csf_extrapolate);
+            for (int b = 0; b < cvvdp::kMaxBands; b++) {
+                levels[b](x, y, c) = select(c < 4, s.test[b](x, y, clamp(c, 0, 3)),
+                                            s.ref[b](x, y, clamp(c - 4, 0, 3)));
+            }
+        } else if (stage == 7) {
+            const Sensitivities s = contrast_sensitivity(test_pyr, ref_pyr, csf_curves,
+                                                         lum_adapt_reference, csf_extrapolate);
+            masking = masked_differences(test_pyr, ref_pyr, s, band_count, lum_adapt_reference,
+                                         mask_p, mask_q, xcm_pow, d_max_pow, 4);
+            for (int b = 0; b < cvvdp::kMaxBands; b++) {
+                levels[b](x, y, c) = masking[b].difference(x, y, c);
+            }
+        } else {
+            std::abort();  // not a stage this pipeline can output
         }
     }
 
@@ -817,8 +1194,10 @@ public:
         }
         schedule_pyramid(test_pyr);
         schedule_pyramid(ref_pyr);
+        schedule_masking(masking);  // empty unless stage 7
+        const int channels = (stage == 5) ? 10 : (stage == 6) ? 8 : 4;
         for (int b = 0; b < cvvdp::kMaxBands; b++) {
-            pyramid[b].bound(c, 0, 10).parallel(y);
+            levels[b].bound(c, 0, channels).parallel(y);
         }
     }
 
@@ -826,6 +1205,7 @@ private:
     Var x{"x"}, y{"y"}, c{"c"};
     Func test_dkl, ref_dkl, test_temporal, ref_temporal;
     SpatialPyramid test_pyr, ref_pyr;
+    std::vector<MaskingLevel> masking;
 };
 
 // ---- cvvdp_image: images ------------------------------------------------------------
@@ -886,8 +1266,8 @@ using CvvdpImageU8 = CvvdpImage<uint8_t>;
 using CvvdpImageU16 = CvvdpImage<uint16_t>;
 using CvvdpTemporalDebugU8 = CvvdpTemporalDebug<uint8_t>;
 using CvvdpTemporalDebugU16 = CvvdpTemporalDebug<uint16_t>;
-using CvvdpPyramidDebugU8 = CvvdpPyramidDebug<uint8_t>;
-using CvvdpPyramidDebugU16 = CvvdpPyramidDebug<uint16_t>;
+using CvvdpLevelsDebugU8 = CvvdpLevelsDebug<uint8_t>;
+using CvvdpLevelsDebugU16 = CvvdpLevelsDebug<uint16_t>;
 
 }  // namespace
 
@@ -899,5 +1279,5 @@ HALIDE_REGISTER_GENERATOR(CvvdpImageU8, cvvdp_image_u8)
 HALIDE_REGISTER_GENERATOR(CvvdpImageU16, cvvdp_image_u16)
 HALIDE_REGISTER_GENERATOR(CvvdpTemporalDebugU8, cvvdp_temporal_debug_u8)
 HALIDE_REGISTER_GENERATOR(CvvdpTemporalDebugU16, cvvdp_temporal_debug_u16)
-HALIDE_REGISTER_GENERATOR(CvvdpPyramidDebugU8, cvvdp_pyramid_debug_u8)
-HALIDE_REGISTER_GENERATOR(CvvdpPyramidDebugU16, cvvdp_pyramid_debug_u16)
+HALIDE_REGISTER_GENERATOR(CvvdpLevelsDebugU8, cvvdp_levels_debug_u8)
+HALIDE_REGISTER_GENERATOR(CvvdpLevelsDebugU16, cvvdp_levels_debug_u16)

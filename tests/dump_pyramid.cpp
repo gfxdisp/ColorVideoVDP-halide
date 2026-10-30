@@ -1,16 +1,22 @@
-// Developer tool for tests/compare_pyramid.py: runs a pair of videos through
-// stages 1-5 frame by frame, exactly as main does (look-ahead, padding order,
-// cvvdp_pad for padding frames, ring buffers, temporal filters, band count),
-// but with the cvvdp_pyramid_debug pipeline for real frames, and saves stage
-// 5's result for the last frame.
+// Developer tool for tests/compare_pyramid.py (stage 5), compare_csf.py
+// (stage 6) and compare_masking.py (stage 7): runs a pair of videos through
+// stages 1 to <stage> frame by frame, exactly as main does (look-ahead,
+// padding order, cvvdp_pad for padding frames, ring buffers, temporal
+// filters, band count, CSF curves, masking values), but with a
+// cvvdp_levels_debug pipeline for real frames (cvvdp_pyramid_debug,
+// cvvdp_csf_debug or cvvdp_masking_debug), and saves that stage's result for
+// the last frame.
 //
-// Usage: dump_pyramid <test video> <ref video> <version> <display> <frames> <output.raw>
-// Only the first <frames> frames are used (as if the videos ended there).
-// Writes the last frame's levels 0 to band_count - 1 one after another, each
-// width_b * height_b * 10 float32 values: (x, y, channel) with x fastest and
-// the channels of cvvdp_pyramid_debug (test contrast x4, reference contrast
-// x4, test log10 L_bkg, reference log10 L_bkg). Level b is
-// ceil(w_{b-1} / 2) x ceil(h_{b-1} / 2).
+// Usage: dump_pyramid <stage> <test video> <ref video> <version> <display> <frames> <output.raw>
+// <stage> is 5, 6 or 7. Only the first <frames> frames are used (as if the
+// videos ended there). Writes the last frame's levels 0 to band_count - 1 one
+// after another, each width_b * height_b * channels float32 values: (x, y,
+// channel) with x fastest. Level b is ceil(w_{b-1} / 2) x ceil(h_{b-1} / 2).
+// The channels are those of cvvdp_levels_debug in the generator:
+//   stage 5 (10): test contrast x4, reference contrast x4, test log10 L_bkg,
+//                 reference log10 L_bkg
+//   stage 6 (8):  S_test x4, S_ref x4
+//   stage 7 (4):  D x4
 // Prints "<width> <height> <fl> <frames> <band count> <ppd>".
 
 #include <algorithm>
@@ -23,6 +29,12 @@
 
 #include "HalideBuffer.h"
 #include "bands.h"
+#include "csf.h"
+#include "cvvdp_csf_debug_u16.h"
+#include "cvvdp_csf_debug_u8.h"
+#include "cvvdp_masking_debug_u16.h"
+#include "cvvdp_masking_debug_u8.h"
+#include "masking.h"
 #include "cvvdp_pad_u16.h"
 #include "cvvdp_pad_u8.h"
 #include "cvvdp_params.h"
@@ -43,11 +55,19 @@ struct FramePair {
 }  // namespace
 
 int main(int argc, char **argv) {
-    if (argc != 7) {
-        std::fprintf(stderr, "Usage: dump_pyramid <test video> <ref video> <version> <display> "
-                     "<frames> <output.raw>\n");
+    if (argc != 8) {
+        std::fprintf(stderr, "Usage: dump_pyramid <stage> <test video> <ref video> <version> "
+                     "<display> <frames> <output.raw>\n");
         return 2;
     }
+    const int stage = std::atoi(argv[1]);
+    if (stage < 5 || stage > 7) {
+        std::fprintf(stderr, "error: stage must be 5, 6 or 7\n");
+        return 2;
+    }
+    const int channels = (stage == 5) ? 10 : (stage == 6) ? 8 : 4;
+    // Read the rest of the arguments as if the stage weren't there.
+    argv++;
     const cvvdp::VersionParams *version = nullptr;
     for (const cvvdp::VersionParams &v : cvvdp::kVersions) {
         if (std::string(argv[3]) == v.version) {
@@ -94,8 +114,15 @@ int main(int argc, char **argv) {
 
     const bool is_16_bit = test->bit_depth() > 8;
     decltype(&cvvdp_pad_u8) pad = is_16_bit ? cvvdp_pad_u16 : cvvdp_pad_u8;
-    decltype(&cvvdp_pyramid_debug_u8) debug =
-        is_16_bit ? cvvdp_pyramid_debug_u16 : cvvdp_pyramid_debug_u8;
+    // All these pipelines share one signature (see cvvdp_levels_debug).
+    decltype(&cvvdp_pyramid_debug_u8) debug = nullptr;
+    if (stage == 5) {
+        debug = is_16_bit ? cvvdp_pyramid_debug_u16 : cvvdp_pyramid_debug_u8;
+    } else if (stage == 6) {
+        debug = is_16_bit ? cvvdp_csf_debug_u16 : cvvdp_csf_debug_u8;
+    } else {
+        debug = is_16_bit ? cvvdp_masking_debug_u16 : cvvdp_masking_debug_u8;
+    }
     const bool sub_x = test->chroma_subsampling() != ChromaSubsampling::Yuv444;
     const bool sub_y = test->chroma_subsampling() == ChromaSubsampling::Yuv420;
     const bool bt2020 = test->color_matrix() == ColorMatrix::Bt2020;
@@ -104,6 +131,10 @@ int main(int argc, char **argv) {
     Halide::Runtime::Buffer<float, 2> rgb2dkl = cvvdp::rgb2dkl_buffer(*display);
     Halide::Runtime::Buffer<float, 2> filters = cvvdp::temporal_filters(test->frames_per_second());
     cvvdp::RingBuffers rings(width, height, fl);
+    Halide::Runtime::Buffer<float, 3> csf_curves =
+        cvvdp::csf_curves(bands, version->sensitivity_correction);
+    // Not const: Halide takes buffers as non-const halide_buffer_t pointers.
+    cvvdp::MaskingParams masking = cvvdp::masking_params(*version);
 
     // Padding, as main does it: main decodes min(fl, N) frames ahead.
     const int decoded_ahead = std::min(fl, static_cast<int>(frames.size()));
@@ -121,15 +152,15 @@ int main(int argc, char **argv) {
     }
 
     // One output buffer per level: the real size for the levels in use,
-    // 1x1 for the rest (the pipeline fills those with 0).
+    // 1x1 for the rest (the pipeline fills those with a constant).
     std::vector<Halide::Runtime::Buffer<float, 3>> levels;
     int level_width = width;
     int level_height = height;
     for (int b = 0; b < cvvdp::kMaxBands; b++) {
         if (b < band_count) {
-            levels.emplace_back(level_width, level_height, 10);
+            levels.emplace_back(level_width, level_height, channels);
         } else {
-            levels.emplace_back(1, 1, 10);
+            levels.emplace_back(1, 1, channels);
         }
         level_width = (level_width + 1) / 2;
         level_height = (level_height + 1) / 2;
@@ -142,10 +173,12 @@ int main(int argc, char **argv) {
         if (debug(pair.test.y, pair.test.u, pair.test.v, pair.ref.y, pair.ref.u, pair.ref.v, bits,
                   sub_x, sub_y, bt2020, eotf, display->y_peak, display->y_black, display->y_refl,
                   display->gamma, rgb2dkl, rings.test, rings.ref, slot, filters, band_count,
+                  csf_curves, version->lum_adapt_reference, version->csf_extrapolate,
+                  masking.mask_p, masking.mask_q, masking.xcm_pow, masking.d_max_pow,
                   test_slot, ref_slot, levels[0], levels[1], levels[2], levels[3], levels[4],
                   levels[5], levels[6], levels[7], levels[8], levels[9], levels[10], levels[11],
                   levels[12], levels[13]) != 0) {
-            std::fprintf(stderr, "error: pyramid debug pipeline failed\n");
+            std::fprintf(stderr, "error: stage %d debug pipeline failed\n", stage);
             return 1;
         }
     }

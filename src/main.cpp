@@ -1,7 +1,7 @@
 // cvvdp_halide: ColorVideoVDP in Halide.
 //
 // Usage: cvvdp_halide --test <file> --ref <file> [--version V] [--display NAME]
-//                     [--heatmap <file>]
+//                     [--heatmap <file>] [--frame-q <file>]
 //
 // Inputs are either two images (PNG/JPEG) or two videos. Prints "JOD: <score>"
 // and "Time: <ms> ms"; tests/compare_reference.py reads these lines.
@@ -15,9 +15,9 @@
 //      padding frames (only written into the ring buffers), then the real
 //      frames, each of which returns a quality value Q.
 //   4. It pools the per-frame Q values into the final JOD score.
-// The Halide pipelines (src/generators/cvvdp_generator.cpp) so far do stages
-// 1-4 (input -> display model -> A, RG, YV -> temporal filtering); Q and the
-// pooling are not written yet.
+// For videos, the Halide pipelines (src/generators/cvvdp_generator.cpp) do
+// stages 1-9 (up to each frame's Q); the heatmap (stage 10) is not written
+// yet. The image pipeline only does stages 1-3 so far, so images score NaN.
 
 #include <algorithm>
 #include <cctype>
@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
@@ -33,6 +34,8 @@
 
 #include "HalideBuffer.h"
 #include "bands.h"
+#include "csf.h"
+#include "masking.h"
 #include "cvvdp_frame_u16.h"
 #include "cvvdp_frame_u8.h"
 #include "cvvdp_image_u16.h"
@@ -57,6 +60,7 @@ struct Options {
     std::string display = "standard_4k";
     cvvdp::DisplayParams display_params{};  // looked up from `display`
     std::string heatmap_path;  // empty: no heatmap
+    std::string frame_q_path;  // empty: don't save the per-frame Q values
 };
 
 void print_usage() {
@@ -75,7 +79,9 @@ void print_usage() {
     std::fprintf(stderr,
                  "  --display NAME   display model from data/display_models.json\n"
                  "                   (default standard_4k)\n"
-                 "  --heatmap FILE   also save a per-pixel difference heatmap to FILE\n");
+                 "  --heatmap FILE   also save a per-pixel difference heatmap to FILE\n"
+                 "  --frame-q FILE   also save each frame's Q (before pooling over\n"
+                 "                   frames) to FILE, one per line\n");
 }
 
 const cvvdp::VersionParams *find_version(const std::string &name) {
@@ -118,6 +124,8 @@ std::optional<Options> parse_args(int argc, char **argv) {
             options.display = value;
         } else if (arg == "--heatmap") {
             options.heatmap_path = value;
+        } else if (arg == "--frame-q") {
+            options.frame_q_path = value;
         } else {
             std::fprintf(stderr, "error: unknown option '%s'\n\n", arg.c_str());
             print_usage();
@@ -281,6 +289,15 @@ struct VideoPipelines {
     Halide::Runtime::Buffer<float, 2> rgb2dkl;
     Halide::Runtime::Buffer<float, 2> temporal_filters;  // (fl, 4), from the fps
     int band_count;  // spatial frequency bands, from choose_bands()
+    // Stage 6: the CSF table interpolated at each band's frequency (32, 4,
+    // kMaxBands), and the version's flags for the per-pixel lookup.
+    Halide::Runtime::Buffer<float, 3> csf_curves;
+    bool lum_adapt_reference;
+    bool csf_extrapolate;
+    cvvdp::MaskingParams masking;  // stage 7: the version's masking values
+    // Stage 9: the version's transient channel weight and baseband weights.
+    float ch_trans_w;
+    Halide::Runtime::Buffer<float, 1> baseband_weight;  // (4)
 };
 
 VideoPipelines make_video_pipelines(const VideoReader &reader, const cvvdp::DisplayParams &display) {
@@ -295,7 +312,11 @@ VideoPipelines make_video_pipelines(const VideoReader &reader, const cvvdp::Disp
     p.display = display;
     p.rgb2dkl = cvvdp::rgb2dkl_buffer(display);
     p.temporal_filters = cvvdp::temporal_filters(reader.frames_per_second());
-    p.band_count = 0;  // set by run_videos once the bands are chosen
+    // Set by run_videos once the bands are chosen.
+    p.band_count = 0;
+    p.lum_adapt_reference = false;
+    p.csf_extrapolate = false;
+    p.ch_trans_w = 0.0f;
     return p;
 }
 
@@ -332,7 +353,10 @@ std::optional<float> run_frame(VideoPipelines &p, FramePair &pair, cvvdp::RingBu
                             p.bt2020,
                             static_cast<int>(dm.eotf), dm.y_peak, dm.y_black, dm.y_refl, dm.gamma,
                             p.rgb2dkl, rings.test, rings.ref, slot, p.temporal_filters,
-                            p.band_count, test_ring_write_slot, ref_ring_write_slot, q, heatmap);
+                            p.band_count, p.csf_curves, p.lum_adapt_reference, p.csf_extrapolate,
+                            p.masking.mask_p, p.masking.mask_q, p.masking.xcm_pow,
+                            p.masking.d_max_pow, p.ch_trans_w, p.baseband_weight,
+                            test_ring_write_slot, ref_ring_write_slot, q, heatmap);
     if (err != 0) {
         std::fprintf(stderr, "error: the frame pipeline failed (%d)\n", err);
         return std::nullopt;
@@ -424,6 +448,15 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
         return std::nullopt;
     }
     pipelines.band_count = static_cast<int>(bands->size());
+    pipelines.csf_curves = cvvdp::csf_curves(*bands, options.version->sensitivity_correction);
+    pipelines.lum_adapt_reference = options.version->lum_adapt_reference;
+    pipelines.csf_extrapolate = options.version->csf_extrapolate;
+    pipelines.masking = cvvdp::masking_params(*options.version);
+    pipelines.ch_trans_w = options.version->ch_trans_w;
+    pipelines.baseband_weight = Halide::Runtime::Buffer<float, 1>(4);
+    for (int c = 0; c < 4; c++) {
+        pipelines.baseband_weight(c) = options.version->baseband_weight[c];
+    }
 
     // Padding: fill the fl-1 slots before frame 0, oldest first. Padding
     // frame -k (k = fl-1 down to 1) is frame 0 (replicate) or frame k
@@ -469,6 +502,53 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
     return q_per_frame;
 }
 
+// ---- Pooling over frames and the JOD score -----------------------------------------
+
+// The official safe_pow, in float32: (x + 1e-5)^p - 1e-5^p.
+float safe_pow(float x, float p) {
+    const float epsilon = 0.00001f;
+    return std::pow(x + epsilon, p) - std::pow(epsilon, p);
+}
+
+// A video's JOD score from its frames' Q (the end of the official
+// do_pooling_and_jods, and met2jod), in float32 like the official:
+//   Q = lp_norm over frames of Q_frame, beta_t (2), averaged
+//     = safe_pow(mean of safe_pow(Q_frame, 2), 1/2)
+//   JOD = 10 - jod_a * Q^jod_exp           for Q > 0.1
+//   JOD = 10 - jod_a * 0.1^(jod_exp-1) * Q  for Q <= 0.1 (a straight line
+//         with the same value at 0.1: the power is too steep near 0)
+float video_jod(const std::vector<float> &q_per_frame, const cvvdp::VersionParams &version) {
+    // The frames' sum in double, so a long video's total doesn't lose
+    // precision; the official sums in float32 with pairwise steps.
+    double sum = 0.0;
+    for (float q : q_per_frame) {
+        sum += safe_pow(q, cvvdp::kBetaT);
+    }
+    const float mean = static_cast<float>(sum / static_cast<double>(q_per_frame.size()));
+    const float q = safe_pow(mean, 1.0f / cvvdp::kBetaT);
+
+    const float q_t = 0.1f;
+    if (q <= q_t) {
+        const float jod_a_p = version.jod_a * std::pow(q_t, version.jod_exp - 1.0f);
+        return 10.0f - jod_a_p * q;
+    }
+    return 10.0f - version.jod_a * std::pow(q, version.jod_exp);
+}
+
+// Writes one Q per line (full float precision). Returns false on error.
+bool write_frame_q(const std::string &path, const std::vector<float> &q_per_frame) {
+    std::ofstream file(path);
+    if (!file) {
+        std::fprintf(stderr, "error: can't write '%s'\n", path.c_str());
+        return false;
+    }
+    file.precision(9);
+    for (float q : q_per_frame) {
+        file << q << '\n';
+    }
+    return static_cast<bool>(file);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -497,10 +577,17 @@ int main(int argc, char **argv) {
     const std::chrono::duration<double, std::milli> elapsed =
         std::chrono::steady_clock::now() - start;
 
-    // TODO (with the Halide pipeline): pool the per-frame Q values into a
-    // JOD score. Until then the score is NaN.
-    const float jod = std::numeric_limits<float>::quiet_NaN();
+    if (!options->frame_q_path.empty() && !write_frame_q(options->frame_q_path, *q_per_frame)) {
+        return 1;
+    }
+    // The image pipeline doesn't produce Q yet (stages 4-10 are missing).
+    const float jod = test_is_image ? std::numeric_limits<float>::quiet_NaN()
+                                    : video_jod(*q_per_frame, *options->version);
     std::printf("JOD: %.6f\n", jod);
     std::printf("Time: %.3f ms\n", elapsed.count());
+#ifdef CVVDP_PROFILE
+    // Built with -DCVVDP_PROFILE=ON: the time spent in each pipeline stage.
+    halide_profiler_report(nullptr);
+#endif
     return 0;
 }

@@ -45,6 +45,10 @@ struct VersionParams {
     // bands.h. Not in the official parameter files: the two versions'
     // lpyr_dec code differs here.
     int bands_below_min_freq;
+    // Above the CSF table's highest luminance (10000 cd/m^2): true: continue
+    // the last segment (0.6.0's interp1d_equally_spaced); false: hold the
+    // top value (0.5.6's interp1q). Not in the official parameter files.
+    bool csf_extrapolate;
 };
 
 // Parameters shared by both versions.

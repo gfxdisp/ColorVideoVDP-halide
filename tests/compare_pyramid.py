@@ -131,7 +131,7 @@ def main():
         name = f"{Path(test_name).stem}, {display}, {version}, frame {frame_count - 1}"
         test_path, ref_path = REPO / "videos" / test_name, REPO / "videos" / ref_name
         raw = args.work_dir / "pyramid.raw"
-        result = subprocess.run([exe, str(test_path), str(ref_path), version, display,
+        result = subprocess.run([exe, "5", str(test_path), str(ref_path), version, display,
                                  str(frame_count), str(raw)], capture_output=True, text=True)
         if result.returncode != 0:
             failures += 1

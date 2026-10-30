@@ -24,6 +24,11 @@ cvvdp_generate_displays("${CMAKE_SOURCE_DIR}/data/display_models.json"
                         "${CMAKE_SOURCE_DIR}/data/color_spaces.json"
                         "${CMAKE_BINARY_DIR}/generated/display_models.h")
 
+# ---- CSF table: data/csf_lut_weber_fixed_size.json -> csf_lut.h ---------------
+include(cmake/generate_csf_lut.cmake)
+cvvdp_generate_csf_lut("${CMAKE_SOURCE_DIR}/data/csf_lut_weber_fixed_size.json"
+                       "${CMAKE_BINARY_DIR}/generated/csf_lut.h")
+
 # ---- Build-time: generator -> static libraries + headers -------------------
 # The generator links libHalide and runs during the build, emitting one
 # library + header per pipeline, compiled for Halide_TARGET (default: this
@@ -32,18 +37,35 @@ add_halide_generator(cvvdp.generator SOURCES src/generators/cvvdp_generator.cpp)
 # The Halide install is Release-only, so the generator always uses the Release
 # C++ runtime; otherwise Debug builds fail to link it.
 set_target_properties(cvvdp.generator PROPERTIES MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
-target_include_directories(cvvdp.generator PRIVATE src)  # display_model.h
+target_include_directories(cvvdp.generator PRIVATE src  # cvvdp_params.h, eotf.h
+                           "${CMAKE_BINARY_DIR}/generated")  # csf_lut.h
+
+# Profiling: with -DCVVDP_PROFILE=ON, the frame pipelines are built with
+# Halide's profiler, which prints the time spent in each Func when the
+# program exits. Off by default: it slows the pipeline down a little.
+option(CVVDP_PROFILE "Build the frame pipelines with Halide's profiler" OFF)
+set(runtime_target host)
+set(frame_features "")
+if (CVVDP_PROFILE)
+  set(runtime_target host-profile)
+  set(frame_features FEATURES profile)
+endif ()
 
 # One Halide runtime shared by all the pipelines.
-add_halide_runtime(cvvdp_runtime TARGETS host)
+add_halide_runtime(cvvdp_runtime TARGETS ${runtime_target})
 
 # cvvdp_pad (padding frames), cvvdp_frame (video frames) and cvvdp_image,
 # each for 8-bit (_u8) and 16-bit (_u16) input samples.
 set(cvvdp_pipelines "")
 foreach (pipeline IN ITEMS pad frame image)
   foreach (bits IN ITEMS u8 u16)
+    set(features "")
+    if (pipeline STREQUAL "frame")
+      set(features ${frame_features})
+    endif ()
     add_halide_library(cvvdp_${pipeline}_${bits} FROM cvvdp.generator
                        GENERATOR cvvdp_${pipeline}_${bits}
+                       ${features}
                        USE_RUNTIME cvvdp_runtime)
     list(APPEND cvvdp_pipelines cvvdp_${pipeline}_${bits})
   endforeach ()
@@ -53,9 +75,12 @@ endforeach ()
 # No Halide::Halide here: the app only needs the generated pipeline and its
 # runtime, not the large LLVM-based Halide.dll.
 add_executable(cvvdp_halide src/main.cpp src/video_reader.cpp src/display_model.cpp
-               src/temporal.cpp src/bands.cpp)
+               src/temporal.cpp src/bands.cpp src/csf.cpp src/masking.cpp)
 target_link_libraries(cvvdp_halide PRIVATE ${cvvdp_pipelines} cvvdp_runtime
                       Halide::ImageIO Halide::Tools)
+if (CVVDP_PROFILE)
+  target_compile_definitions(cvvdp_halide PRIVATE CVVDP_PROFILE)  # main prints the report
+endif ()
 target_include_directories(cvvdp_halide PRIVATE "${CMAKE_BINARY_DIR}/generated"
                            ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(cvvdp_halide PRIVATE ${FFMPEG_LIBRARY_DIRS})
@@ -94,19 +119,30 @@ target_link_directories(dump_temporal PRIVATE ${FFMPEG_LIBRARY_DIRS})
 target_link_libraries(dump_temporal PRIVATE cvvdp_pad_u8 cvvdp_pad_u16 cvvdp_temporal_debug_u8
                       cvvdp_temporal_debug_u16 cvvdp_runtime ${FFMPEG_LIBRARIES})
 
-# Stages 1-5 for tests/compare_pyramid.py, the same way as stage 4 above.
+# Stages 1-5, 1-6 and 1-7 for tests/compare_pyramid.py, compare_csf.py and
+# compare_masking.py: the cvvdp_levels_debug generator built once per stage
+# (cvvdp_pyramid_debug, cvvdp_csf_debug, cvvdp_masking_debug), and a tool
+# that runs videos through any of them like main does.
+set(levels_debug_pipelines "")
 foreach (bits IN ITEMS u8 u16)
-  add_halide_library(cvvdp_pyramid_debug_${bits} FROM cvvdp.generator
-                     GENERATOR cvvdp_pyramid_debug_${bits}
-                     USE_RUNTIME cvvdp_runtime)
+  foreach (stage_name IN ITEMS pyramid:5 csf:6 masking:7)
+    string(REPLACE ":" ";" stage_name "${stage_name}")
+    list(GET stage_name 0 name)
+    list(GET stage_name 1 stage)
+    add_halide_library(cvvdp_${name}_debug_${bits} FROM cvvdp.generator
+                       GENERATOR cvvdp_levels_debug_${bits}
+                       PARAMS stage=${stage}
+                       USE_RUNTIME cvvdp_runtime)
+    list(APPEND levels_debug_pipelines cvvdp_${name}_debug_${bits})
+  endforeach ()
 endforeach ()
 add_executable(dump_pyramid tests/dump_pyramid.cpp src/video_reader.cpp
-               src/display_model.cpp src/temporal.cpp src/bands.cpp)
+               src/display_model.cpp src/temporal.cpp src/bands.cpp src/csf.cpp src/masking.cpp)
 target_include_directories(dump_pyramid PRIVATE src "${CMAKE_BINARY_DIR}/generated"
                            ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(dump_pyramid PRIVATE ${FFMPEG_LIBRARY_DIRS})
-target_link_libraries(dump_pyramid PRIVATE cvvdp_pad_u8 cvvdp_pad_u16 cvvdp_pyramid_debug_u8
-                      cvvdp_pyramid_debug_u16 cvvdp_runtime ${FFMPEG_LIBRARIES})
+target_link_libraries(dump_pyramid PRIVATE cvvdp_pad_u8 cvvdp_pad_u16 ${levels_debug_pipelines}
+                      cvvdp_runtime ${FFMPEG_LIBRARIES})
 
 # Display ppd and the spatial frequency bands, for tests/compare_bands.py.
 add_executable(dump_bands tests/dump_bands.cpp src/display_model.cpp src/bands.cpp)
@@ -155,6 +191,24 @@ if (EXISTS "${CVVDP_TEST_PYTHON}")
            COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_pyramid.py $<TARGET_FILE:dump_pyramid>
                    --work-dir "${CMAKE_BINARY_DIR}/pyramid_cases"
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  # Stage 6 (contrast sensitivity) against the official castleCSF, in both
+  # versions' adaptation modes.
+  add_test(NAME csf_matches_pytorch
+           COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_csf.py $<TARGET_FILE:dump_pyramid>
+                   --work-dir "${CMAKE_BINARY_DIR}/csf_cases"
+           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  # Stage 7 (masking and the baseband difference) against the official code.
+  add_test(NAME masking_matches_pytorch
+           COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_masking.py $<TARGET_FILE:dump_pyramid>
+                   --work-dir "${CMAKE_BINARY_DIR}/masking_cases"
+           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  # Whole videos (stages 1-9, frame pooling, JOD) against the official metric.
+  # Runs the official metric on CPU, so it takes a couple of minutes.
+  add_test(NAME video_jod_matches_pytorch
+           COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_jod.py $<TARGET_FILE:cvvdp_halide>
+                   --work-dir "${CMAKE_BINARY_DIR}/jod_cases"
+           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  set_tests_properties(video_jod_matches_pytorch PROPERTIES TIMEOUT 1800)
 else ()
   message(STATUS "No Python at CVVDP_TEST_PYTHON; skipping the PyTorch reference test")
 endif ()
