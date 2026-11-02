@@ -44,18 +44,35 @@ target_include_directories(cvvdp.generator PRIVATE src  # cvvdp_params.h, eotf.h
 # Halide's profiler, which prints the time spent in each Func when the
 # program exits. Off by default: it slows the pipeline down a little.
 option(CVVDP_PROFILE "Build the frame pipelines with Halide's profiler" OFF)
+
+# GPU: with CVVDP_CUDA (on by default), the video pipelines (cvvdp_pad and
+# cvvdp_frame) are also built for CUDA, as cvvdp_pad_cuda_* and
+# cvvdp_frame_cuda_*, and main picks CPU or GPU when it runs (--device).
+# Halide generates the GPU code itself, so building needs no CUDA toolkit;
+# running on the GPU needs only the NVIDIA driver. Compute capability 6.1 is
+# Pascal (GTX 10xx); newer GPUs run it too. Turn it off to halve the build.
+option(CVVDP_CUDA "Also build CUDA versions of the video pipelines" ON)
+set(cuda_features cuda cuda_capability_61)
+
+# One Halide runtime shared by all the pipelines, with whatever the
+# pipelines need: the profiler, the CUDA device interface.
 set(runtime_target host)
 set(frame_features "")
 if (CVVDP_PROFILE)
-  set(runtime_target host-profile)
-  set(frame_features FEATURES profile)
+  string(APPEND runtime_target "-profile")
+  list(APPEND frame_features profile)
 endif ()
-
-# One Halide runtime shared by all the pipelines.
+if (CVVDP_CUDA)
+  foreach (feature IN LISTS cuda_features)
+    string(APPEND runtime_target "-${feature}")
+  endforeach ()
+endif ()
 add_halide_runtime(cvvdp_runtime TARGETS ${runtime_target})
 
 # cvvdp_pad (padding frames), cvvdp_frame (video frames) and cvvdp_image,
-# each for 8-bit (_u8) and 16-bit (_u16) input samples.
+# each for 8-bit (_u8) and 16-bit (_u16) input samples; with CVVDP_CUDA,
+# also cvvdp_pad_cuda_* and cvvdp_frame_cuda_*. The same generator makes
+# both: its schedule() picks the GPU schedule when the target has a GPU.
 set(cvvdp_pipelines "")
 foreach (pipeline IN ITEMS pad frame image)
   foreach (bits IN ITEMS u8 u16)
@@ -63,11 +80,25 @@ foreach (pipeline IN ITEMS pad frame image)
     if (pipeline STREQUAL "frame")
       set(features ${frame_features})
     endif ()
+    if (features)
+      set(features FEATURES ${features})
+    endif ()
     add_halide_library(cvvdp_${pipeline}_${bits} FROM cvvdp.generator
                        GENERATOR cvvdp_${pipeline}_${bits}
                        ${features}
                        USE_RUNTIME cvvdp_runtime)
     list(APPEND cvvdp_pipelines cvvdp_${pipeline}_${bits})
+    if (CVVDP_CUDA AND NOT pipeline STREQUAL "image")
+      set(features ${cuda_features})
+      if (pipeline STREQUAL "frame")
+        list(APPEND features ${frame_features})
+      endif ()
+      add_halide_library(cvvdp_${pipeline}_cuda_${bits} FROM cvvdp.generator
+                         GENERATOR cvvdp_${pipeline}_${bits}
+                         FEATURES ${features}
+                         USE_RUNTIME cvvdp_runtime)
+      list(APPEND cvvdp_pipelines cvvdp_${pipeline}_cuda_${bits})
+    endif ()
   endforeach ()
 endforeach ()
 
@@ -80,6 +111,9 @@ target_link_libraries(cvvdp_halide PRIVATE ${cvvdp_pipelines} cvvdp_runtime
                       Halide::ImageIO Halide::Tools)
 if (CVVDP_PROFILE)
   target_compile_definitions(cvvdp_halide PRIVATE CVVDP_PROFILE)  # main prints the report
+endif ()
+if (CVVDP_CUDA)
+  target_compile_definitions(cvvdp_halide PRIVATE CVVDP_CUDA)  # main offers --device cuda
 endif ()
 target_include_directories(cvvdp_halide PRIVATE "${CMAKE_BINARY_DIR}/generated"
                            ${FFMPEG_INCLUDE_DIRS})

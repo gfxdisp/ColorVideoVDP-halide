@@ -4,7 +4,8 @@
 //   cvvdp_pad_*    Padding frames: colour-transform one test and one reference
 //                  frame into their ring buffer slots, nothing else.
 //   cvvdp_frame_*  Real video frames: the same, then the rest of the metric
-//                  using the ring buffers; outputs Q and the heatmap.
+//                  using the ring buffers; outputs Q. (The heatmap output
+//                  is commented out for now: it will be optional.)
 //   cvvdp_image_*  Images: no ring buffers or temporal channels.
 //   cvvdp_temporal_debug_*  Tests only: stages 1-4, outputting stage 4's
 //                  result so it can be checked against the official code.
@@ -160,6 +161,16 @@ void store_vectorized(Func f, int vector_size) {
     f.compute_root().vectorize(x, vector_size, kTail).parallel(y, kRowsPerTask, kTail);
 }
 
+// One specialized copy of f's loops per EOTF (see schedule_slot). Call after
+// the rest of f's schedule, which every copy then shares.
+void specialize_eotf(Func f, const Expr &eotf) {
+    for (cvvdp::Eotf which : {cvvdp::Eotf::Srgb, cvvdp::Eotf::Pq, cvvdp::Eotf::Hlg,
+                              cvvdp::Eotf::Linear}) {
+        f.specialize(is_eotf(eotf, which));
+    }
+    // Anything else is Eotf::Gamma, the select()'s last case.
+}
+
 // Schedules the colour stage (or a ring slot output): channels innermost
 // (all 3 come from the same RGB values), x in vectors, rows in parallel, and
 // one specialized copy of the loop per EOTF. Without specialize(), every
@@ -172,11 +183,42 @@ void schedule_slot(Func slot, const Expr &eotf, int vector_size) {
         .unroll(c)
         .vectorize(x, vector_size, kTail)
         .parallel(y, kRowsPerTask, kTail);
-    for (cvvdp::Eotf which : {cvvdp::Eotf::Srgb, cvvdp::Eotf::Pq, cvvdp::Eotf::Hlg,
-                              cvvdp::Eotf::Linear}) {
-        slot.specialize(is_eotf(eotf, which));
+    specialize_eotf(slot, eotf);
+}
+
+// ---- GPU schedule building blocks (CUDA, Vulkan) -------------------------------------
+//
+// On a GPU every stored (compute_root) Func, or each stage of one, becomes
+// its own kernel. gpu_tile splits the image into tiles of kGpuTile x
+// kGpuTile pixels: each tile is a block, each pixel in it a thread. A simple
+// first schedule, the same structure as the CPU one; tuning comes later.
+
+constexpr int kGpuTile = 16;
+// Threads per block for 1D work (one thread per row, e.g. the row sums).
+constexpr int kGpuThreads1d = 64;
+// How many partial sums each row of a reduction is split into on the GPU,
+// one per thread (as the CPU's vector lanes, but wider).
+constexpr int kGpuLanes = 32;
+
+// A stored Func with arguments (x, y[, c]) as one GPU kernel: a thread per
+// pixel in 16x16 tiles, looping over the channels inside the thread.
+void gpu_store(Func f) {
+    Var x = f.args()[0], y = f.args()[1];
+    Var xi(f.name() + "_xi"), yi(f.name() + "_yi");
+    f.compute_root();
+    if (f.dimensions() >= 3) {
+        f.reorder(f.args()[2], x, y);
     }
-    // Anything else is Eotf::Gamma, the select()'s last case.
+    f.gpu_tile(x, y, xi, yi, kGpuTile, kGpuTile, kTail);
+}
+
+// The GPU version of schedule_slot: the colour stage (or a ring slot
+// output), channels unrolled inside each thread, one kernel per EOTF.
+void schedule_slot_gpu(Func slot, const Expr &eotf) {
+    Var x = slot.args()[0], y = slot.args()[1], c = slot.args()[2];
+    Var xi(slot.name() + "_xi"), yi(slot.name() + "_yi");
+    slot.bound(c, 0, 3).reorder(c, x, y).unroll(c).gpu_tile(x, y, xi, yi, kGpuTile, kGpuTile, kTail);
+    specialize_eotf(slot, eotf);
 }
 
 // From pycvvdp/display_model.py (vvdp_display_photo_eotf.forward):
@@ -380,7 +422,10 @@ struct SpatialPyramid {
     std::vector<Func> expanded, expand_vertical;
     // The baseband's background: the mean over the level of max(g[b] channel
     // 0, 0.01). A single value (no arguments); only used at the baseband level.
-    std::vector<Func> baseband_mean;
+    // baseband_sum is the sum it divides, kept with the domain it sums over
+    // (baseband_pixels) so the GPU schedule can split it by rows.
+    std::vector<Func> baseband_mean, baseband_sum;
+    std::vector<RDom> baseband_pixels;
     // The band as weber contrast, (x, y, c), multiplied by 2 for the middle
     // bands as the official get_band does.
     std::vector<Func> contrast;
@@ -444,6 +489,8 @@ SpatialPyramid spatial_decomposition(const Func &channels, const Expr &width, co
         Func mean_of_level(level + "_baseband_bkg");
         mean_of_level() = mean() / cast<float>(pyr.width[b] * pyr.height[b]);
         pyr.baseband_mean.push_back(mean_of_level);
+        pyr.baseband_sum.push_back(mean);
+        pyr.baseband_pixels.push_back(r);
         Expr baseband_contrast = min(g(x, y, c) / mean_of_level(), 1000.0f);
         Expr baseband_log_bkg = log(mean_of_level()) / std::log(10.0f);
         Expr is_baseband = b == band_count - 1;
@@ -504,6 +551,38 @@ void schedule_pyramid(const SpatialPyramid &pyr, int vector_size) {
                 f.compute_root();
             }
         }
+    }
+}
+
+// Sums a whole level on the GPU: split into one sum per row (rfactor), a
+// thread per row, then the row sums added by a single GPU thread. (A single
+// thread summing the whole level would take milliseconds at level 0.)
+// sum: a Func with one update that sums over `pixels` (x, then y).
+void schedule_level_sum_gpu(Func sum, const RDom &pixels) {
+    // gpu_tile(v, v_thread, n): v now numbers the blocks, v_thread the n
+    // threads in each.
+    Var row(sum.name() + "_row"), row_thread(sum.name() + "_row_thread");
+    Func rows = sum.update().rfactor(pixels.y, row);
+    rows.compute_root().gpu_tile(row, row_thread, kGpuThreads1d, kTail);
+    rows.update().gpu_tile(row, row_thread, kGpuThreads1d, kTail);
+    sum.compute_root().gpu_single_thread();
+    sum.update().gpu_single_thread();
+}
+
+// The GPU version of schedule_pyramid: the same Funcs stored, each as a GPU
+// kernel (gpu_store). The baseband mean's sum is split by rows; the mean
+// itself (the sum divided by the pixel count) stays inline.
+void schedule_pyramid_gpu(const SpatialPyramid &pyr) {
+    for (int b = 0; b < cvvdp::kMaxBands; b++) {
+        if (b > 0) {
+            gpu_store(pyr.gaussian[b]);
+            gpu_store(pyr.reduce_vertical[b]);
+        }
+        if (pyr.expanded[b].defined()) {
+            gpu_store(pyr.expanded[b]);
+            gpu_store(pyr.expand_vertical[b]);
+        }
+        schedule_level_sum_gpu(pyr.baseband_sum[b], pyr.baseband_pixels[b]);
     }
 }
 
@@ -824,6 +903,47 @@ void schedule_masking(const std::vector<MaskingLevel> &levels, int vector_size) 
     }
 }
 
+// The GPU version of schedule_masking: the same three Funcs stored, each as
+// a GPU kernel.
+void schedule_masking_gpu(const std::vector<MaskingLevel> &levels) {
+    for (const MaskingLevel &level : levels) {
+        for (Func f : {level.masker, level.blur_vertical, level.masker_power}) {
+            if (f.defined()) {
+                gpu_store(f);
+            }
+        }
+    }
+}
+
+// The GPU version of schedule_pooling, the same two splits:
+//   1. each level's sum into one sum per row, rows(row, c);
+//   2. each row's sum into kGpuLanes partial sums, lanes(lane, row, c):
+//      pixel x goes to lane x % kGpuLanes.
+// lanes is one kernel with a thread per (lane, row), in 32 x 8 blocks, each
+// summing every kGpuLanes-th pixel of its row (this is where D and everything
+// inline before it is evaluated); rows adds the lanes, a thread per row; a
+// single thread adds the rows. q, the frame's value from all the sums, is
+// computed by a single thread too, so nothing is copied back to the CPU but
+// that one float.
+void schedule_pooling_gpu(const PoolingFuncs &pooling) {
+    for (int b = 0; b < cvvdp::kMaxBands; b++) {
+        Func sum = pooling.band_sum[b];
+        const RDom &pixels = pooling.pixels[b];
+        // In gpu_tile, the original variables number the blocks and the
+        // *_thread ones the threads in each block.
+        Var row("row"), lane("lane"), row_thread("row_thread"), lane_thread("lane_thread");
+        RVar x_group("x_group"), x_lane("x_lane");
+        Func rows = sum.update().rfactor(pixels.y, row);
+        Func lanes = rows.update().split(pixels.x, x_group, x_lane, kGpuLanes).rfactor(x_lane, lane);
+        sum.compute_root().gpu_single_thread();
+        sum.update().gpu_single_thread();
+        rows.compute_root().gpu_tile(row, row_thread, kGpuThreads1d, kTail);
+        rows.update().gpu_tile(row, row_thread, kGpuThreads1d, kTail);
+        lanes.compute_root().gpu_tile(lane, row, lane_thread, row_thread, kGpuLanes, 8, kTail);
+        lanes.update().gpu_tile(lane, row, lane_thread, row_thread, kGpuLanes, 8, kTail);
+    }
+}
+
 // Note on syntax: the generators are class templates (for the sample type T),
 // so the usual shorthand Input<...>/Output<...> isn't visible inside them (C++
 // doesn't look names up in a base class that depends on a template
@@ -876,6 +996,12 @@ public:
     }
 
     void schedule() {
+        if (this->get_target().has_gpu_feature()) {
+            // GPU build (CUDA or Vulkan): the slots are on the GPU too.
+            schedule_slot_gpu(test_ring_write_slot, eotf);
+            schedule_slot_gpu(ref_ring_write_slot, eotf);
+            return;
+        }
         const int vector_size = this->template natural_vector_size<float>();
         schedule_slot(test_ring_write_slot, eotf, vector_size);
         schedule_slot(ref_ring_write_slot, eotf, vector_size);
@@ -938,7 +1064,8 @@ public:
     Halide::GeneratorOutput<Buffer<float, 3>> test_ring_write_slot{"test_ring_write_slot"};
     Halide::GeneratorOutput<Buffer<float, 3>> ref_ring_write_slot{"ref_ring_write_slot"};
     Halide::GeneratorOutput<float> q{"q"};  // this frame's quality value
-    Halide::GeneratorOutput<Buffer<float, 2>> heatmap{"heatmap"};  // per-pixel difference (x, y)
+    // Commented out for now: the heatmap will be an optional, separate pipeline.
+    // Halide::GeneratorOutput<Buffer<float, 2>> heatmap{"heatmap"};  // per-pixel difference (x, y)
 
     void generate() {
         const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma};
@@ -1020,11 +1147,15 @@ public:
 
         // ---- 10. Heatmap ----
         // Per-pixel D combined over channels (beta_tch) and bands, mapped
-        // through the JOD formula. (Placeholder until it exists.)
-        heatmap(x, y) = 0.0f;
+        // through the JOD formula. (Commented out for now; see the output.)
+        // heatmap(x, y) = 0.0f;
     }
 
     void schedule() {
+        if (this->get_target().has_gpu_feature()) {
+            schedule_gpu();
+            return;
+        }
         // A simple CPU schedule: every stage is computed over its whole
         // frame or level once and stored, x in vectors of the target's
         // natural size (8 floats with AVX2), rows in parallel strips.
@@ -1061,6 +1192,38 @@ public:
         schedule_pyramid(ref_pyr, vector_size);
         schedule_masking(differences, vector_size);
         schedule_pooling(pooling, vector_size);
+    }
+
+    // A simple GPU schedule (CUDA or Vulkan), the same structure as the CPU
+    // one: every stored stage is one GPU kernel over its whole frame or
+    // level. The inputs (YUV planes, ring buffers) are read on the GPU and
+    // the ring slots written there, so the ring buffers never leave the GPU;
+    // only q comes back.
+    void schedule_gpu() {
+        for (Func f : {test_dkl, ref_dkl}) {
+            f.compute_root();
+            schedule_slot_gpu(f, eotf);
+        }
+        // The ring slots just copy dkl.
+        Var xi("slot_xi"), yi("slot_yi");
+        test_ring_write_slot.bound(c, 0, 3).reorder(c, x, y).unroll(c).gpu_tile(x, y, xi, yi, kGpuTile, kGpuTile, kTail);
+        ref_ring_write_slot.bound(c, 0, 3).reorder(c, x, y).unroll(c).gpu_tile(x, y, xi, yi, kGpuTile, kGpuTile, kTail);
+        // Temporal filtering: the first frame's term, then the sum over the
+        // older frames, each a kernel with a thread per pixel.
+        for (Func f : {test_temporal, ref_temporal}) {
+            gpu_store(f);
+            Var txi(f.name() + "_update_xi"), tyi(f.name() + "_update_yi");
+            f.update()
+                .reorder(f.args()[2], f.args()[0], f.args()[1])
+                .gpu_tile(f.args()[0], f.args()[1], txi, tyi, kGpuTile, kGpuTile, kTail);
+        }
+        schedule_pyramid_gpu(test_pyr);
+        schedule_pyramid_gpu(ref_pyr);
+        schedule_masking_gpu(differences);
+        schedule_pooling_gpu(pooling);
+        q.gpu_single_thread();
+        // Var hxi("heatmap_xi"), hyi("heatmap_yi");
+        // heatmap.gpu_tile(x, y, hxi, hyi, kGpuTile, kGpuTile, kTail);
     }
 
 private:

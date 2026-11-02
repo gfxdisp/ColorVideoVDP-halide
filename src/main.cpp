@@ -1,7 +1,7 @@
 // cvvdp_halide: ColorVideoVDP in Halide.
 //
 // Usage: cvvdp_halide --test <file> --ref <file> [--version V] [--display NAME]
-//                     [--heatmap <file>] [--frame-q <file>]
+//                     [--heatmap <file>] [--frame-q <file>] [--device D] [--verbose]
 //
 // Inputs are either two images (PNG/JPEG) or two videos. Prints "JOD: <score>"
 // and "Time: <ms> ms"; tests/compare_reference.py reads these lines.
@@ -10,7 +10,7 @@
 //   1. main reads the arguments and opens both inputs.
 //   2. It computes the temporal filter length fl = 2*ceil(0.125*fps) + 1 and
 //      creates a ring buffer of fl colour-transformed frames each for test and
-//      reference, plus a one-frame heatmap buffer if --heatmap is given.
+//      reference. (No heatmap for videos for now: its output is commented out.)
 //   3. It feeds frames, one at a time, to the per-frame pipeline: first fl-1
 //      padding frames (only written into the ring buffers), then the real
 //      frames, each of which returns a quality value Q.
@@ -38,6 +38,13 @@
 #include "masking.h"
 #include "cvvdp_frame_u16.h"
 #include "cvvdp_frame_u8.h"
+#ifdef CVVDP_CUDA
+#include "HalideRuntimeCuda.h"
+#include "cvvdp_frame_cuda_u16.h"
+#include "cvvdp_frame_cuda_u8.h"
+#include "cvvdp_pad_cuda_u16.h"
+#include "cvvdp_pad_cuda_u8.h"
+#endif
 #include "cvvdp_image_u16.h"
 #include "cvvdp_image_u8.h"
 #include "cvvdp_pad_u16.h"
@@ -61,6 +68,8 @@ struct Options {
     cvvdp::DisplayParams display_params{};  // looked up from `display`
     std::string heatmap_path;  // empty: no heatmap
     std::string frame_q_path;  // empty: don't save the per-frame Q values
+    std::string device = "auto";  // auto, cpu or cuda (videos; images use the CPU)
+    bool verbose = false;         // print a breakdown of where the time goes
 };
 
 void print_usage() {
@@ -81,7 +90,11 @@ void print_usage() {
                  "                   (default standard_4k)\n"
                  "  --heatmap FILE   also save a per-pixel difference heatmap to FILE\n"
                  "  --frame-q FILE   also save each frame's Q (before pooling over\n"
-                 "                   frames) to FILE, one per line\n");
+                 "                   frames) to FILE, one per line\n"
+                 "  --device D       where to run videos: auto (the GPU if there is one,\n"
+                 "                   else the CPU), cpu or cuda (default auto)\n"
+                 "  --verbose        print where the time goes (videos): set-up, padding,\n"
+                 "                   and per frame decoding, pipeline call and GPU wait\n");
 }
 
 const cvvdp::VersionParams *find_version(const std::string &name) {
@@ -102,7 +115,11 @@ std::optional<Options> parse_args(int argc, char **argv) {
             print_usage();
             return std::nullopt;
         }
-        // Every option takes a value.
+        if (arg == "--verbose") {
+            options.verbose = true;
+            continue;
+        }
+        // Every other option takes a value.
         if (i + 1 >= argc) {
             std::fprintf(stderr, "error: %s needs a value\n\n", arg.c_str());
             print_usage();
@@ -126,6 +143,14 @@ std::optional<Options> parse_args(int argc, char **argv) {
             options.heatmap_path = value;
         } else if (arg == "--frame-q") {
             options.frame_q_path = value;
+        } else if (arg == "--device") {
+            if (value != "auto" && value != "cpu" && value != "cuda") {
+                std::fprintf(stderr, "error: unknown device '%s' (auto, cpu or cuda)\n\n",
+                             value.c_str());
+                print_usage();
+                return std::nullopt;
+            }
+            options.device = value;
         } else {
             std::fprintf(stderr, "error: unknown option '%s'\n\n", arg.c_str());
             print_usage();
@@ -278,7 +303,58 @@ struct FramePair {
 // Everything the video pipeline calls need that stays the same for a whole
 // video. The u8 and u16 pipelines have the same signature, so plain function
 // pointers can hold whichever matches the video's bit depth.
+// ---- Device (CPU or GPU) -------------------------------------------------------
+
+// Halide reports errors through a handler that prints them. While checking
+// for a GPU a failure is an expected answer, not an error, so it's dropped.
+void ignore_halide_error(void *, const char *) {}
+
+// True if Halide can use the GPU behind `gpu` (a GPU and driver are
+// present): it tries to allocate a tiny buffer there.
+bool gpu_available(const halide_device_interface_t *gpu) {
+    const halide_error_handler_t previous = halide_set_error_handler(ignore_halide_error);
+    Halide::Runtime::Buffer<float, 1> probe(1);
+    const int err = probe.device_malloc(gpu);
+    halide_set_error_handler(previous);
+    return err == 0;  // probe frees the allocation when it goes out of scope
+}
+
+// Picks where videos run from --device, as pycvvdp does: "auto" uses the GPU
+// if there is one, else the CPU. Returns the GPU's Halide device interface,
+// nullptr for the CPU, or nullopt (after printing why) if the requested
+// device can't be used. Prints the choice.
+std::optional<const halide_device_interface_t *> choose_device(const std::string &name) {
+    if (name == "cpu") {
+        std::printf("Device: cpu\n");
+        return nullptr;
+    }
+#ifdef CVVDP_CUDA
+    const halide_device_interface_t *cuda = halide_cuda_device_interface();
+    if (gpu_available(cuda)) {
+        std::printf("Device: cuda\n");
+        return cuda;
+    }
+    if (name == "cuda") {
+        std::fprintf(stderr, "error: --device cuda, but no CUDA GPU (or NVIDIA driver) was found\n");
+        return std::nullopt;
+    }
+    std::printf("Device: cpu (no CUDA GPU found)\n");
+    return nullptr;
+#else
+    if (name == "cuda") {
+        std::fprintf(stderr, "error: --device cuda, but this build has no CUDA support "
+                     "(configure with -DCVVDP_CUDA=ON)\n");
+        return std::nullopt;
+    }
+    std::printf("Device: cpu\n");
+    return nullptr;
+#endif
+}
+
 struct VideoPipelines {
+    // The device the pipelines run on: a GPU's Halide device interface, or
+    // nullptr for the CPU.
+    const halide_device_interface_t *gpu;
     decltype(&cvvdp_pad_u8) pad;
     decltype(&cvvdp_frame_u8) frame;
     int bit_depth;
@@ -300,11 +376,20 @@ struct VideoPipelines {
     Halide::Runtime::Buffer<float, 1> baseband_weight;  // (4)
 };
 
-VideoPipelines make_video_pipelines(const VideoReader &reader, const cvvdp::DisplayParams &display) {
+// gpu: from choose_device (nullptr: the CPU pipelines).
+VideoPipelines make_video_pipelines(const VideoReader &reader, const cvvdp::DisplayParams &display,
+                                    const halide_device_interface_t *gpu) {
     const bool is_16_bit = reader.bit_depth() > 8;
     VideoPipelines p;
+    p.gpu = gpu;
     p.pad = is_16_bit ? cvvdp_pad_u16 : cvvdp_pad_u8;
     p.frame = is_16_bit ? cvvdp_frame_u16 : cvvdp_frame_u8;
+#ifdef CVVDP_CUDA
+    if (gpu == halide_cuda_device_interface()) {
+        p.pad = is_16_bit ? cvvdp_pad_cuda_u16 : cvvdp_pad_cuda_u8;
+        p.frame = is_16_bit ? cvvdp_frame_cuda_u16 : cvvdp_frame_cuda_u8;
+    }
+#endif
     p.bit_depth = reader.bit_depth();
     p.chroma_subsampling_x = reader.chroma_subsampling() != ChromaSubsampling::Yuv444;
     p.chroma_subsampling_y = reader.chroma_subsampling() == ChromaSubsampling::Yuv420;
@@ -318,6 +403,34 @@ VideoPipelines make_video_pipelines(const VideoReader &reader, const cvvdp::Disp
     p.csf_extrapolate = false;
     p.ch_trans_w = 0.0f;
     return p;
+}
+
+// ---- Timing (--verbose) ----------------------------------------------------------
+
+using Clock = std::chrono::steady_clock;
+
+double ms_since(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+// Where one real frame's time went.
+struct FrameTiming {
+    double decode_ms = 0.0;  // decoding this frame of both videos (FFmpeg)
+    double call_ms = 0.0;    // the frame pipeline call, until it returns. On a
+                             // GPU: queuing the kernels, plus any waits inside
+                             // (freeing GPU memory waits for the GPU)
+    double wait_ms = 0.0;    // copying q back: on a GPU, waiting for it to
+                             // finish the frame; ~0 on the CPU
+};
+
+// On a GPU, an output a pipeline wrote is marked "device dirty": newer on the
+// GPU than in its CPU memory. The ring slots are only ever read by later
+// pipeline calls, on the GPU, so their CPU copy is never needed; this says
+// so. (Otherwise Halide would refuse to drop the buffer view with its newer
+// data on the GPU, in debug builds.) Does nothing on the CPU.
+template<typename BufferType>
+void keep_on_gpu(BufferType &buffer) {
+    buffer.set_device_dirty(false);
 }
 
 // A padding frame: colour-transforms the pair into ring slot `slot`. The
@@ -335,6 +448,8 @@ bool run_pad(VideoPipelines &p, FramePair &pair, cvvdp::RingBuffers &rings, int 
         std::fprintf(stderr, "error: the padding pipeline failed (%d)\n", err);
         return false;
     }
+    keep_on_gpu(test_ring_write_slot);
+    keep_on_gpu(ref_ring_write_slot);
     return true;
 }
 
@@ -342,12 +457,14 @@ bool run_pad(VideoPipelines &p, FramePair &pair, cvvdp::RingBuffers &rings, int 
 // slots, and returns the frame's Q (nullopt on error). The whole rings are
 // passed as inputs and only the write slot as outputs; the pipeline never
 // reads the write slot, so reads and writes don't touch the same memory.
+// Fills in timing's call_ms and wait_ms.
 std::optional<float> run_frame(VideoPipelines &p, FramePair &pair, cvvdp::RingBuffers &rings, int slot,
-                               Halide::Runtime::Buffer<float, 2> &heatmap) {
+                               FrameTiming &timing) {
     Halide::Runtime::Buffer<float, 3> test_ring_write_slot = rings.test.sliced(3, slot);
     Halide::Runtime::Buffer<float, 3> ref_ring_write_slot = rings.ref.sliced(3, slot);
     Halide::Runtime::Buffer<float, 0> q = Halide::Runtime::Buffer<float, 0>::make_scalar();
     const cvvdp::DisplayParams &dm = p.display;
+    const Clock::time_point call_start = Clock::now();
     const int err = p.frame(pair.test.y, pair.test.u, pair.test.v, pair.ref.y, pair.ref.u,
                             pair.ref.v, p.bit_depth, p.chroma_subsampling_x, p.chroma_subsampling_y,
                             p.bt2020,
@@ -356,11 +473,22 @@ std::optional<float> run_frame(VideoPipelines &p, FramePair &pair, cvvdp::RingBu
                             p.band_count, p.csf_curves, p.lum_adapt_reference, p.csf_extrapolate,
                             p.masking.mask_p, p.masking.mask_q, p.masking.xcm_pow,
                             p.masking.d_max_pow, p.ch_trans_w, p.baseband_weight,
-                            test_ring_write_slot, ref_ring_write_slot, q, heatmap);
+                            test_ring_write_slot, ref_ring_write_slot, q);
+    timing.call_ms = ms_since(call_start);
     if (err != 0) {
         std::fprintf(stderr, "error: the frame pipeline failed (%d)\n", err);
         return std::nullopt;
     }
+    keep_on_gpu(test_ring_write_slot);
+    keep_on_gpu(ref_ring_write_slot);
+    // On a GPU, q was computed there: copy the one float back (waits for
+    // the GPU to finish the frame). On the CPU this does nothing.
+    const Clock::time_point wait_start = Clock::now();
+    if (q.copy_to_host() != 0) {
+        std::fprintf(stderr, "error: couldn't copy the frame's Q from the GPU\n");
+        return std::nullopt;
+    }
+    timing.wait_ms = ms_since(wait_start);
     return q();
 }
 
@@ -386,6 +514,50 @@ PairStatus next_pair(VideoReader &test, VideoReader &ref, FramePair &pair) {
     return PairStatus::Frame;
 }
 
+// Where the time before the first real frame went, for --verbose.
+struct SetupTiming {
+    double device_ms = 0.0;      // choosing the device (on a GPU: starting CUDA)
+    double ring_alloc_ms = 0.0;  // allocating the ring buffers on the GPU
+    double padding_ms = 0.0;     // the padding frames' pipeline calls
+    int padding_frames = 0;
+};
+
+// Prints the --verbose breakdown: set-up, then one line per real frame, then
+// totals, the first frame (which also pays one-off costs, e.g. the GPU driver
+// compiling the kernels) and the average of the rest.
+void print_timing(const SetupTiming &setup, const std::vector<FrameTiming> &frames) {
+    std::printf("\nTiming (ms)\n");
+    std::printf("  choose device:        %9.1f\n", setup.device_ms);
+    std::printf("  ring buffers on GPU:  %9.1f\n", setup.ring_alloc_ms);
+    std::printf("  padding (%2d frames):  %9.1f\n", setup.padding_frames, setup.padding_ms);
+    std::printf("\n  %5s %9s %9s %9s %9s\n", "frame", "decode", "call", "wait", "total");
+    FrameTiming total;
+    FrameTiming rest;  // all but the first frame
+    for (size_t i = 0; i < frames.size(); i++) {
+        const FrameTiming &t = frames[i];
+        std::printf("  %5zu %9.1f %9.1f %9.1f %9.1f\n", i, t.decode_ms, t.call_ms, t.wait_ms,
+                    t.decode_ms + t.call_ms + t.wait_ms);
+        total.decode_ms += t.decode_ms;
+        total.call_ms += t.call_ms;
+        total.wait_ms += t.wait_ms;
+        if (i > 0) {
+            rest.decode_ms += t.decode_ms;
+            rest.call_ms += t.call_ms;
+            rest.wait_ms += t.wait_ms;
+        }
+    }
+    std::printf("  %5s %9.1f %9.1f %9.1f %9.1f\n", "total", total.decode_ms, total.call_ms,
+                total.wait_ms, total.decode_ms + total.call_ms + total.wait_ms);
+    if (frames.size() > 1) {
+        const double n = static_cast<double>(frames.size() - 1);
+        std::printf("  %5s %9.1f %9.1f %9.1f %9.1f   (average of frames 1-%zu)\n", "avg",
+                    rest.decode_ms / n, rest.call_ms / n, rest.wait_ms / n,
+                    (rest.decode_ms + rest.call_ms + rest.wait_ms) / n, frames.size() - 1);
+    }
+    std::printf("  decode: FFmpeg, both videos; call: the frame pipeline until it returns;\n"
+                "  wait: copying Q back (on a GPU, waiting for the frame to finish)\n\n");
+}
+
 std::optional<std::vector<float>> run_videos(const Options &options) {
     std::optional<VideoReader> test = VideoReader::open(options.test_path);
     std::optional<VideoReader> ref = VideoReader::open(options.ref_path);
@@ -403,8 +575,10 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
     // tells us if the video is shorter than the filter. Each kept frame only
     // holds a reference to FFmpeg's data, so this costs no copies.
     std::vector<FramePair> lookahead;
+    std::vector<FrameTiming> timings;  // one per real frame, for --verbose
     while (static_cast<int>(lookahead.size()) < fl) {
         FramePair pair;
+        const Clock::time_point decode_start = Clock::now();
         const PairStatus status = next_pair(*test, *ref, pair);
         if (status == PairStatus::Error) {
             return std::nullopt;
@@ -412,6 +586,9 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
         if (status == PairStatus::End) {
             break;
         }
+        FrameTiming timing;
+        timing.decode_ms = ms_since(decode_start);
+        timings.push_back(timing);
         lookahead.push_back(std::move(pair));
     }
     if (lookahead.empty()) {
@@ -431,11 +608,33 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
         return std::nullopt;
     }
 
-    VideoPipelines pipelines = make_video_pipelines(*test, options.display_params);
-    // The frame pipeline always outputs a heatmap; --heatmap only decides
-    // whether it's saved.
-    Halide::Runtime::Buffer<float, 2> heatmap(width, height);
+    SetupTiming setup;
+    Clock::time_point start = Clock::now();
+    const std::optional<const halide_device_interface_t *> gpu = choose_device(options.device);
+    setup.device_ms = ms_since(start);
+    if (!gpu) {
+        return std::nullopt;
+    }
+    VideoPipelines pipelines = make_video_pipelines(*test, options.display_params, *gpu);
+    // (The frame pipeline's heatmap output is commented out for now.)
     cvvdp::RingBuffers rings(width, height, fl);
+    // On a GPU the ring buffers live there: the pipelines write each new
+    // frame's slot and read the older slots on the GPU, so the frames never
+    // travel between CPU and GPU memory.
+    start = Clock::now();
+    if (*gpu != nullptr &&
+        (rings.test.device_malloc(*gpu) != 0 || rings.ref.device_malloc(*gpu) != 0)) {
+        std::fprintf(stderr, "error: couldn't allocate the ring buffers on the GPU\n");
+        return std::nullopt;
+    }
+    setup.ring_alloc_ms = ms_since(start);
+    // On a GPU, keep the memory the pipelines free (every stored stage, every
+    // frame) in a pool and hand it back on the next frame's allocations,
+    // instead of really freeing it: freeing GPU memory waits for the GPU to
+    // finish, and allocating it is slow.
+    if (*gpu != nullptr) {
+        halide_reuse_device_allocations(nullptr, true);
+    }
     std::printf("Video: %dx%d, %g fps, %d-bit %s %s\n", width, height, fps, test->bit_depth(),
                 chroma_name(test->chroma_subsampling()),
                 test->color_matrix() == ColorMatrix::Bt2020 ? "BT.2020" : "BT.709");
@@ -461,28 +660,33 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
     // Padding: fill the fl-1 slots before frame 0, oldest first. Padding
     // frame -k (k = fl-1 down to 1) is frame 0 (replicate) or frame k
     // (symmetric; it bounces back and forth if the video is shorter).
+    start = Clock::now();
     for (int source : cvvdp::padding_frame_sources(fl, known_frame_count, padding)) {
         if (!run_pad(pipelines, lookahead[source], rings, rings.take_slot())) {
             return std::nullopt;
         }
+        setup.padding_frames++;
     }
+    setup.padding_ms = ms_since(start);
 
     // The real frames: first those already decoded, then the rest of the
     // videos. Each look-ahead frame is released once used.
     std::vector<float> q_per_frame;
-    for (FramePair &pair : lookahead) {
-        const std::optional<float> q = run_frame(pipelines, pair, rings, rings.take_slot(), heatmap);
+    for (size_t i = 0; i < lookahead.size(); i++) {
+        const std::optional<float> q =
+            run_frame(pipelines, lookahead[i], rings, rings.take_slot(), timings[i]);
         if (!q) {
             return std::nullopt;
         }
         q_per_frame.push_back(*q);
-        pair = FramePair();
+        lookahead[i] = FramePair();
     }
     lookahead.clear();
 
     if (!ended_early) {
         FramePair pair;
         while (true) {
+            const Clock::time_point decode_start = Clock::now();
             const PairStatus status = next_pair(*test, *ref, pair);
             if (status == PairStatus::Error) {
                 return std::nullopt;
@@ -490,15 +694,21 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
             if (status == PairStatus::End) {
                 break;
             }
+            FrameTiming timing;
+            timing.decode_ms = ms_since(decode_start);
             const std::optional<float> q =
-                run_frame(pipelines, pair, rings, rings.take_slot(), heatmap);
+                run_frame(pipelines, pair, rings, rings.take_slot(), timing);
             if (!q) {
                 return std::nullopt;
             }
             q_per_frame.push_back(*q);
+            timings.push_back(timing);
         }
     }
     std::printf("Frames: %zu\n", q_per_frame.size());
+    if (options.verbose) {
+        print_timing(setup, timings);
+    }
     return q_per_frame;
 }
 

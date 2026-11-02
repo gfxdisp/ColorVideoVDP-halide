@@ -109,11 +109,13 @@ def official_060_last_frame(test_path, ref_path, display, params, frame_count):
     return frame_q(metric, Q_per_ch)[0]
 
 
-def halide(exe, test_path, ref_path, version, display, work_dir):
-    """cvvdp_halide's JOD and per-frame Q (or an error message)."""
+def halide(exe, test_path, ref_path, version, display, work_dir, device):
+    """cvvdp_halide's JOD and per-frame Q (or an error message), run on
+    `device` (cpu or cuda)."""
     q_file = work_dir / "frame_q.txt"
     result = subprocess.run([exe, "--test", str(test_path), "--ref", str(ref_path), "--version",
-                             version, "--display", display, "--frame-q", str(q_file)],
+                             version, "--display", display, "--frame-q", str(q_file),
+                             "--device", device],
                             capture_output=True, text=True)
     if result.returncode != 0:
         return None, None, (result.stderr + result.stdout).strip()
@@ -129,6 +131,8 @@ def main():
     parser.add_argument("--work-dir", type=Path, default=REPO / "build" / "jod_cases")
     parser.add_argument("--jod-tolerance", type=float, default=1e-3,
                         help="largest allowed JOD difference (default: 1e-3)")
+    parser.add_argument("--device", default="cpu", choices=["cpu", "cuda"],
+                        help="where cvvdp_halide runs (default: cpu)")
     parser.add_argument("--q-tolerance", type=float, default=1e-4,
                         help="largest allowed relative error of each frame's Q (default: 1e-4; "
                              "more for the displays in compare_masking.DISPLAY_TOLERANCE)")
@@ -149,7 +153,8 @@ def main():
         q_tolerance = args.q_tolerance * scale
         jod_tolerance = args.jod_tolerance * scale
 
-        jod, q, info = halide(exe, test_path, ref_path, version, display, args.work_dir)
+        jod, q, info = halide(exe, test_path, ref_path, version, display, args.work_dir,
+                              args.device)
         if jod is None:
             failures += 1
             print(f"{name}: FAIL: {info}\n")
