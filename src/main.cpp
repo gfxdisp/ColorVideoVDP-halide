@@ -1,32 +1,38 @@
 // cvvdp_halide: ColorVideoVDP in Halide.
 //
-// Usage: cvvdp_halide --test <file> --ref <file> [--version V] [--display NAME]
-//                     [--heatmap <file>] [--frame-q <file>] [--device D] [--verbose]
+// Usage: cvvdp_halide -t <file>... -r <file>... [options]   (see print_usage)
+//        cvvdp_halide -i      (command lines read from the input, one per line)
 //
-// Inputs are either two images (PNG/JPEG) or two videos. Prints "JOD: <score>"
-// and "Time: <ms> ms"; tests/compare_reference.py reads these lines.
+// The options follow the official run_cvvdp.py's. Each pair is two images
+// (PNG/JPEG) or two videos. Prints "JOD: <score>" and "Time: <ms> ms" per
+// pair (only the score with --quiet); tests/compare_jod.py reads these lines.
 //
-// Flow (see the design diagram):
+// Flow for a video pair (see the design diagram):
 //   1. main reads the arguments and opens both inputs.
 //   2. It computes the temporal filter length fl = 2*ceil(0.125*fps) + 1 and
 //      creates a ring buffer of fl colour-transformed frames each for test and
-//      reference. (No heatmap for videos for now: its output is commented out.)
+//      reference (at the display's resolution with --full-screen-resize).
 //   3. It feeds frames, one at a time, to the per-frame pipeline: first fl-1
 //      padding frames (only written into the ring buffers), then the real
-//      frames, each of which returns a quality value Q.
+//      frames, each of which returns a quality value Q (and, with --heatmap,
+//      a heatmap frame, written to the heatmap video).
 //   4. It pools the per-frame Q values into the final JOD score.
-// For videos, the Halide pipelines (src/generators/cvvdp_generator.cpp) do
-// stages 1-9 (up to each frame's Q); the heatmap (stage 10) is not written
-// yet. The image pipeline only does stages 1-3 so far, so images score NaN.
+// The Halide pipelines (src/generators/cvvdp_generator.cpp) do stages 1-10
+// (up to each frame's Q, and the heatmap). Images use the image pipelines:
+// the same stages with no temporal channel (3 channels), on the CPU.
 
 #include <algorithm>
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
-#include <limits>
+#include <functional>
+#include <iostream>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <utility>
@@ -36,15 +42,23 @@
 #include "bands.h"
 #include "csf.h"
 #include "masking.h"
+#include "cvvdp_frame_heatmap_u16.h"
+#include "cvvdp_frame_heatmap_u8.h"
 #include "cvvdp_frame_u16.h"
 #include "cvvdp_frame_u8.h"
 #ifdef CVVDP_CUDA
 #include "HalideRuntimeCuda.h"
 #include "cvvdp_frame_cuda_u16.h"
 #include "cvvdp_frame_cuda_u8.h"
+#ifdef CVVDP_CUDA_HEATMAP
+#include "cvvdp_frame_heatmap_cuda_u16.h"
+#include "cvvdp_frame_heatmap_cuda_u8.h"
+#endif
 #include "cvvdp_pad_cuda_u16.h"
 #include "cvvdp_pad_cuda_u8.h"
 #endif
+#include "cvvdp_image_heatmap_u16.h"
+#include "cvvdp_image_heatmap_u8.h"
 #include "cvvdp_image_u16.h"
 #include "cvvdp_image_u8.h"
 #include "cvvdp_pad_u16.h"
@@ -55,46 +69,171 @@
 #include "halide_image_io.h"
 #include "temporal.h"
 #include "video_reader.h"
+#include "video_writer.h"
 
 namespace {
 
 // ---- Arguments ---------------------------------------------------------------
 
+// --quiet: print nothing but each pair's JOD (and errors and warnings, which
+// go to stderr). info() prints only when it's false.
+bool g_quiet = false;
+
+void info(const char *format, ...) {
+    if (g_quiet) {
+        return;
+    }
+    va_list args;
+    va_start(args, format);
+    std::vfprintf(stdout, format, args);
+    va_end(args);
+}
+
 struct Options {
+    // -t/--test, -r/--ref: one or more files each. Pair k is test k with
+    // reference k; if one list is shorter, its last file is used for the rest
+    // (so one reference can be compared with many tests), as the official.
+    std::vector<std::string> test_paths;
+    std::vector<std::string> ref_paths;
+    // The pair being compared (set for each pair before running it).
     std::string test_path;
     std::string ref_path;
     const cvvdp::VersionParams *version = &cvvdp::kVersions[0];  // first = default
     std::string display = "standard_4k";
     cvvdp::DisplayParams display_params{};  // looked up from `display`
-    std::string heatmap_path;  // empty: no heatmap
+    bool list_displays = false;             // -d ?
+    // --heatmap: none (nullopt) or the look; written as
+    // <output_dir>/<test file name>_heatmap.png (images) or .mp4 (videos).
+    std::optional<cvvdp::HeatmapType> heatmap;
+    // --distogram: write each frame's per-band, per-channel Q (the data the
+    // official's distogram is drawn from) to <output_dir>/<test>_distogram.json.
+    bool distogram = false;
+    std::string output_dir = ".";
+    std::string result_path;   // --result: a CSV of the pairs' JODs; empty: none
     std::string frame_q_path;  // empty: don't save the per-frame Q values
     std::string device = "auto";  // auto, cpu or cuda (videos; images use the CPU)
     bool verbose = false;         // print a breakdown of where the time goes
+    bool interactive = false;     // -i: read further command lines from the input
+    // Overrides (unset: the display's, video's or version's own value).
+    std::optional<double> pix_per_deg;                    // --pix-per-deg
+    std::optional<cvvdp::TemporalPadding> temp_padding;   // --temp-padding
+    std::optional<double> fps;                            // --fps (videos)
+    int max_frames = -1;  // --frames: compare at most this many frames; -1: all
+    // --temp-resample: compare videos with different frame rates at a common
+    // rate, at most this (unset: the rates must match).
+    std::optional<double> temp_resample_max_fps;
+    // --full-screen-resize: scale videos to the display's resolution with
+    // this filter (unset: no scaling).
+    std::optional<cvvdp::ResizeMode> resize;
 };
+
+// The official --temp-resample's default upper limit for the common rate.
+constexpr double kTempResampleMaxFps = 166.0;
 
 void print_usage() {
     std::fprintf(stderr,
-                 "Usage: cvvdp_halide --test <file> --ref <file> [options]\n"
+                 "Usage: cvvdp_halide -t <file>... -r <file>... [options]\n"
+                 "       cvvdp_halide -i      (read command lines from the input)\n"
                  "\n"
-                 "Compares a test image or video against a reference with ColorVideoVDP.\n"
-                 "Both inputs must be images (.png, .jpg) or both videos.\n"
+                 "Compares test images or videos against references with ColorVideoVDP.\n"
+                 "Each pair must be two images (.png, .jpg) or two videos.\n"
                  "\n"
                  "Options:\n"
+                 "  -t, --test FILE...   test images/videos\n"
+                 "  -r, --ref FILE...    references: pair k is test k with reference k;\n"
+                 "                   the shorter list's last file is used for the rest\n"
                  "  --version V      model version:");
     for (const cvvdp::VersionParams &v : cvvdp::kVersions) {
         std::fprintf(stderr, " %s", v.version);
     }
     std::fprintf(stderr, " (default %s)\n", cvvdp::kVersions[0].version);
     std::fprintf(stderr,
-                 "  --display NAME   display model from data/display_models.json\n"
-                 "                   (default standard_4k)\n"
-                 "  --heatmap FILE   also save a per-pixel difference heatmap to FILE\n"
+                 "  -d, --display NAME  display model from data/display_models.json\n"
+                 "                   (default standard_4k); '?' lists them\n"
+                 "  --pix-per-deg PPD  use this many pixels per degree instead of the\n"
+                 "                   display's\n"
+                 "  --heatmap TYPE   also save a per-pixel difference heatmap: none, raw,\n"
+                 "                   threshold (0-1 JOD) or supra-threshold (0-3 JOD)\n"
+                 "                   (default none), as <test name>_heatmap.png (images)\n"
+                 "                   or .mp4 (videos)\n"
+                 "  -g, --distogram  also save each frame's Q per band and channel, the\n"
+                 "                   data of the official's distogram, as\n"
+                 "                   <test name>_distogram.json\n"
+                 "  -o, --output-dir DIR  where to save heatmaps and distograms (default:\n"
+                 "                   the current folder; created if missing)\n"
+                 "  --result FILE    write the JODs to a CSV file\n"
+                 "  -q, --quiet      print only each pair's JOD\n"
                  "  --frame-q FILE   also save each frame's Q (before pooling over\n"
                  "                   frames) to FILE, one per line\n"
                  "  --device D       where to run videos: auto (the GPU if there is one,\n"
                  "                   else the CPU), cpu or cuda (default auto)\n"
                  "  --verbose        print where the time goes (videos): set-up, padding,\n"
-                 "                   and per frame decoding, pipeline call and GPU wait\n");
+                 "                   and per frame decoding, pipeline call and GPU wait\n"
+                 "  -i, --interactive  read command lines (these options) from the input,\n"
+                 "                   one per line, until it ends: saves start-up time\n"
+                 "Videos only:\n"
+                 "  --temp-padding P  how frames before the first are filled for the\n"
+                 "                   temporal filters: replicate or symmetric (default:\n"
+                 "                   the version's)\n"
+                 "  --fps FPS        use this frame rate instead of the videos'\n"
+                 "  --frames N       compare only the first N frames\n"
+                 "  --temp-resample [MAX]  compare videos with different frame rates, at a\n"
+                 "                   common rate of at most MAX fps (default 166), by\n"
+                 "                   repeating frames\n"
+                 "  -f, --full-screen-resize F  scale both videos to the display's\n"
+                 "                   resolution with filter F: bilinear, bicubic, nearest\n"
+                 "                   or area\n");
+}
+
+// Splits a line into arguments as a shell would (the official uses Python's
+// shlex.split): spaces separate arguments; "..." or '...' group a part with
+// spaces; \ escapes the next character outside single quotes.
+std::vector<std::string> split_command_line(const std::string &line) {
+    std::vector<std::string> args;
+    std::string current;
+    bool in_argument = false;
+    char quote = 0;  // the open quote character, or 0
+    for (size_t i = 0; i < line.size(); i++) {
+        const char ch = line[i];
+        if (quote != 0) {
+            if (ch == quote) {
+                quote = 0;
+            } else if (ch == '\\' && quote == '"' && i + 1 < line.size()) {
+                current += line[++i];
+            } else {
+                current += ch;
+            }
+        } else if (ch == '"' || ch == '\'') {
+            quote = ch;
+            in_argument = true;
+        } else if (ch == '\\' && i + 1 < line.size()) {
+            current += line[++i];
+            in_argument = true;
+        } else if (std::isspace(static_cast<unsigned char>(ch))) {
+            if (in_argument) {
+                args.push_back(current);
+                current.clear();
+                in_argument = false;
+            }
+        } else {
+            current += ch;
+            in_argument = true;
+        }
+    }
+    if (in_argument) {
+        args.push_back(current);
+    }
+    return args;
+}
+
+// True if `text` is a whole number like 166 or 59.94.
+bool parse_number(const std::string &text, double &value) {
+    if (text.empty()) {
+        return false;
+    }
+    char *end = nullptr;
+    value = std::strtod(text.c_str(), &end);
+    return end != nullptr && *end == '\0';
 }
 
 const cvvdp::VersionParams *find_version(const std::string &name) {
@@ -106,41 +245,145 @@ const cvvdp::VersionParams *find_version(const std::string &name) {
     return nullptr;
 }
 
-// Returns nullopt (after printing why) if the arguments are invalid.
-std::optional<Options> parse_args(int argc, char **argv) {
+// Returns nullopt (after printing why) if the arguments are invalid. args:
+// the arguments without the program name.
+std::optional<Options> parse_args(const std::vector<std::string> &args) {
     Options options;
-    for (int i = 1; i < argc; i++) {
-        const std::string arg = argv[i];
+    g_quiet = false;  // (each interactive line sets its own)
+    const int count = static_cast<int>(args.size());
+    for (int i = 0; i < count; i++) {
+        const std::string &arg = args[i];
+        // Options without a value.
         if (arg == "--help" || arg == "-h") {
             print_usage();
             return std::nullopt;
         }
-        if (arg == "--verbose") {
+        if (arg == "--verbose" || arg == "-v") {
             options.verbose = true;
             continue;
         }
-        // Every other option takes a value.
-        if (i + 1 >= argc) {
+        if (arg == "-q" || arg == "--quiet") {
+            g_quiet = true;
+            continue;
+        }
+        if (arg == "-i" || arg == "--interactive") {
+            options.interactive = true;
+            continue;
+        }
+        if (arg == "-g" || arg == "--distogram") {
+            options.distogram = true;
+            // The official takes an optional number here (the plot's largest
+            // JOD); we only write the data, so a number is skipped.
+            double unused = 0.0;
+            if (i + 1 < count && parse_number(args[i + 1], unused)) {
+                i++;
+            }
+            continue;
+        }
+        if (arg == "--temp-resample") {
+            // An optional number: the most frames per second to resample to.
+            double max_fps = kTempResampleMaxFps;
+            if (i + 1 < count && parse_number(args[i + 1], max_fps)) {
+                i++;
+                if (max_fps <= 0.0) {
+                    max_fps = kTempResampleMaxFps;  // the official: 0 means the default
+                }
+            }
+            options.temp_resample_max_fps = max_fps;
+            continue;
+        }
+        // Options with one or more files.
+        if (arg == "-t" || arg == "--test" || arg == "-r" || arg == "--ref") {
+            std::vector<std::string> &paths =
+                (arg == "-t" || arg == "--test") ? options.test_paths : options.ref_paths;
+            // Every following argument up to the next option.
+            while (i + 1 < count && !(args[i + 1].size() > 1 && args[i + 1][0] == '-')) {
+                paths.push_back(args[++i]);
+            }
+            if (paths.empty()) {
+                std::fprintf(stderr, "error: %s needs at least one file\n\n", arg.c_str());
+                print_usage();
+                return std::nullopt;
+            }
+            continue;
+        }
+        // Every other option takes one value.
+        if (i + 1 >= count) {
             std::fprintf(stderr, "error: %s needs a value\n\n", arg.c_str());
             print_usage();
             return std::nullopt;
         }
-        const std::string value = argv[++i];
-        if (arg == "--test") {
-            options.test_path = value;
-        } else if (arg == "--ref") {
-            options.ref_path = value;
-        } else if (arg == "--version") {
+        const std::string value = args[++i];
+        double number = 0.0;
+        if (arg == "--pix-per-deg" || arg == "--fps" || arg == "--frames") {
+            if (!parse_number(value, number) || number <= 0.0) {
+                std::fprintf(stderr, "error: %s needs a positive number, not '%s'\n\n", arg.c_str(),
+                             value.c_str());
+                print_usage();
+                return std::nullopt;
+            }
+        }
+        if (arg == "--version") {
             options.version = find_version(value);
             if (options.version == nullptr) {
                 std::fprintf(stderr, "error: unknown version '%s'\n\n", value.c_str());
                 print_usage();
                 return std::nullopt;
             }
-        } else if (arg == "--display") {
+        } else if (arg == "-d" || arg == "--display") {
             options.display = value;
+            options.list_displays = value == "?";
+        } else if (arg == "--pix-per-deg") {
+            options.pix_per_deg = number;
+        } else if (arg == "--fps") {
+            options.fps = number;
+        } else if (arg == "--frames") {
+            options.max_frames = static_cast<int>(number);
+        } else if (arg == "--result") {
+            options.result_path = value;
+        } else if (arg == "--temp-padding") {
+            if (value == "replicate") {
+                options.temp_padding = cvvdp::TemporalPadding::Replicate;
+            } else if (value == "symmetric") {
+                options.temp_padding = cvvdp::TemporalPadding::Symmetric;
+            } else {
+                std::fprintf(stderr, "error: unknown temporal padding '%s' (replicate or "
+                             "symmetric)\n\n", value.c_str());
+                print_usage();
+                return std::nullopt;
+            }
+        } else if (arg == "-f" || arg == "--full-screen-resize") {
+            if (value == "nearest") {
+                options.resize = cvvdp::ResizeMode::Nearest;
+            } else if (value == "bilinear") {
+                options.resize = cvvdp::ResizeMode::Bilinear;
+            } else if (value == "bicubic") {
+                options.resize = cvvdp::ResizeMode::Bicubic;
+            } else if (value == "area") {
+                options.resize = cvvdp::ResizeMode::Area;
+            } else {
+                std::fprintf(stderr, "error: unknown resize filter '%s' (bilinear, bicubic, "
+                             "nearest or area)\n\n", value.c_str());
+                print_usage();
+                return std::nullopt;
+            }
         } else if (arg == "--heatmap") {
-            options.heatmap_path = value;
+            if (value == "none") {
+                options.heatmap = std::nullopt;
+            } else if (value == "raw") {
+                options.heatmap = cvvdp::HeatmapType::Raw;
+            } else if (value == "threshold") {
+                options.heatmap = cvvdp::HeatmapType::Threshold;
+            } else if (value == "supra-threshold") {
+                options.heatmap = cvvdp::HeatmapType::SupraThreshold;
+            } else {
+                std::fprintf(stderr, "error: unknown heatmap type '%s' (none, raw, threshold or "
+                             "supra-threshold)\n\n", value.c_str());
+                print_usage();
+                return std::nullopt;
+            }
+        } else if (arg == "-o" || arg == "--output-dir") {
+            options.output_dir = value;
         } else if (arg == "--frame-q") {
             options.frame_q_path = value;
         } else if (arg == "--device") {
@@ -157,7 +400,11 @@ std::optional<Options> parse_args(int argc, char **argv) {
             return std::nullopt;
         }
     }
-    if (options.test_path.empty() || options.ref_path.empty()) {
+    // -d ? and -i need nothing else (main handles them).
+    if (options.list_displays || options.interactive) {
+        return options;
+    }
+    if (options.test_paths.empty() || options.ref_paths.empty()) {
         std::fprintf(stderr, "error: --test and --ref are both required\n\n");
         print_usage();
         return std::nullopt;
@@ -170,6 +417,9 @@ std::optional<Options> parse_args(int argc, char **argv) {
         return std::nullopt;
     }
     options.display_params = *display;
+    if (options.pix_per_deg) {
+        options.display_params.ppd = *options.pix_per_deg;
+    }
     return options;
 }
 
@@ -196,13 +446,63 @@ std::optional<std::vector<double>> choose_bands(int width, int height, double pp
         std::fprintf(stderr, "error: %dx%d is too small to compare\n", width, height);
         return std::nullopt;
     }
-    std::printf("Spatial bands: %zu at %.4g pixels/degree; peaks (cycles/degree):",
+    info("Spatial bands: %zu at %.4g pixels/degree; peaks (cycles/degree):",
                 frequencies.size(), ppd);
     for (double frequency : frequencies) {
-        std::printf(" %.4g", frequency);
+        info(" %.4g", frequency);
     }
-    std::printf("\n");
+    info("\n");
     return frequencies;
+}
+
+// ---- Heatmap ---------------------------------------------------------------------
+
+// The grey level of the "raw" heatmap per unit of the pipeline's JOD loss / 10.
+// 0.1 is the official's (its writer divides the map by 10 again), so 1 JOD of
+// loss is grey 0.01, nearly black; 1.0 would show 1 JOD as grey 0.1.
+constexpr float kRawScale = 0.1f;
+
+// Where a heatmap or distogram goes, as the official names them:
+// <output_dir>/<test file name without extension><suffix>, e.g. suffix
+// "_heatmap.png". Creates output_dir if it doesn't exist. Returns nullopt
+// (after printing why) if it can't.
+std::optional<std::string> output_path(const Options &options, const std::string &suffix) {
+    const std::filesystem::path dir(options.output_dir);
+    std::error_code error;
+    std::filesystem::create_directories(dir, error);
+    if (error) {
+        std::fprintf(stderr, "error: could not create '%s': %s\n", options.output_dir.c_str(),
+                     error.message().c_str());
+        return std::nullopt;
+    }
+    const std::string stem = std::filesystem::path(options.test_path).stem().string();
+    return (dir / (stem + suffix)).string();
+}
+
+// ---- What comparing one pair gives -------------------------------------------------
+
+// band_q[channel][band]: one frame's Q per channel and band (the official
+// Q_per_ch for the frame), the bands in use only.
+using BandQ = std::vector<std::vector<float>>;
+
+struct PairResult {
+    std::vector<float> q_per_frame;
+    std::vector<BandQ> band_q;             // per frame; empty without --distogram
+    std::vector<double> band_frequencies;  // the bands' peaks, cycles/degree; baseband last
+    double fps = 0.0;                      // the rate compared at; 0 for images
+    int channels = 0;                      // 4 for video, 3 for images
+};
+
+// A pipeline's band_q output, (channel, band), on the CPU, as a BandQ with
+// the first band_count bands.
+BandQ read_band_q(const Halide::Runtime::Buffer<float, 2> &buffer, int channels, int band_count) {
+    BandQ band_q(channels, std::vector<float>(band_count));
+    for (int c = 0; c < channels; c++) {
+        for (int b = 0; b < band_count; b++) {
+            band_q[c][b] = buffer(c, b);
+        }
+    }
+    return band_q;
 }
 
 // ---- Images ----------------------------------------------------------------------
@@ -224,8 +524,14 @@ std::optional<Halide::Runtime::Buffer<void, 3>> load_rgb_image(const std::string
     return Halide::Runtime::Buffer<void, 3>(image);
 }
 
-// Returns the per-frame Q values (one, for an image), or nullopt on error.
-std::optional<std::vector<float>> run_images(const Options &options) {
+// Returns the image's Q (one "frame") and, with --distogram, its band Q; or
+// nullopt on error.
+std::optional<PairResult> run_images(const Options &options) {
+    if (options.resize) {
+        std::fprintf(stderr, "error: --full-screen-resize is only for videos (the official "
+                     "doesn't support it for images either)\n");
+        return std::nullopt;
+    }
     std::optional<Halide::Runtime::Buffer<void, 3>> test = load_rgb_image(options.test_path);
     std::optional<Halide::Runtime::Buffer<void, 3>> ref = load_rgb_image(options.ref_path);
     if (!test || !ref) {
@@ -244,26 +550,85 @@ std::optional<std::vector<float>> run_images(const Options &options) {
     }
     const bool is_16_bit = test->type() == halide_type_of<uint16_t>();
     decltype(&cvvdp_image_u8) image_pipeline = is_16_bit ? cvvdp_image_u16 : cvvdp_image_u8;
-    std::printf("Images: %dx%d, %d-bit\n", test->width(), test->height(), is_16_bit ? 16 : 8);
+    info("Images: %dx%d, %d-bit\n", test->width(), test->height(), is_16_bit ? 16 : 8);
     const std::optional<std::vector<double>> bands =
         choose_bands(test->width(), test->height(), options.display_params.ppd, *options.version);
     if (!bands) {
         return std::nullopt;
     }
 
-    // The pipeline always outputs a heatmap; --heatmap only decides whether
-    // it's saved.
-    Halide::Runtime::Buffer<float, 2> heatmap(test->width(), test->height());
+    // The model inputs, as for videos (see run_videos); images have no
+    // transient channel, so no temporal filters or ch_trans_w.
+    const cvvdp::VersionParams &version = *options.version;
+    Halide::Runtime::Buffer<float, 3> csf_curves =
+        cvvdp::csf_curves(*bands, version.sensitivity_correction);
+    cvvdp::MaskingParams masking = cvvdp::masking_params(version);
+    Halide::Runtime::Buffer<float, 1> baseband_weight(4);
+    for (int c = 0; c < 4; c++) {
+        baseband_weight(c) = version.baseband_weight[c];
+    }
     Halide::Runtime::Buffer<float, 0> q = Halide::Runtime::Buffer<float, 0>::make_scalar();
+    const int channels = 3;
+    const int band_count = static_cast<int>(bands->size());
+    Halide::Runtime::Buffer<float, 2> band_q(channels, cvvdp::kMaxBands);
     Halide::Runtime::Buffer<float, 2> rgb2dkl = cvvdp::rgb2dkl_buffer(options.display_params);
     const cvvdp::DisplayParams &dm = options.display_params;
-    const int err = image_pipeline(*test, *ref, static_cast<int>(dm.eotf), dm.y_peak, dm.y_black,
-                                   dm.y_refl, dm.gamma, rgb2dkl, q, heatmap);
-    if (err != 0) {
-        std::fprintf(stderr, "error: the image pipeline failed (%d)\n", err);
+
+    PairResult result;
+    result.band_frequencies = *bands;
+    result.channels = channels;
+    if (!options.heatmap) {
+        const int err = image_pipeline(*test, *ref, static_cast<int>(dm.eotf), dm.y_peak,
+                                       dm.y_black, dm.y_refl, dm.gamma, rgb2dkl, band_count,
+                                       csf_curves, version.lum_adapt_reference,
+                                       version.csf_extrapolate, masking.mask_p, masking.mask_q,
+                                       masking.xcm_pow, masking.d_max_pow, baseband_weight, q,
+                                       band_q);
+        if (err != 0) {
+            std::fprintf(stderr, "error: the image pipeline failed (%d)\n", err);
+            return std::nullopt;
+        }
+        result.q_per_frame.push_back(q());
+        if (options.distogram) {
+            result.band_q.push_back(read_band_q(band_q, channels, band_count));
+        }
+        return result;
+    }
+
+    // With a heatmap: the heatmap pipeline (the same Q, plus the heatmap),
+    // then the heatmap saved as a PNG. The heatmap is RGB interleaved, as the
+    // pipeline writes it.
+    const std::optional<std::string> path = output_path(options, "_heatmap.png");
+    if (!path) {
         return std::nullopt;
     }
-    return std::vector<float>{q()};
+    decltype(&cvvdp_image_heatmap_u8) heatmap_pipeline =
+        is_16_bit ? cvvdp_image_heatmap_u16 : cvvdp_image_heatmap_u8;
+    Halide::Runtime::Buffer<uint8_t, 3> heatmap =
+        Halide::Runtime::Buffer<uint8_t, 3>::make_interleaved(test->width(), test->height(), 3);
+    const int err = heatmap_pipeline(*test, *ref, static_cast<int>(dm.eotf), dm.y_peak, dm.y_black,
+                                     dm.y_refl, dm.gamma, rgb2dkl, band_count, csf_curves,
+                                     version.lum_adapt_reference, version.csf_extrapolate,
+                                     masking.mask_p, masking.mask_q, masking.xcm_pow,
+                                     masking.d_max_pow, baseband_weight, version.image_int,
+                                     version.jod_a, version.jod_exp,
+                                     static_cast<int>(*options.heatmap), kRawScale, q, band_q,
+                                     heatmap);
+    if (err != 0) {
+        std::fprintf(stderr, "error: the image heatmap pipeline failed (%d)\n", err);
+        return std::nullopt;
+    }
+    // (save takes the image first, unlike load.)
+    if (!Halide::Tools::save(heatmap, *path)) {
+        std::fprintf(stderr, "error: could not save the heatmap to '%s'\n", path->c_str());
+        return std::nullopt;
+    }
+    info("Heatmap: %s\n", path->c_str());
+    result.q_per_frame.push_back(q());
+    if (options.distogram) {
+        result.band_q.push_back(read_band_q(band_q, channels, band_count));
+    }
+    return result;
 }
 
 // ---- Videos ----------------------------------------------------------------------
@@ -277,8 +642,9 @@ const char *chroma_name(ChromaSubsampling chroma) {
     return "?";
 }
 
-// Checks that test and reference can be compared frame by frame.
-bool videos_match(const VideoReader &test, const VideoReader &ref) {
+// Checks that test and reference can be compared frame by frame. Different
+// frame rates are only allowed with --temp-resample (`resample`).
+bool videos_match(const VideoReader &test, const VideoReader &ref, bool resample) {
     if (test.width() != ref.width() || test.height() != ref.height()) {
         std::fprintf(stderr, "error: test is %dx%d but reference is %dx%d\n", test.width(),
                      test.height(), ref.width(), ref.height());
@@ -286,18 +652,130 @@ bool videos_match(const VideoReader &test, const VideoReader &ref) {
     }
     // Like the official (without --temp-resample), which compares the rates
     // exactly.
-    if (test.frames_per_second() != ref.frames_per_second()) {
-        std::fprintf(stderr, "error: test is %g fps but reference is %g fps\n",
+    if (!resample && test.frames_per_second() != ref.frames_per_second()) {
+        std::fprintf(stderr, "error: test is %g fps but reference is %g fps (--temp-resample "
+                     "compares them at a common rate)\n",
                      test.frames_per_second(), ref.frames_per_second());
         return false;
     }
     return true;
 }
 
+// --temp-resample's common frame rate, as the official
+// (video_source_temp_resample_file): for whole-number rates, the smallest rate
+// both divide (test * ref / gcd), but at most max_fps; otherwise max_fps.
+// Returns nullopt (after printing why) if a video is faster than max_fps.
+std::optional<double> resample_rate(double test_fps, double ref_fps, double max_fps) {
+    if (test_fps > max_fps || ref_fps > max_fps) {
+        std::fprintf(stderr, "error: --temp-resample's limit (%g fps) is below the test (%g fps) "
+                     "or reference (%g fps) rate; pass a larger one, e.g. --temp-resample %g\n",
+                     max_fps, test_fps, ref_fps, std::max(test_fps, ref_fps));
+        return std::nullopt;
+    }
+    if (test_fps == std::floor(test_fps) && ref_fps == std::floor(ref_fps)) {
+        const long long a = static_cast<long long>(test_fps);
+        const long long b = static_cast<long long>(ref_fps);
+        const double common = static_cast<double>(a) * static_cast<double>(b) /
+                              static_cast<double>(std::gcd(a, b));
+        return std::min(common, max_fps);
+    }
+    return max_fps;
+}
+
 // A decoded test frame and the reference frame at the same position.
 struct FramePair {
     YuvFrame test;
     YuvFrame ref;
+};
+
+enum class PairStatus { Frame, End, Error };
+
+// The frame pairs to compare, in order:
+//   - normally, frame k of each video;
+//   - with --temp-resample, at a common rate R: output frame i uses, from a
+//     video at f fps, its frame floor((i + 0.5) * f / R) (the official's
+//     choice: the frame showing at the middle of output frame i). Frames are
+//     repeated (shared, not copied) when R > f.
+// Ends when either video ends (the shorter one decides the length, as in the
+// official; without resampling it warns if the other still has frames), or
+// after max_frames pairs (--frames; -1: no limit).
+class PairSource {
+public:
+    // test_fps, ref_fps: the videos' rates (--fps replaces both).
+    PairSource(VideoReader &test, VideoReader &ref, double test_fps, double ref_fps,
+               std::optional<double> resample_fps, int max_frames)
+        : test_{&test, test_fps},
+          ref_{&ref, ref_fps},
+          resample_fps_(resample_fps),
+          max_frames_(max_frames) {}
+
+    PairStatus next(FramePair &pair) {
+        if (max_frames_ >= 0 && produced_ >= max_frames_) {
+            return PairStatus::End;
+        }
+        PairStatus status = resample_fps_ ? next_resampled(pair) : next_in_step(pair);
+        if (status == PairStatus::Frame) {
+            produced_++;
+        }
+        return status;
+    }
+
+private:
+    struct Stream {
+        VideoReader *reader;
+        double fps;
+        int decoded = -1;  // the index of `current`
+        YuvFrame current;  // the last frame decoded
+    };
+
+    PairStatus next_in_step(FramePair &pair) {
+        const VideoReader::Status test_status = test_.reader->next_frame(pair.test);
+        const VideoReader::Status ref_status = ref_.reader->next_frame(pair.ref);
+        if (test_status == VideoReader::Status::Error || ref_status == VideoReader::Status::Error) {
+            return PairStatus::Error;
+        }
+        if (test_status == VideoReader::Status::End || ref_status == VideoReader::Status::End) {
+            if (test_status != ref_status) {
+                std::fprintf(stderr, "warning: the %s video has more frames; comparing only the "
+                             "frames both have\n",
+                             test_status == VideoReader::Status::Frame ? "test" : "reference");
+            }
+            return PairStatus::End;
+        }
+        return PairStatus::Frame;
+    }
+
+    // Decodes `stream` up to its frame `wanted` and shares it into `out`.
+    PairStatus frame_at(Stream &stream, int wanted, YuvFrame &out) {
+        while (stream.decoded < wanted) {
+            const VideoReader::Status status = stream.reader->next_frame(stream.current);
+            if (status == VideoReader::Status::Error) {
+                return PairStatus::Error;
+            }
+            if (status == VideoReader::Status::End) {
+                return PairStatus::End;
+            }
+            stream.decoded++;
+        }
+        out = stream.current.share();
+        return PairStatus::Frame;
+    }
+
+    PairStatus next_resampled(FramePair &pair) {
+        const double position = (static_cast<double>(produced_) + 0.5) / *resample_fps_;
+        const int test_wanted = static_cast<int>(std::floor(position * test_.fps));
+        const int ref_wanted = static_cast<int>(std::floor(position * ref_.fps));
+        const PairStatus test_status = frame_at(test_, test_wanted, pair.test);
+        if (test_status != PairStatus::Frame) {
+            return test_status;
+        }
+        return frame_at(ref_, ref_wanted, pair.ref);
+    }
+
+    Stream test_, ref_;
+    std::optional<double> resample_fps_;
+    int max_frames_;
+    int produced_ = 0;
 };
 
 // Everything the video pipeline calls need that stays the same for a whole
@@ -325,20 +803,20 @@ bool gpu_available(const halide_device_interface_t *gpu) {
 // device can't be used. Prints the choice.
 std::optional<const halide_device_interface_t *> choose_device(const std::string &name) {
     if (name == "cpu") {
-        std::printf("Device: cpu\n");
+        info("Device: cpu\n");
         return nullptr;
     }
 #ifdef CVVDP_CUDA
     const halide_device_interface_t *cuda = halide_cuda_device_interface();
     if (gpu_available(cuda)) {
-        std::printf("Device: cuda\n");
+        info("Device: cuda\n");
         return cuda;
     }
     if (name == "cuda") {
         std::fprintf(stderr, "error: --device cuda, but no CUDA GPU (or NVIDIA driver) was found\n");
         return std::nullopt;
     }
-    std::printf("Device: cpu (no CUDA GPU found)\n");
+    info("Device: cpu (no CUDA GPU found)\n");
     return nullptr;
 #else
     if (name == "cuda") {
@@ -346,7 +824,7 @@ std::optional<const halide_device_interface_t *> choose_device(const std::string
                      "(configure with -DCVVDP_CUDA=ON)\n");
         return std::nullopt;
     }
-    std::printf("Device: cpu\n");
+    info("Device: cpu\n");
     return nullptr;
 #endif
 }
@@ -357,10 +835,17 @@ struct VideoPipelines {
     const halide_device_interface_t *gpu;
     decltype(&cvvdp_pad_u8) pad;
     decltype(&cvvdp_frame_u8) frame;
+    decltype(&cvvdp_frame_heatmap_u8) frame_heatmap;  // used with --heatmap
     int bit_depth;
     bool chroma_subsampling_x;  // U/V are half width (4:2:0, 4:2:2)
     bool chroma_subsampling_y;  // U/V are half height (4:2:0)
     bool bt2020;
+    int resize_mode = static_cast<int>(cvvdp::ResizeMode::None);  // --full-screen-resize
+    // --heatmap: the look (a cvvdp::HeatmapType value); -1: no heatmap. And
+    // the version's jod_a, jod_exp for it.
+    int heatmap_type = -1;
+    float jod_a = 0.0f;
+    float jod_exp = 0.0f;
     cvvdp::DisplayParams display;
     Halide::Runtime::Buffer<float, 2> rgb2dkl;
     Halide::Runtime::Buffer<float, 2> temporal_filters;  // (fl, 4), from the fps
@@ -376,18 +861,27 @@ struct VideoPipelines {
     Halide::Runtime::Buffer<float, 1> baseband_weight;  // (4)
 };
 
-// gpu: from choose_device (nullptr: the CPU pipelines).
+// gpu: from choose_device (nullptr: the CPU pipelines). fps: the rate the
+// frames are compared at (for the temporal filters).
 VideoPipelines make_video_pipelines(const VideoReader &reader, const cvvdp::DisplayParams &display,
-                                    const halide_device_interface_t *gpu) {
+                                    const halide_device_interface_t *gpu, double fps) {
     const bool is_16_bit = reader.bit_depth() > 8;
     VideoPipelines p;
     p.gpu = gpu;
     p.pad = is_16_bit ? cvvdp_pad_u16 : cvvdp_pad_u8;
     p.frame = is_16_bit ? cvvdp_frame_u16 : cvvdp_frame_u8;
+    p.frame_heatmap = is_16_bit ? cvvdp_frame_heatmap_u16 : cvvdp_frame_heatmap_u8;
 #ifdef CVVDP_CUDA
     if (gpu == halide_cuda_device_interface()) {
         p.pad = is_16_bit ? cvvdp_pad_cuda_u16 : cvvdp_pad_cuda_u8;
         p.frame = is_16_bit ? cvvdp_frame_cuda_u16 : cvvdp_frame_cuda_u8;
+#ifdef CVVDP_CUDA_HEATMAP
+        p.frame_heatmap = is_16_bit ? cvvdp_frame_heatmap_cuda_u16 : cvvdp_frame_heatmap_cuda_u8;
+#else
+        // Not built (CVVDP_CUDA_HEATMAP off): run_videos uses the CPU for
+        // videos with --heatmap, so this is never called on the GPU.
+        p.frame_heatmap = nullptr;
+#endif
     }
 #endif
     p.bit_depth = reader.bit_depth();
@@ -396,7 +890,7 @@ VideoPipelines make_video_pipelines(const VideoReader &reader, const cvvdp::Disp
     p.bt2020 = reader.color_matrix() == ColorMatrix::Bt2020;
     p.display = display;
     p.rgb2dkl = cvvdp::rgb2dkl_buffer(display);
-    p.temporal_filters = cvvdp::temporal_filters(reader.frames_per_second());
+    p.temporal_filters = cvvdp::temporal_filters(fps);
     // Set by run_videos once the bands are chosen.
     p.band_count = 0;
     p.lum_adapt_reference = false;
@@ -442,8 +936,9 @@ bool run_pad(VideoPipelines &p, FramePair &pair, cvvdp::RingBuffers &rings, int 
     const cvvdp::DisplayParams &dm = p.display;
     const int err = p.pad(pair.test.y, pair.test.u, pair.test.v, pair.ref.y, pair.ref.u, pair.ref.v,
                           p.bit_depth, p.chroma_subsampling_x, p.chroma_subsampling_y, p.bt2020,
-                          static_cast<int>(dm.eotf), dm.y_peak, dm.y_black, dm.y_refl, dm.gamma,
-                          p.rgb2dkl, test_ring_write_slot, ref_ring_write_slot);
+                          p.resize_mode, static_cast<int>(dm.eotf), dm.y_peak, dm.y_black,
+                          dm.y_refl, dm.gamma, p.rgb2dkl, test_ring_write_slot,
+                          ref_ring_write_slot);
     if (err != 0) {
         std::fprintf(stderr, "error: the padding pipeline failed (%d)\n", err);
         return false;
@@ -458,22 +953,41 @@ bool run_pad(VideoPipelines &p, FramePair &pair, cvvdp::RingBuffers &rings, int 
 // passed as inputs and only the write slot as outputs; the pipeline never
 // reads the write slot, so reads and writes don't touch the same memory.
 // Fills in timing's call_ms and wait_ms.
+// band_q: if not null, the frame's band Q goes here (--distogram).
+// heatmap: if not null (--heatmap), the heatmap pipeline is used and the
+// frame's heatmap (RGB interleaved, the slots' size) is written here, on the
+// CPU.
 std::optional<float> run_frame(VideoPipelines &p, FramePair &pair, cvvdp::RingBuffers &rings, int slot,
-                               FrameTiming &timing) {
+                               FrameTiming &timing, BandQ *band_q,
+                               Halide::Runtime::Buffer<uint8_t, 3> *heatmap) {
     Halide::Runtime::Buffer<float, 3> test_ring_write_slot = rings.test.sliced(3, slot);
     Halide::Runtime::Buffer<float, 3> ref_ring_write_slot = rings.ref.sliced(3, slot);
     Halide::Runtime::Buffer<float, 0> q = Halide::Runtime::Buffer<float, 0>::make_scalar();
+    Halide::Runtime::Buffer<float, 2> band_q_buffer(4, cvvdp::kMaxBands);
     const cvvdp::DisplayParams &dm = p.display;
     const Clock::time_point call_start = Clock::now();
-    const int err = p.frame(pair.test.y, pair.test.u, pair.test.v, pair.ref.y, pair.ref.u,
-                            pair.ref.v, p.bit_depth, p.chroma_subsampling_x, p.chroma_subsampling_y,
-                            p.bt2020,
-                            static_cast<int>(dm.eotf), dm.y_peak, dm.y_black, dm.y_refl, dm.gamma,
-                            p.rgb2dkl, rings.test, rings.ref, slot, p.temporal_filters,
-                            p.band_count, p.csf_curves, p.lum_adapt_reference, p.csf_extrapolate,
-                            p.masking.mask_p, p.masking.mask_q, p.masking.xcm_pow,
-                            p.masking.d_max_pow, p.ch_trans_w, p.baseband_weight,
-                            test_ring_write_slot, ref_ring_write_slot, q);
+    int err = 0;
+    if (heatmap == nullptr) {
+        err = p.frame(pair.test.y, pair.test.u, pair.test.v, pair.ref.y, pair.ref.u, pair.ref.v,
+                      p.bit_depth, p.chroma_subsampling_x, p.chroma_subsampling_y, p.bt2020,
+                      p.resize_mode, static_cast<int>(dm.eotf), dm.y_peak, dm.y_black, dm.y_refl,
+                      dm.gamma, p.rgb2dkl, rings.test, rings.ref, slot, p.temporal_filters,
+                      p.band_count, p.csf_curves, p.lum_adapt_reference, p.csf_extrapolate,
+                      p.masking.mask_p, p.masking.mask_q, p.masking.xcm_pow, p.masking.d_max_pow,
+                      p.ch_trans_w, p.baseband_weight, test_ring_write_slot, ref_ring_write_slot,
+                      q, band_q_buffer);
+    } else {
+        err = p.frame_heatmap(pair.test.y, pair.test.u, pair.test.v, pair.ref.y, pair.ref.u,
+                              pair.ref.v, p.bit_depth, p.chroma_subsampling_x,
+                              p.chroma_subsampling_y, p.bt2020, p.resize_mode,
+                              static_cast<int>(dm.eotf), dm.y_peak, dm.y_black, dm.y_refl, dm.gamma,
+                              p.rgb2dkl, rings.test, rings.ref, slot, p.temporal_filters,
+                              p.band_count, p.csf_curves, p.lum_adapt_reference, p.csf_extrapolate,
+                              p.masking.mask_p, p.masking.mask_q, p.masking.xcm_pow,
+                              p.masking.d_max_pow, p.ch_trans_w, p.baseband_weight, p.jod_a,
+                              p.jod_exp, p.heatmap_type, kRawScale, test_ring_write_slot,
+                              ref_ring_write_slot, q, band_q_buffer, *heatmap);
+    }
     timing.call_ms = ms_since(call_start);
     if (err != 0) {
         std::fprintf(stderr, "error: the frame pipeline failed (%d)\n", err);
@@ -482,36 +996,28 @@ std::optional<float> run_frame(VideoPipelines &p, FramePair &pair, cvvdp::RingBu
     keep_on_gpu(test_ring_write_slot);
     keep_on_gpu(ref_ring_write_slot);
     // On a GPU, q was computed there: copy the one float back (waits for
-    // the GPU to finish the frame). On the CPU this does nothing.
+    // the GPU to finish the frame). On the CPU this does nothing. The same
+    // for band_q and the heatmap when they're wanted.
     const Clock::time_point wait_start = Clock::now();
     if (q.copy_to_host() != 0) {
         std::fprintf(stderr, "error: couldn't copy the frame's Q from the GPU\n");
         return std::nullopt;
     }
+    if (band_q != nullptr) {
+        if (band_q_buffer.copy_to_host() != 0) {
+            std::fprintf(stderr, "error: couldn't copy the frame's band Q from the GPU\n");
+            return std::nullopt;
+        }
+        *band_q = read_band_q(band_q_buffer, 4, p.band_count);
+    } else {
+        keep_on_gpu(band_q_buffer);
+    }
+    if (heatmap != nullptr && heatmap->copy_to_host() != 0) {
+        std::fprintf(stderr, "error: couldn't copy the frame's heatmap from the GPU\n");
+        return std::nullopt;
+    }
     timing.wait_ms = ms_since(wait_start);
     return q();
-}
-
-enum class PairStatus { Frame, End, Error };
-
-// Decodes the next frame of both videos. Ends when either video ends (so the
-// shorter one decides the length, as in the official), warning if the other
-// still has frames.
-PairStatus next_pair(VideoReader &test, VideoReader &ref, FramePair &pair) {
-    const VideoReader::Status test_status = test.next_frame(pair.test);
-    const VideoReader::Status ref_status = ref.next_frame(pair.ref);
-    if (test_status == VideoReader::Status::Error || ref_status == VideoReader::Status::Error) {
-        return PairStatus::Error;
-    }
-    if (test_status == VideoReader::Status::End || ref_status == VideoReader::Status::End) {
-        if (test_status != ref_status) {
-            std::fprintf(stderr, "warning: the %s video has more frames; comparing only the "
-                         "frames both have\n",
-                         test_status == VideoReader::Status::Frame ? "test" : "reference");
-        }
-        return PairStatus::End;
-    }
-    return PairStatus::Frame;
 }
 
 // Where the time before the first real frame went, for --verbose.
@@ -555,20 +1061,59 @@ void print_timing(const SetupTiming &setup, const std::vector<FrameTiming> &fram
                     (rest.decode_ms + rest.call_ms + rest.wait_ms) / n, frames.size() - 1);
     }
     std::printf("  decode: FFmpeg, both videos; call: the frame pipeline until it returns;\n"
-                "  wait: copying Q back (on a GPU, waiting for the frame to finish)\n\n");
+                "  wait: copying Q back (on a GPU, waiting for the frame to finish)\n");
+
+    // The metric alone, without decoding, as metric benchmarks usually time
+    // it (tests/benchmark_pytorch.py times the official this way): padding +
+    // every frame's call + wait. Also without frame 0, which pays one-off
+    // costs (e.g. the GPU driver loading the kernels), as a warm-up would.
+    const double metric_ms = setup.padding_ms + total.call_ms + total.wait_ms;
+    std::printf("\n  metric only (padding + call + wait):  %9.1f ms  (%.1f ms per frame)\n",
+                metric_ms, frames.empty() ? 0.0 : metric_ms / static_cast<double>(frames.size()));
+    if (frames.size() > 1) {
+        const double warm_ms = setup.padding_ms + rest.call_ms + rest.wait_ms;
+        std::printf("  metric only, without frame 0:          %9.1f ms  (%.1f ms per frame)\n",
+                    warm_ms, warm_ms / static_cast<double>(frames.size() - 1));
+    }
+    std::printf("\n");
 }
 
-std::optional<std::vector<float>> run_videos(const Options &options) {
+// Returns each frame's Q and, with --distogram, its band Q; or nullopt on
+// error. Writes the heatmap video with --heatmap.
+std::optional<PairResult> run_videos(const Options &options) {
+    const bool resample = options.temp_resample_max_fps.has_value();
     std::optional<VideoReader> test = VideoReader::open(options.test_path);
     std::optional<VideoReader> ref = VideoReader::open(options.ref_path);
-    if (!test || !ref || !videos_match(*test, *ref)) {
+    if (!test || !ref || !videos_match(*test, *ref, resample)) {
         return std::nullopt;
     }
-    const int width = test->width();
-    const int height = test->height();
-    const double fps = test->frames_per_second();
+    // The rates: the videos' own, or --fps for both; with --temp-resample,
+    // frames are compared at a common rate.
+    const double test_fps = options.fps ? *options.fps : test->frames_per_second();
+    const double ref_fps = options.fps ? *options.fps : ref->frames_per_second();
+    std::optional<double> resample_fps;
+    if (resample) {
+        resample_fps = resample_rate(test_fps, ref_fps, *options.temp_resample_max_fps);
+        if (!resample_fps) {
+            return std::nullopt;
+        }
+    }
+    const double fps = resample_fps ? *resample_fps : test_fps;
+    // --full-screen-resize: the frames are compared at the display's
+    // resolution (only if the video's differs, as the official).
+    const cvvdp::DisplayParams &display = options.display_params;
+    int width = test->width();
+    int height = test->height();
+    cvvdp::ResizeMode resize_mode = cvvdp::ResizeMode::None;
+    if (options.resize && (display.width != width || display.height != height)) {
+        width = display.width;
+        height = display.height;
+        resize_mode = *options.resize;
+    }
     const int fl = cvvdp::temporal_filter_length(fps);
-    const cvvdp::TemporalPadding padding = options.version->temporal_padding;
+    const cvvdp::TemporalPadding padding =
+        options.temp_padding ? *options.temp_padding : options.version->temporal_padding;
+    PairSource source(*test, *ref, test_fps, ref_fps, resample_fps, options.max_frames);
 
     // Decode the first min(fl, N) frames ahead. Symmetric padding needs
     // frames 1..fl-1 before frame 0 can be scored, and decoding ahead also
@@ -579,7 +1124,7 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
     while (static_cast<int>(lookahead.size()) < fl) {
         FramePair pair;
         const Clock::time_point decode_start = Clock::now();
-        const PairStatus status = next_pair(*test, *ref, pair);
+        const PairStatus status = source.next(pair);
         if (status == PairStatus::Error) {
             return std::nullopt;
         }
@@ -610,13 +1155,28 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
 
     SetupTiming setup;
     Clock::time_point start = Clock::now();
-    const std::optional<const halide_device_interface_t *> gpu = choose_device(options.device);
+    std::string device = options.device;
+#if defined(CVVDP_CUDA) && !defined(CVVDP_CUDA_HEATMAP)
+    // This build has no GPU version of the video heatmap pipeline
+    // (CVVDP_CUDA_HEATMAP off), so a video with a heatmap runs on the CPU.
+    if (options.heatmap && device != "cpu") {
+        info("Note: no GPU video heatmap in this build (CVVDP_CUDA_HEATMAP=OFF); using the CPU\n");
+        device = "cpu";
+    }
+#endif
+    const std::optional<const halide_device_interface_t *> gpu = choose_device(device);
     setup.device_ms = ms_since(start);
     if (!gpu) {
         return std::nullopt;
     }
-    VideoPipelines pipelines = make_video_pipelines(*test, options.display_params, *gpu);
-    // (The frame pipeline's heatmap output is commented out for now.)
+    VideoPipelines pipelines = make_video_pipelines(*test, display, *gpu, fps);
+    pipelines.resize_mode = static_cast<int>(resize_mode);
+    if (options.heatmap) {
+        pipelines.heatmap_type = static_cast<int>(*options.heatmap);
+        pipelines.jod_a = options.version->jod_a;
+        pipelines.jod_exp = options.version->jod_exp;
+    }
+    // At the size compared at (the display's with --full-screen-resize).
     cvvdp::RingBuffers rings(width, height, fl);
     // On a GPU the ring buffers live there: the pipelines write each new
     // frame's slot and read the older slots on the GPU, so the frames never
@@ -635,14 +1195,23 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
     if (*gpu != nullptr) {
         halide_reuse_device_allocations(nullptr, true);
     }
-    std::printf("Video: %dx%d, %g fps, %d-bit %s %s\n", width, height, fps, test->bit_depth(),
-                chroma_name(test->chroma_subsampling()),
-                test->color_matrix() == ColorMatrix::Bt2020 ? "BT.2020" : "BT.709");
-    std::printf("Temporal filter: %d frames, %s padding; ring buffers %.1f MB\n", fl,
-                padding == cvvdp::TemporalPadding::Symmetric ? "symmetric" : "replicate",
-                rings.megabytes());
+    info("Video: %dx%d, %g fps, %d-bit %s %s\n", test->width(), test->height(),
+         test->frames_per_second(), test->bit_depth(), chroma_name(test->chroma_subsampling()),
+         test->color_matrix() == ColorMatrix::Bt2020 ? "BT.2020" : "BT.709");
+    if (resize_mode != cvvdp::ResizeMode::None) {
+        info("Resized to the display's %dx%d\n", width, height);
+    }
+    if (resample_fps) {
+        info("Resampled: test %g fps, reference %g fps, compared at %g fps\n", test_fps, ref_fps,
+             *resample_fps);
+    } else if (options.fps) {
+        info("Frame rate: %g fps (--fps)\n", fps);
+    }
+    info("Temporal filter: %d frames, %s padding; ring buffers %.1f MB\n", fl,
+         padding == cvvdp::TemporalPadding::Symmetric ? "symmetric" : "replicate",
+         rings.megabytes());
     const std::optional<std::vector<double>> bands =
-        choose_bands(width, height, options.display_params.ppd, *options.version);
+        choose_bands(width, height, display.ppd, *options.version);
     if (!bands) {
         return std::nullopt;
     }
@@ -669,16 +1238,53 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
     }
     setup.padding_ms = ms_since(start);
 
-    // The real frames: first those already decoded, then the rest of the
-    // videos. Each look-ahead frame is released once used.
-    std::vector<float> q_per_frame;
-    for (size_t i = 0; i < lookahead.size(); i++) {
-        const std::optional<float> q =
-            run_frame(pipelines, lookahead[i], rings, rings.take_slot(), timings[i]);
-        if (!q) {
+    // --heatmap: the video it's written to, and the frame buffer each
+    // frame's heatmap comes back in (RGB interleaved, as the pipeline writes it).
+    std::optional<VideoWriter> heatmap_video;
+    Halide::Runtime::Buffer<uint8_t, 3> heatmap_frame;
+    std::string heatmap_file;
+    if (options.heatmap) {
+        const std::optional<std::string> path = output_path(options, "_heatmap.mp4");
+        if (!path) {
             return std::nullopt;
         }
-        q_per_frame.push_back(*q);
+        heatmap_file = *path;
+        heatmap_video = VideoWriter::open(heatmap_file, width, height, fps);
+        if (!heatmap_video) {
+            return std::nullopt;
+        }
+        heatmap_frame = Halide::Runtime::Buffer<uint8_t, 3>::make_interleaved(width, height, 3);
+    }
+
+    // Scores one real frame: its Q, band Q (--distogram) and heatmap frame
+    // (--heatmap) go into the result and the heatmap video.
+    PairResult result;
+    result.fps = fps;
+    result.channels = 4;
+    result.band_frequencies = *bands;
+    const std::function<bool(FramePair &, FrameTiming &)> score =
+        [&](FramePair &pair, FrameTiming &timing) {
+            BandQ band_q;
+            const std::optional<float> q =
+                run_frame(pipelines, pair, rings, rings.take_slot(), timing,
+                          options.distogram ? &band_q : nullptr,
+                          heatmap_video ? &heatmap_frame : nullptr);
+            if (!q) {
+                return false;
+            }
+            result.q_per_frame.push_back(*q);
+            if (options.distogram) {
+                result.band_q.push_back(std::move(band_q));
+            }
+            return !heatmap_video || heatmap_video->write_frame(heatmap_frame);
+        };
+
+    // The real frames: first those already decoded, then the rest of the
+    // videos. Each look-ahead frame is released once used.
+    for (size_t i = 0; i < lookahead.size(); i++) {
+        if (!score(lookahead[i], timings[i])) {
+            return std::nullopt;
+        }
         lookahead[i] = FramePair();
     }
     lookahead.clear();
@@ -687,7 +1293,7 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
         FramePair pair;
         while (true) {
             const Clock::time_point decode_start = Clock::now();
-            const PairStatus status = next_pair(*test, *ref, pair);
+            const PairStatus status = source.next(pair);
             if (status == PairStatus::Error) {
                 return std::nullopt;
             }
@@ -696,20 +1302,23 @@ std::optional<std::vector<float>> run_videos(const Options &options) {
             }
             FrameTiming timing;
             timing.decode_ms = ms_since(decode_start);
-            const std::optional<float> q =
-                run_frame(pipelines, pair, rings, rings.take_slot(), timing);
-            if (!q) {
+            if (!score(pair, timing)) {
                 return std::nullopt;
             }
-            q_per_frame.push_back(*q);
             timings.push_back(timing);
         }
     }
-    std::printf("Frames: %zu\n", q_per_frame.size());
+    if (heatmap_video) {
+        if (!heatmap_video->close()) {
+            return std::nullopt;
+        }
+        info("Heatmap: %s\n", heatmap_file.c_str());
+    }
+    info("Frames: %zu\n", result.q_per_frame.size());
     if (options.verbose) {
         print_timing(setup, timings);
     }
-    return q_per_frame;
+    return result;
 }
 
 // ---- Pooling over frames and the JOD score -----------------------------------------
@@ -720,13 +1329,23 @@ float safe_pow(float x, float p) {
     return std::pow(x + epsilon, p) - std::pow(epsilon, p);
 }
 
-// A video's JOD score from its frames' Q (the end of the official
-// do_pooling_and_jods, and met2jod), in float32 like the official:
-//   Q = lp_norm over frames of Q_frame, beta_t (2), averaged
-//     = safe_pow(mean of safe_pow(Q_frame, 2), 1/2)
+// The official met2jod, in float32 like the official: Q -> JOD score.
 //   JOD = 10 - jod_a * Q^jod_exp           for Q > 0.1
 //   JOD = 10 - jod_a * 0.1^(jod_exp-1) * Q  for Q <= 0.1 (a straight line
 //         with the same value at 0.1: the power is too steep near 0)
+float met2jod(float q, const cvvdp::VersionParams &version) {
+    const float q_t = 0.1f;
+    if (q <= q_t) {
+        const float jod_a_p = version.jod_a * std::pow(q_t, version.jod_exp - 1.0f);
+        return 10.0f - jod_a_p * q;
+    }
+    return 10.0f - version.jod_a * std::pow(q, version.jod_exp);
+}
+
+// A video's JOD score from its frames' Q (the end of the official
+// do_pooling_and_jods):
+//   Q = lp_norm over frames of Q_frame, beta_t (2), averaged
+//     = safe_pow(mean of safe_pow(Q_frame, 2), 1/2), then met2jod.
 float video_jod(const std::vector<float> &q_per_frame, const cvvdp::VersionParams &version) {
     // The frames' sum in double, so a long video's total doesn't lose
     // precision; the official sums in float32 with pairwise steps.
@@ -735,14 +1354,14 @@ float video_jod(const std::vector<float> &q_per_frame, const cvvdp::VersionParam
         sum += safe_pow(q, cvvdp::kBetaT);
     }
     const float mean = static_cast<float>(sum / static_cast<double>(q_per_frame.size()));
-    const float q = safe_pow(mean, 1.0f / cvvdp::kBetaT);
+    return met2jod(safe_pow(mean, 1.0f / cvvdp::kBetaT), version);
+}
 
-    const float q_t = 0.1f;
-    if (q <= q_t) {
-        const float jod_a_p = version.jod_a * std::pow(q_t, version.jod_exp - 1.0f);
-        return 10.0f - jod_a_p * q;
-    }
-    return 10.0f - version.jod_a * std::pow(q, version.jod_exp);
+// An image's JOD (the official do_pooling_and_jods for one frame): no
+// pooling over frames; Q is multiplied by image_int, the integration
+// correction for images, then turned into a JOD.
+float image_jod(float q_image, const cvvdp::VersionParams &version) {
+    return met2jod(q_image * version.image_int, version);
 }
 
 // Writes one Q per line (full float precision). Returns false on error.
@@ -759,45 +1378,184 @@ bool write_frame_q(const std::string &path, const std::vector<float> &q_per_fram
     return static_cast<bool>(file);
 }
 
-}  // namespace
+// A string as a JSON string literal (quotes, backslashes and control
+// characters escaped; Windows paths have backslashes).
+std::string json_string(const std::string &text) {
+    std::string out = "\"";
+    for (char ch : text) {
+        if (ch == '"' || ch == '\\') {
+            out += '\\';
+            out += ch;
+        } else if (static_cast<unsigned char>(ch) < 0x20) {
+            char escaped[8];
+            std::snprintf(escaped, sizeof(escaped), "\\u%04x", ch);
+            out += escaped;
+        } else {
+            out += ch;
+        }
+    }
+    return out + "\"";
+}
 
-int main(int argc, char **argv) {
-    const std::optional<Options> options = parse_args(argc, argv);
-    if (!options) {
-        return 2;
+// --distogram: the data the official draws its distogram from, as JSON:
+//   version, test, reference, fps (0 for images),
+//   band_frequencies: each band's peak frequency in cycles/degree, the
+//     baseband last,
+//   channels: the channel names (A-sust, RG, YV, A-trans; images have 3),
+//   q_per_ch[frame][channel][band]: Q of each band and channel (the
+//     official's stats["Q_per_ch"], before the channel and baseband weights).
+// Returns false (after printing why) if it can't be written.
+bool write_distogram(const std::string &path, const Options &options, const PairResult &result) {
+    std::ofstream file(path);
+    if (!file) {
+        std::fprintf(stderr, "error: can't write '%s'\n", path.c_str());
+        return false;
     }
-    const bool test_is_image = is_image_path(options->test_path);
-    if (test_is_image != is_image_path(options->ref_path)) {
-        std::fprintf(stderr, "error: --test and --ref must both be images or both be videos\n");
-        return 2;
+    file.precision(9);
+    const char *channel_names[4] = {"A-sust", "RG", "YV", "A-trans"};
+    file << "{\n  \"version\": " << json_string(options.version->version) << ",\n"
+         << "  \"test\": " << json_string(options.test_path) << ",\n"
+         << "  \"reference\": " << json_string(options.ref_path) << ",\n"
+         << "  \"fps\": " << result.fps << ",\n  \"band_frequencies\": [";
+    for (size_t b = 0; b < result.band_frequencies.size(); b++) {
+        file << (b ? ", " : "") << result.band_frequencies[b];
     }
-    std::printf("ColorVideoVDP %s, display %s\n", options->version->version,
-                options->display.c_str());
-    if (!options->heatmap_path.empty()) {
-        std::fprintf(stderr, "note: heatmap saving is not implemented yet; '%s' won't be "
-                     "written\n", options->heatmap_path.c_str());
+    file << "],\n  \"channels\": [";
+    for (int c = 0; c < result.channels; c++) {
+        file << (c ? ", " : "") << json_string(channel_names[c]);
     }
+    file << "],\n  \"q_per_ch\": [";
+    for (size_t f = 0; f < result.band_q.size(); f++) {
+        file << (f ? ",\n    [" : "\n    [");
+        for (size_t c = 0; c < result.band_q[f].size(); c++) {
+            file << (c ? ", [" : "[");
+            for (size_t b = 0; b < result.band_q[f][c].size(); b++) {
+                file << (b ? ", " : "") << result.band_q[f][c][b];
+            }
+            file << "]";
+        }
+        file << "]";
+    }
+    file << "\n  ]\n}\n";
+    return static_cast<bool>(file);
+}
+
+// Compares options.test_path with options.ref_path and prints the JOD.
+// Returns the JOD, or nullopt on error (after printing why).
+std::optional<float> run_pair(const Options &options) {
+    const bool test_is_image = is_image_path(options.test_path);
+    if (test_is_image != is_image_path(options.ref_path)) {
+        std::fprintf(stderr, "error: '%s' and '%s' must both be images or both be videos\n",
+                     options.test_path.c_str(), options.ref_path.c_str());
+        return std::nullopt;
+    }
+    info("ColorVideoVDP %s, display %s: %s vs %s\n", options.version->version,
+         options.display.c_str(), options.test_path.c_str(), options.ref_path.c_str());
 
     const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-    const std::optional<std::vector<float>> q_per_frame =
-        test_is_image ? run_images(*options) : run_videos(*options);
-    if (!q_per_frame) {
-        return 1;
+    const std::optional<PairResult> result =
+        test_is_image ? run_images(options) : run_videos(options);
+    if (!result) {
+        return std::nullopt;
     }
     const std::chrono::duration<double, std::milli> elapsed =
         std::chrono::steady_clock::now() - start;
 
-    if (!options->frame_q_path.empty() && !write_frame_q(options->frame_q_path, *q_per_frame)) {
-        return 1;
+    if (!options.frame_q_path.empty() && !write_frame_q(options.frame_q_path, result->q_per_frame)) {
+        return std::nullopt;
     }
-    // The image pipeline doesn't produce Q yet (stages 4-10 are missing).
-    const float jod = test_is_image ? std::numeric_limits<float>::quiet_NaN()
-                                    : video_jod(*q_per_frame, *options->version);
-    std::printf("JOD: %.6f\n", jod);
-    std::printf("Time: %.3f ms\n", elapsed.count());
+    if (options.distogram) {
+        const std::optional<std::string> path = output_path(options, "_distogram.json");
+        if (!path || !write_distogram(*path, options, *result)) {
+            return std::nullopt;
+        }
+        info("Distogram data: %s\n", path->c_str());
+    }
+    const float jod = test_is_image ? image_jod(result->q_per_frame.front(), *options.version)
+                                    : video_jod(result->q_per_frame, *options.version);
+    if (g_quiet) {
+        std::printf("%.4f\n", jod);  // the official's --quiet format
+    } else {
+        std::printf("JOD: %.6f\n", jod);
+    }
+    info("Time: %.3f ms\n", elapsed.count());
 #ifdef CVVDP_PROFILE
     // Built with -DCVVDP_PROFILE=ON: the time spent in each pipeline stage.
     halide_profiler_report(nullptr);
 #endif
-    return 0;
+    return jod;
+}
+
+// Runs one command line's pairs (and -d ?). Writes --result's CSV as the
+// official: a header "test, reference, cvvdp", then a row per pair. Returns
+// the exit code: 0, or 1 if any pair failed.
+int run_command(Options options) {
+    if (options.list_displays) {
+        std::printf("Displays:");
+        std::fflush(stdout);
+        cvvdp::print_display_names();
+        std::fprintf(stderr, "\n");
+        return 0;
+    }
+    std::ofstream csv;
+    if (!options.result_path.empty()) {
+        csv.open(options.result_path);
+        if (!csv) {
+            std::fprintf(stderr, "error: can't write '%s'\n", options.result_path.c_str());
+            return 1;
+        }
+        csv.precision(9);
+        csv << "test, reference, cvvdp\n";
+    }
+    const size_t test_count = options.test_paths.size();
+    const size_t ref_count = options.ref_paths.size();
+    int exit_code = 0;
+    for (size_t k = 0; k < std::max(test_count, ref_count); k++) {
+        options.test_path = options.test_paths[std::min(k, test_count - 1)];
+        options.ref_path = options.ref_paths[std::min(k, ref_count - 1)];
+        const std::optional<float> jod = run_pair(options);
+        if (!jod) {
+            exit_code = 1;
+            continue;
+        }
+        if (csv.is_open()) {
+            csv << options.test_path << ", " << options.ref_path << ", " << *jod << "\n";
+        }
+    }
+    return exit_code;
+}
+
+}  // namespace
+
+int main(int argc, char **argv) {
+    const std::vector<std::string> args(argv + 1, argv + argc);
+    const std::optional<Options> options = parse_args(args);
+    if (!options) {
+        return 2;
+    }
+    if (!options->interactive) {
+        return run_command(*options);
+    }
+    // -i: each line of the input is a command line of its own (the program
+    // and Halide only start once). Runs until the input ends.
+    int exit_code = 0;
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        const std::vector<std::string> line_args = split_command_line(line);
+        if (line_args.empty()) {
+            continue;
+        }
+        const std::optional<Options> line_options = parse_args(line_args);
+        if (!line_options) {
+            exit_code = 2;
+            continue;
+        }
+        if (line_options->interactive) {
+            std::fprintf(stderr, "warning: -i inside interactive mode is ignored\n");
+            continue;
+        }
+        exit_code = std::max(exit_code, run_command(*line_options));
+        std::fflush(stdout);
+    }
+    return exit_code;
 }

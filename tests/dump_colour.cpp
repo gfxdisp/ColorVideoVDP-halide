@@ -16,6 +16,7 @@
 #include "HalideBuffer.h"
 #include "cvvdp_pad_u16.h"
 #include "cvvdp_pad_u8.h"
+#include "cvvdp_params.h"  // cvvdp::ResizeMode
 #include "display_model.h"
 #include "video_reader.h"
 
@@ -60,7 +61,8 @@ int main(int argc, char **argv) {
     const bool bt2020 = reader->color_matrix() == ColorMatrix::Bt2020;
     decltype(&cvvdp_pad_u8) pad = reader->bit_depth() > 8 ? cvvdp_pad_u16 : cvvdp_pad_u8;
     const int err = pad(frame.y, frame.u, frame.v, frame.y, frame.u, frame.v, reader->bit_depth(),
-                        chroma_subsampling_x, chroma_subsampling_y, bt2020, static_cast<int>(display->eotf),
+                        chroma_subsampling_x, chroma_subsampling_y, bt2020,
+                        static_cast<int>(cvvdp::ResizeMode::None), static_cast<int>(display->eotf),
                         display->y_peak, display->y_black, display->y_refl, display->gamma,
                         rgb2dkl, test_ring_write_slot, ref_ring_write_slot);
     if (err != 0) {

@@ -53,6 +53,10 @@ option(CVVDP_PROFILE "Build the frame pipelines with Halide's profiler" OFF)
 # Pascal (GTX 10xx); newer GPUs run it too. Turn it off to halve the build.
 option(CVVDP_CUDA "Also build CUDA versions of the video pipelines" ON)
 set(cuda_features cuda cuda_capability_61)
+# The CUDA version of the video heatmap pipeline (cvvdp_frame_heatmap_cuda_*)
+# takes much the longest to build (over an hour each). Off: it isn't built,
+# and videos with --heatmap run on the CPU. Only matters with CVVDP_CUDA.
+option(CVVDP_CUDA_HEATMAP "Also build the CUDA version of the video heatmap pipeline" ON)
 
 # One Halide runtime shared by all the pipelines, with whatever the
 # pipelines need: the profiler, the CUDA device interface.
@@ -69,15 +73,17 @@ if (CVVDP_CUDA)
 endif ()
 add_halide_runtime(cvvdp_runtime TARGETS ${runtime_target})
 
-# cvvdp_pad (padding frames), cvvdp_frame (video frames) and cvvdp_image,
-# each for 8-bit (_u8) and 16-bit (_u16) input samples; with CVVDP_CUDA,
-# also cvvdp_pad_cuda_* and cvvdp_frame_cuda_*. The same generator makes
-# both: its schedule() picks the GPU schedule when the target has a GPU.
+# cvvdp_pad (padding frames), cvvdp_frame (video frames), cvvdp_frame_heatmap
+# (video frames, with a heatmap), cvvdp_image and cvvdp_image_heatmap (images),
+# each for 8-bit (_u8) and 16-bit (_u16) input samples; with CVVDP_CUDA, also
+# cvvdp_pad_cuda_*, cvvdp_frame_cuda_* and cvvdp_frame_heatmap_cuda_* (the
+# image pipelines are CPU only). The same generator makes both: its schedule()
+# picks the GPU schedule when the target has a GPU.
 set(cvvdp_pipelines "")
-foreach (pipeline IN ITEMS pad frame image)
+foreach (pipeline IN ITEMS pad frame frame_heatmap image image_heatmap)
   foreach (bits IN ITEMS u8 u16)
     set(features "")
-    if (pipeline STREQUAL "frame")
+    if (pipeline MATCHES "^frame")
       set(features ${frame_features})
     endif ()
     if (features)
@@ -88,9 +94,10 @@ foreach (pipeline IN ITEMS pad frame image)
                        ${features}
                        USE_RUNTIME cvvdp_runtime)
     list(APPEND cvvdp_pipelines cvvdp_${pipeline}_${bits})
-    if (CVVDP_CUDA AND NOT pipeline STREQUAL "image")
+    if (CVVDP_CUDA AND NOT pipeline MATCHES "^image" AND
+        (CVVDP_CUDA_HEATMAP OR NOT pipeline STREQUAL "frame_heatmap"))
       set(features ${cuda_features})
-      if (pipeline STREQUAL "frame")
+      if (pipeline MATCHES "^frame")
         list(APPEND features ${frame_features})
       endif ()
       add_halide_library(cvvdp_${pipeline}_cuda_${bits} FROM cvvdp.generator
@@ -105,7 +112,7 @@ endforeach ()
 # ---- Run-time: the application ---------------------------------------------
 # No Halide::Halide here: the app only needs the generated pipeline and its
 # runtime, not the large LLVM-based Halide.dll.
-add_executable(cvvdp_halide src/main.cpp src/video_reader.cpp src/display_model.cpp
+add_executable(cvvdp_halide src/main.cpp src/video_reader.cpp src/video_writer.cpp src/display_model.cpp
                src/temporal.cpp src/bands.cpp src/csf.cpp src/masking.cpp)
 target_link_libraries(cvvdp_halide PRIVATE ${cvvdp_pipelines} cvvdp_runtime
                       Halide::ImageIO Halide::Tools)
@@ -114,6 +121,9 @@ if (CVVDP_PROFILE)
 endif ()
 if (CVVDP_CUDA)
   target_compile_definitions(cvvdp_halide PRIVATE CVVDP_CUDA)  # main offers --device cuda
+  if (CVVDP_CUDA_HEATMAP)
+    target_compile_definitions(cvvdp_halide PRIVATE CVVDP_CUDA_HEATMAP)
+  endif ()
 endif ()
 target_include_directories(cvvdp_halide PRIVATE "${CMAKE_BINARY_DIR}/generated"
                            ${FFMPEG_INCLUDE_DIRS})

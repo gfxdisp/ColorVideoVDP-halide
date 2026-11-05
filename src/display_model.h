@@ -37,6 +37,8 @@ struct DisplayModel {
 // degree, which main uses to choose the spatial frequency bands.
 struct DisplayParams {
     double ppd;  // pixels per visual degree at the centre of the screen
+    int width;   // the display's resolution (--full-screen-resize scales to it)
+    int height;
     Eotf eotf;
     float y_peak;
     float y_black;     // y_peak / contrast

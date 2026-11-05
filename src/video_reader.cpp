@@ -89,6 +89,18 @@ Halide::Runtime::Buffer<void, 2> plane_buffer(AVFrame *frame, int plane, int wid
 
 void YuvFrame::FrameFreer::operator()(AVFrame *p) const { av_frame_free(&p); }
 
+YuvFrame YuvFrame::share() const {
+    YuvFrame copy;
+    // av_frame_clone: a new AVFrame referencing the same data (one more
+    // reference); the planes' buffers are views, so copying them copies no
+    // pixels either.
+    copy.frame_.reset(av_frame_clone(frame_.get()));
+    copy.y = y;
+    copy.u = u;
+    copy.v = v;
+    return copy;
+}
+
 void VideoReader::FormatCloser::operator()(AVFormatContext *p) const { avformat_close_input(&p); }
 void VideoReader::CodecFreer::operator()(AVCodecContext *p) const { avcodec_free_context(&p); }
 void VideoReader::PacketFreer::operator()(AVPacket *p) const { av_packet_free(&p); }
@@ -173,7 +185,7 @@ VideoReader::Status VideoReader::next_frame(YuvFrame &out) {
     // feed it the next packet of our stream and ask again.
     while (true) {
         const int got = avcodec_receive_frame(codec, frame);
-        if (got == 0) {
+        if (got == 0) { // won't return 0 until all threads are busy
             break;
         }
         if (got == AVERROR_EOF) {

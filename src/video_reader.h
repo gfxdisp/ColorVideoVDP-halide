@@ -46,6 +46,10 @@ public:
     Halide::Runtime::Buffer<void, 2> u;
     Halide::Runtime::Buffer<void, 2> v;
 
+    // Another YuvFrame for the same decoded frame, sharing its data (no
+    // pixels copied), e.g. to use one frame twice (--temp-resample).
+    YuvFrame share() const;
+
 private:
     friend class VideoReader;
     struct FrameFreer { void operator()(AVFrame *p) const; };

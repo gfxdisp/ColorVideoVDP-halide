@@ -1,12 +1,20 @@
 // The ColorVideoVDP Halide pipelines.
 //
-// Three generators, sharing the stage functions below:
+// The generators, sharing the stage functions below:
 //   cvvdp_pad_*    Padding frames: colour-transform one test and one reference
 //                  frame into their ring buffer slots, nothing else.
 //   cvvdp_frame_*  Real video frames: the same, then the rest of the metric
-//                  using the ring buffers; outputs Q. (The heatmap output
-//                  is commented out for now: it will be optional.)
-//   cvvdp_image_*  Images: no ring buffers or temporal channels.
+//                  using the ring buffers; outputs Q and each band's Q per
+//                  channel (for --distogram).
+//   cvvdp_frame_heatmap_*  The same, plus the heatmap (stage 10): a separate
+//                  pipeline so videos without --heatmap don't pay for it.
+//   cvvdp_image_*  Images: no ring buffers or temporal channels; outputs Q
+//                  and band Q (3 channels; CPU only for now).
+//   cvvdp_image_heatmap_*  The same, plus the heatmap.
+//   cvvdp_heatmap_gpu_check  Tests only: stage 10's background and colouring,
+//                  to check the GPU schedule compiles.
+// The video pipelines can also scale the frames to the display's resolution
+// (--full-screen-resize, stage 1b).
 //   cvvdp_temporal_debug_*  Tests only: stages 1-4, outputting stage 4's
 //                  result so it can be checked against the official code.
 //   cvvdp_levels_debug_*    Tests only: stages 1-5, 1-6 or 1-7, outputting
@@ -30,8 +38,10 @@
 
 #include "Halide.h"
 
+#include <array>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <limits>
 #include <string>
 #include <vector>
@@ -56,10 +66,12 @@ using namespace Halide;
 // y_plane, u_plane, v_plane: the planes, 2D (x, y). U and V are half width
 // when chroma_subsampling_x is true and half height when chroma_subsampling_y
 // is true (4:2:0: both; 4:2:2: x only; 4:4:4: neither).
+// clamp_result: false leaves out the final clamp of R'G'B' to 0..1, for
+// full-screen resizing, which the official does before that clamp.
 template<typename Plane>
 Func yuv_to_rgb(const Plane &y_plane, const Plane &u_plane, const Plane &v_plane,
                 Expr bit_depth, Expr chroma_subsampling_x, Expr chroma_subsampling_y, Expr bt2020,
-                const std::string &name) {
+                const std::string &name, bool clamp_result = true) {
     Var x("x"), y("y"), c("c");
 
     // 8-bit: 1; 10-bit: 4; ... (the samples are scaled down to 8-bit range).
@@ -106,8 +118,128 @@ Func yuv_to_rgb(const Plane &y_plane, const Plane &u_plane, const Plane &v_plane
     Expr g = luma_v - select(bt2020, 0.16455f, 0.1873f) * cb - select(bt2020, 0.57135f, 0.4681f) * cr;
     Expr b = luma_v + select(bt2020, 1.88140f, 1.8556f) * cb;
     Func rgb(name + "_rgb");
-    rgb(x, y, c) = clamp(mux(c, {r, g, b}), 0.0f, 1.0f);
+    if (clamp_result) {
+        rgb(x, y, c) = clamp(mux(c, {r, g, b}), 0.0f, 1.0f);
+    } else {
+        rgb(x, y, c) = mux(c, {r, g, b});
+    }
     return rgb;
+}
+
+// ---- Stage 1b: full-screen resize (optional) ------------------------------------------
+//
+// The official --full-screen-resize, for videos: after Y'CbCr -> R'G'B' and
+// before the clamp to 0..1, the frame is scaled to the display's resolution
+// with torch.nn.functional.interpolate(size=..., mode, align_corners=False)
+// (video_source_file.py, video_reader_yuv_pytorch). Each mode as torch's CPU
+// code does it, along x first, then y:
+//   nearest:  src = min(floor(o * in / out), in - 1)
+//   bilinear: src = max((o + 0.5) * in / out - 0.5, 0); the two pixels around
+//             it, weighted by distance
+//   bicubic:  src = (o + 0.5) * in / out - 0.5; the 4 pixels around it
+//             (edges repeated), cubic convolution with A = -0.75
+//   area:     the mean of pixels floor(o * in / out) to ceil((o + 1) * in / out)
+//             - 1 (adaptive_avg_pool2d)
+
+// One direction of the resize: output position o (0 .. out - 1) from an input
+// of `in` pixels; read(i) gives input pixel i (0 .. in - 1). mode: a
+// cvvdp::ResizeMode value other than None. Every mode's formula is here;
+// the schedule specializes on the mode so each copy of the loop has one.
+Expr resize_1d(const Expr &mode, const Expr &o, const Expr &in_size, const Expr &out_size,
+               const std::function<Expr(Expr)> &read) {
+    // max(, 1): a frame is never empty, but the compiler can't know that, and
+    // every integer division below would otherwise make it try to prove the
+    // divisor isn't 0, in every place the expression is copied to (which made
+    // the CUDA frame pipeline take hours to compile).
+    Expr in = max(in_size, 1);
+    Expr out = max(out_size, 1);
+    Expr scale = cast<float>(in) / cast<float>(out);
+    Expr last = in - 1;
+    Expr centre = (cast<float>(o) + 0.5f) * scale - 0.5f;
+
+    // Nearest (torch's special cases for the same size and 2x, then the formula).
+    // (The outer min changes no value, as with i1 below: it keeps Halide's
+    // estimate of the pixels read inside the input.)
+    Expr nearest_index = min(select(out == in, o, out == 2 * in, o / 2,
+                                    cast<int>(floor(cast<float>(o) * scale))),
+                             last);
+    Expr nearest = read(nearest_index);
+
+    // Bilinear.
+    Expr linear_src = max(centre, 0.0f);
+    Expr i0 = min(cast<int>(linear_src), last);
+    // The next pixel, or i0 itself at the last one. (min rather than a
+    // select: Halide works out which input pixels are read from both branches
+    // of a select, so i0 + 1 would make it ask for one past the edge.)
+    Expr i1 = min(i0 + 1, last);
+    Expr lambda1 = linear_src - cast<float>(i0);
+    Expr bilinear = (1.0f - lambda1) * read(i0) + lambda1 * read(i1);
+
+    // Bicubic: torch's get_cubic_upsample_coefficients with A = -0.75.
+    const float a = -0.75f;
+    Expr floor_src = floor(centre);
+    Expr t = centre - floor_src;
+    Expr base = cast<int>(floor_src);
+    Expr near_1 = t;          // distance to pixel base
+    Expr far_1 = t + 1.0f;    // to base - 1
+    Expr near_2 = 1.0f - t;   // to base + 1
+    Expr far_2 = 2.0f - t;    // to base + 2
+    Expr w_far_1 = ((a * far_1 - 5.0f * a) * far_1 + 8.0f * a) * far_1 - 4.0f * a;
+    Expr w_near_1 = ((a + 2.0f) * near_1 - (a + 3.0f)) * near_1 * near_1 + 1.0f;
+    Expr w_near_2 = ((a + 2.0f) * near_2 - (a + 3.0f)) * near_2 * near_2 + 1.0f;
+    Expr w_far_2 = ((a * far_2 - 5.0f * a) * far_2 + 8.0f * a) * far_2 - 4.0f * a;
+    Expr bicubic = w_far_1 * read(clamp(base - 1, 0, last)) + w_near_1 * read(clamp(base, 0, last)) +
+                   w_near_2 * read(clamp(base + 1, 0, last)) + w_far_2 * read(clamp(base + 2, 0, last));
+
+    // Area: the mean over [start, end). The window is at most
+    // ceil(in / out) + 1 pixels; positions past end are left out.
+    Expr start = (o * in) / out;
+    Expr end = ((o + 1) * in + out - 1) / out;
+    RDom window(0, (in + out - 1) / out + 1);
+    Expr area = sum(select(start + window < end, read(min(start + window, last)), 0.0f)) /
+                cast<float>(end - start);
+
+    return select(mode == static_cast<int>(cvvdp::ResizeMode::Nearest), nearest,
+                  mode == static_cast<int>(cvvdp::ResizeMode::Bilinear), bilinear,
+                  mode == static_cast<int>(cvvdp::ResizeMode::Bicubic), bicubic, area);
+}
+
+// Stage 1 for video with the optional resize: R'G'B' (0..1) at out_width x
+// out_height. With resize_mode None the frame isn't resized (out_width and
+// out_height must then be the planes' size) and this is yuv_to_rgb.
+// `resized` is returned for the schedule.
+struct VideoRgb {
+    Func rgb;      // the result, (x, y, c)
+    Func resized;  // before the clamp, (x, y, c), at the output size
+    Func along_x;  // the resize's first pass: output width x input height
+};
+
+template<typename Plane>
+VideoRgb video_rgb(const Plane &y_plane, const Plane &u_plane, const Plane &v_plane,
+                   const Expr &bit_depth, const Expr &chroma_subsampling_x,
+                   const Expr &chroma_subsampling_y, const Expr &bt2020, const Expr &resize_mode,
+                   const Expr &out_width, const Expr &out_height, const std::string &name) {
+    Var x("x"), y("y"), c("c");
+    Func unclamped = yuv_to_rgb(y_plane, u_plane, v_plane, bit_depth, chroma_subsampling_x,
+                                chroma_subsampling_y, bt2020, name, false);
+    Expr in_width = y_plane.dim(0).extent();
+    Expr in_height = y_plane.dim(1).extent();
+
+    // Along x, then along y (the schedule decides where along_x is computed).
+    VideoRgb out;
+    out.along_x = Func(name + "_resize_x");
+    out.along_x(x, y, c) = resize_1d(resize_mode, x, in_width, out_width,
+                                     [&](Expr i) { return unclamped(i, y, c); });
+    Func along_x = out.along_x;
+    Expr along_y = resize_1d(resize_mode, y, in_height, out_height,
+                             [&](Expr i) { return along_x(x, i, c); });
+
+    out.resized = Func(name + "_resized");
+    out.resized(x, y, c) = select(resize_mode == static_cast<int>(cvvdp::ResizeMode::None),
+                                  unclamped(x, y, c), along_y);
+    out.rgb = Func(name + "_rgb_clamped");
+    out.rgb(x, y, c) = clamp(out.resized(x, y, c), 0.0f, 1.0f);
+    return out;
 }
 
 // Images: integer RGB -> 0..1 (value / 255 for 8-bit, / 65535 for 16-bit),
@@ -186,6 +318,39 @@ void schedule_slot(Func slot, const Expr &eotf, int vector_size) {
     specialize_eotf(slot, eotf);
 }
 
+// One specialized copy of f's loops per resize mode, so each copy only has
+// its own mode's formula (see resize_1d). Call after the rest of f's schedule.
+void specialize_resize(Func f, const Expr &resize_mode) {
+    for (cvvdp::ResizeMode mode : {cvvdp::ResizeMode::None, cvvdp::ResizeMode::Nearest,
+                                   cvvdp::ResizeMode::Bilinear, cvvdp::ResizeMode::Bicubic}) {
+        f.specialize(resize_mode == static_cast<int>(mode));
+    }
+    // Anything else is Area, resize_1d's last case.
+}
+
+// Stage 1b (video_rgb): `resized` stored over the output frame, channels
+// innermost, x in vectors, rows in parallel, one copy per resize mode. (It's
+// stored even without a resize, where it's a plain copy of the converted
+// frame: the mode is only known when the pipeline runs.) The x pass is
+// computed per strip of output rows, for the input rows the strip needs;
+// without a resize it isn't used, so it isn't computed. (Left inline, the y
+// pass would contain the whole x pass once per tap of every mode, an
+// expression too big for the CPU compiler.)
+void schedule_resize(const VideoRgb &rgb, const Expr &resize_mode, int vector_size) {
+    Func resized = rgb.resized;
+    Func along_x = rgb.along_x;
+    Var x = resized.args()[0], y = resized.args()[1], c = resized.args()[2];
+    resized.compute_root()
+        .bound(c, 0, 3)
+        .reorder(c, x, y)
+        .unroll(c)
+        .vectorize(x, vector_size, kTail)
+        .parallel(y, kRowsPerTask, kTail);
+    along_x.compute_at(resized, y).reorder(along_x.args()[2], along_x.args()[0], along_x.args()[1])
+        .vectorize(along_x.args()[0], vector_size, kTail);
+    specialize_resize(resized, resize_mode);
+}
+
 // ---- GPU schedule building blocks (CUDA, Vulkan) -------------------------------------
 //
 // On a GPU every stored (compute_root) Func, or each stage of one, becomes
@@ -219,6 +384,17 @@ void schedule_slot_gpu(Func slot, const Expr &eotf) {
     Var xi(slot.name() + "_xi"), yi(slot.name() + "_yi");
     slot.bound(c, 0, 3).reorder(c, x, y).unroll(c).gpu_tile(x, y, xi, yi, kGpuTile, kGpuTile, kTail);
     specialize_eotf(slot, eotf);
+}
+
+// The GPU version of schedule_resize: one kernel per resize mode, with the x
+// pass inline (the GPU compiler handles the size).
+void schedule_resize_gpu(const VideoRgb &rgb, const Expr &resize_mode) {
+    Func resized = rgb.resized;
+    Var x = resized.args()[0], y = resized.args()[1], c = resized.args()[2];
+    Var xi(resized.name() + "_xi"), yi(resized.name() + "_yi");
+    resized.compute_root().bound(c, 0, 3).reorder(c, x, y).unroll(c).gpu_tile(
+        x, y, xi, yi, kGpuTile, kGpuTile, kTail);
+    specialize_resize(resized, resize_mode);
 }
 
 // From pycvvdp/display_model.py (vvdp_display_photo_eotf.forward):
@@ -807,6 +983,10 @@ struct PoolingFuncs {
     std::vector<Func> band_sum;   // per level: sum over pixels of safe_pow(D, beta), (c)
     std::vector<RDom> pixels;     // the domain each sum runs over
     Func q;                       // the frame's Q, ()
+    // Stage 8's result, (c, b): Q of band b and channel c, before the channel
+    // and baseband weights; 0 for bands from band_count on. The official's
+    // Q_per_ch, which its distogram is drawn from.
+    Func band_q;
 };
 
 // Stages 8 and 9: the frame's Q from stage 7's differences, as the official
@@ -825,9 +1005,11 @@ template<typename BasebandWeight>
 PoolingFuncs pool_frame(const std::vector<MaskingLevel> &differences, const SpatialPyramid &pyr,
                         const Expr &band_count, const Expr &ch_trans_w,
                         const BasebandWeight &baseband_weight, int channels) {
-    Var c("c");
+    Var c("c"), band("band");
     PoolingFuncs pooling;
     std::vector<Expr> band_terms(channels, Expr(0.0f));
+    // band_q's value for each level, for channel c.
+    std::vector<Expr> level_q;
     for (int b = 0; b < cvvdp::kMaxBands; b++) {
         const std::string name = "l" + std::to_string(b);
         // Stage 8.
@@ -837,6 +1019,9 @@ PoolingFuncs pool_frame(const std::vector<MaskingLevel> &differences, const Spat
         sum(c) += safe_pow(differences[b].difference(r.x, r.y, c), cvvdp::kBeta);
         pooling.band_sum.push_back(sum);
         pooling.pixels.push_back(r);
+        Expr level_pixels = cast<float>(pyr.width[b] * pyr.height[b]);
+        level_q.push_back(select(b < band_count,
+                                 safe_pow(sum(c) / level_pixels, 1.0f / cvvdp::kBeta), 0.0f));
 
         // Stage 9's sum over bands, one term per band in use.
         for (int ch = 0; ch < channels; ch++) {
@@ -858,6 +1043,8 @@ PoolingFuncs pool_frame(const std::vector<MaskingLevel> &differences, const Spat
     }
     pooling.q = Func("frame_q");
     pooling.q() = safe_pow(channel_sum, 1.0f / cvvdp::kBetaTch);
+    pooling.band_q = Func("band_q");
+    pooling.band_q(c, band) = mux(band, level_q);
     return pooling;
 }
 
@@ -944,6 +1131,425 @@ void schedule_pooling_gpu(const PoolingFuncs &pooling) {
     }
 }
 
+// ---- Stage 10: heatmap ----------------------------------------------------------------
+//
+// A per-pixel picture of where the test visibly differs from the reference,
+// as the official --heatmap (cvvdp_metric.py, process_block_of_frames with
+// do_heatmap; visualize_diff_map.py), one frame at a time:
+//   1. per band, the channels' differences D combined into one map;
+//   2. the band maps collapsed into one full-size map (a Laplacian pyramid
+//      reconstruction);
+//   3. that map as a JOD loss / 10: 1 - met2jod(map) / 10;
+//   4. a grey background: the test's luminance, tone-mapped (per frame);
+//   5. the loss coloured, times the background, as 8-bit RGB.
+// Where the official differs from what it intends, we follow the intent
+// (each step says where).
+
+// Steps 1-3's Funcs, kept so the schedule can decide where each is computed.
+struct HeatmapMap {
+    std::vector<Func> band;             // per level: step 1, (x, y, c) with c ignored
+    std::vector<Func> collapsed;        // per level: step 2's reconstruction up to it
+    std::vector<Func> expanded;         // per level b < kMaxBands - 1: expand(collapsed[b + 1])
+    std::vector<Func> expand_vertical;  //   and its first pass
+    Func loss;                          // step 3, (x, y)
+};
+
+// Steps 1-3. differences, pyr, band_count, ch_trans_w, baseband_weight and
+// channels: as for pool_frame. image_int: version.image_int for images, 1 for
+// video frames (the official multiplies the weights by it for images only).
+//   1. Per band b and pixel (lp_norm over channels, not normalised):
+//        map_b = safe_pow(sum over c of safe_pow(D[c] * w_c * bw_c, beta_tch),
+//                         1 / beta_tch)
+//      with w = [1, ch_chrom_w, ch_chrom_w, ch_trans_w] * image_int and bw the
+//      baseband weight on the baseband (1 elsewhere); divided by 2 for the
+//      middle bands (lpyr_dec_2.set_lband: the inverse of get_band's x2).
+//   2. Collapse from the baseband up: m = map_last; for each finer band b,
+//      m = expand(m) + map_b. Our expand (symmetric edges) for both versions;
+//      the official 0.6.0 uses zero padding here (lpyr_dec_2's default).
+//   3. loss = 1 - met2jod(m) / 10, met2jod as in main (linear below Q = 0.1).
+template<typename BasebandWeight>
+HeatmapMap heatmap_map(const std::vector<MaskingLevel> &differences, const SpatialPyramid &pyr,
+                       const Expr &band_count, const Expr &ch_trans_w,
+                       const BasebandWeight &baseband_weight, const Expr &image_int,
+                       const Expr &jod_a, const Expr &jod_exp, int channels) {
+    Var x("x"), y("y"), c("c");
+    HeatmapMap map;
+
+    // Step 1.
+    for (int b = 0; b < cvvdp::kMaxBands; b++) {
+        Expr is_baseband = b == band_count - 1;
+        Expr sum = 0.0f;
+        for (int ch = 0; ch < channels; ch++) {
+            Expr channel_weight = (ch == 0) ? Expr(1.0f)
+                                  : (ch < 3) ? Expr(cvvdp::kChChromW)
+                                             : ch_trans_w;
+            Expr band_weight = select(is_baseband, baseband_weight(ch), 1.0f);
+            Expr weighted = differences[b].difference(x, y, ch) * channel_weight * image_int * band_weight;
+            sum += safe_pow(weighted, cvvdp::kBetaTch);
+        }
+        // Band 0 and the baseband are stored as they are, the others halved.
+        Expr band_mul = (b == 0) ? Expr(1.0f) : select(is_baseband, 1.0f, 2.0f);
+        Func band("heatmap_l" + std::to_string(b) + "_band");
+        band(x, y, c) = safe_pow(sum, 1.0f / cvvdp::kBetaTch) / band_mul;
+        map.band.push_back(band);
+    }
+
+    // Step 2, from the coarsest possible level up. As elsewhere, every
+    // level up to kMaxBands has a Func, and band_count picks which are used:
+    // the reconstruction starts at the baseband (band_count - 1); levels
+    // below it are 0.
+    map.collapsed.resize(cvvdp::kMaxBands);
+    map.expanded.resize(cvvdp::kMaxBands);
+    map.expand_vertical.resize(cvvdp::kMaxBands);
+    for (int b = cvvdp::kMaxBands - 1; b >= 0; b--) {
+        const std::string name = "heatmap_l" + std::to_string(b);
+        Expr is_baseband = b == band_count - 1;
+        Func collapsed(name + "_collapsed");
+        if (b == cvvdp::kMaxBands - 1) {
+            collapsed(x, y, c) = select(is_baseband, map.band[b](x, y, c), 0.0f);
+        } else {
+            const ExpandFuncs up =
+                gauss_expand(map.collapsed[b + 1], pyr.width[b + 1], pyr.height[b + 1], name);
+            map.expanded[b] = up.result;
+            map.expand_vertical[b] = up.vertical;
+            collapsed(x, y, c) = select(b < band_count - 1, up.result(x, y, c) + map.band[b](x, y, c),
+                                        is_baseband, map.band[b](x, y, c), 0.0f);
+        }
+        map.collapsed[b] = collapsed;
+    }
+
+    // Step 3.
+    const float q_t = 0.1f;
+    Expr m = map.collapsed[0](x, y, 0);
+    Expr jod_a_p = jod_a * pow(Expr(q_t), jod_exp - 1.0f);
+    Expr jod = select(m <= q_t, 10.0f - jod_a_p * m, 10.0f - jod_a * pow(m, jod_exp));
+    map.loss = Func("heatmap_loss");
+    map.loss(x, y) = 1.0f - jod / 10.0f;
+    return map;
+}
+
+// Step 4's Funcs.
+struct ToneMap {
+    Func smallest_positive;  // () the frame's smallest luminance above 0
+    Func largest;            // () and its largest
+    Func log_luminance;      // (x, y)
+    Func histogram;          // (bin), kToneMapBins counts
+    Func root;               // (bin) cube root of each bin's share of the pixels
+    Func root_sum;           // () their sum
+    Func cumulative;         // (bin) the running sum of root
+    Func result;             // (x, y) the grey level, 0.2 to 0.8
+    RDom pixels;             // the frame, which the first three sum over
+};
+
+constexpr int kToneMapBins = 1024;
+
+// Step 4: the official vis_tonemap(log_luminance(context), dr = 0.6), with
+// the curve made from one frame (the official makes one per block of
+// frames, whose size depends on free GPU memory). luminance: (x, y), the test
+// frame's A channel (channel 0: sustained A for video), in cd/m^2.
+//   b = log(max(L, the smallest L above 0))
+//   if max(b) - min(b) < 0.6 (little contrast): a straight line,
+//     (b - min) / (max - min + 0.001) * 0.6 + 0.2
+//   else histogram equalisation, softened by a cube root:
+//     p = a 1024-bin histogram of b from min to max, as shares of the pixels
+//     curve = running sum of p^(1/3) / sum of p^(1/3), * 0.6 + 0.2, at
+//             1024 evenly spaced b from min to max
+//     result = the curve linearly interpolated at b (interp1)
+// min(b) is just log(smallest L above 0), since that's what everything below
+// it is raised to.
+ToneMap tone_map(const Func &luminance, const Expr &width, const Expr &height) {
+    Var x("x"), y("y"), bin("bin");
+    const float range_out = 0.6f;  // the official dr
+    const Expr max_float = Float(32).max();
+    ToneMap tm;
+
+    RDom pixels(0, width, 0, height, "tone_map_pixels");
+    tm.pixels = pixels;
+    Expr L = luminance(pixels.x, pixels.y);
+    tm.smallest_positive = Func("tone_map_smallest_positive");
+    tm.smallest_positive() = max_float;
+    tm.smallest_positive() = min(tm.smallest_positive(), select(L > 0.0f, L, max_float));
+    tm.largest = Func("tone_map_largest");
+    tm.largest() = -max_float;
+    tm.largest() = max(tm.largest(), L);
+
+    // A frame with nothing above 0 has no smallest; any floor then gives a
+    // flat frame, which the straight line maps to 0.2 (the official errors).
+    Expr floor_value = select(tm.smallest_positive() < max_float, tm.smallest_positive(), 1.0f);
+    tm.log_luminance = Func("tone_map_log_luminance");
+    tm.log_luminance(x, y) = log(max(luminance(x, y), floor_value));
+    Expr b_min = log(floor_value);
+    Expr b_max = log(max(tm.largest(), floor_value));
+    Expr b_range = b_max - b_min;
+
+    // The histogram (torch.histc: equal bins from min to max, the max itself
+    // in the last bin). safe_range only avoids dividing by 0 for a flat frame,
+    // which uses the straight line instead.
+    Expr safe_range = max(b_range, 1e-6f);
+    Expr pixel_bin = clamp(cast<int>((tm.log_luminance(pixels.x, pixels.y) - b_min) / safe_range *
+                                     static_cast<float>(kToneMapBins)),
+                           0, kToneMapBins - 1);
+    tm.histogram = Func("tone_map_histogram");
+    tm.histogram(bin) = 0;
+    tm.histogram(pixel_bin) += 1;
+
+    Expr pixel_count = cast<float>(width * height);
+    tm.root = Func("tone_map_root");
+    tm.root(bin) = pow(cast<float>(tm.histogram(bin)) / pixel_count, 1.0f / 3.0f);
+    RDom bins(0, kToneMapBins, "tone_map_bins");
+    tm.root_sum = Func("tone_map_root_sum");
+    tm.root_sum() = 0.0f;
+    tm.root_sum() += tm.root(bins);
+    // cumulative(-1) is the pure definition's 0, so bin 0 is just root(0).
+    tm.cumulative = Func("tone_map_cumulative");
+    tm.cumulative(bin) = 0.0f;
+    tm.cumulative(bins) = tm.cumulative(bins - 1) + tm.root(bins);
+
+    // interp1 at b: the curve's points are b_min + i * step; upper is the
+    // first point at or above b (torch.bucketize), lower the one before.
+    Expr b = tm.log_luminance(x, y);
+    Expr step = b_range / static_cast<float>(kToneMapBins - 1);
+    Expr upper = clamp(cast<int>(ceil((b - b_min) / max(step, 1e-12f))), 0, kToneMapBins - 1);
+    Expr lower = max(upper - 1, 0);
+    Expr b_lower = b_min + cast<float>(lower) * step;
+    Expr b_upper = b_min + cast<float>(upper) * step;
+    Expr fraction = select(upper == lower, 0.0f,
+                           max((b - b_lower) / (b_upper - b_lower + 0.000001f), 0.0f));
+    Expr curve_lower = tm.cumulative(lower) / tm.root_sum() * range_out + (1.0f - range_out) / 2.0f;
+    Expr curve_upper = tm.cumulative(upper) / tm.root_sum() * range_out + (1.0f - range_out) / 2.0f;
+    Expr curve = curve_lower * (1.0f - fraction) + curve_upper * fraction;
+    Expr straight = (b - b_min) / (b_range + 0.001f) * range_out + (1.0f - range_out) / 2.0f;
+
+    tm.result = Func("tone_map");
+    tm.result(x, y) = select(b_range < range_out, straight, curve);
+    return tm;
+}
+
+// interp1 over a small fixed table (at[k] -> value[k], at increasing):
+// linear between the points, and the end values outside them. The official
+// interp1 continues the last segment past the end instead (its
+// get_interpolants_v1 doesn't cap the fraction at 1), which turns the
+// "threshold" heatmap magenta above ~1.5 JOD where it means to stay red.
+Expr interpolate_table(const std::vector<float> &at, const std::vector<float> &value, const Expr &q) {
+    Expr result = value.back();  // past the last point
+    for (int k = static_cast<int>(at.size()) - 2; k >= 0; k--) {
+        // The official's fraction, + 0.000001 in the divisor included.
+        Expr t = (q - at[k]) / (at[k + 1] - at[k] + 0.000001f);
+        result = select(q <= at[k + 1], value[k] * (1.0f - t) + value[k + 1] * t, result);
+    }
+    return select(q <= at[0], value[0], result);
+}
+
+// One channel of a colour table, each colour divided by its own luminance
+// (+ 0.0001), as the official does, so the background alone sets the
+// brightness.
+std::vector<float> normalised_channel(const std::vector<std::array<float, 3>> &colours, int channel) {
+    std::vector<float> values;
+    for (const std::array<float, 3> &rgb : colours) {
+        const float luminance = rgb[0] * 0.212656f + rgb[1] * 0.715158f + rgb[2] * 0.072186f;
+        values.push_back(rgb[channel] / (luminance + 0.0001f));
+    }
+    return values;
+}
+
+// Step 5: the 8-bit RGB heatmap, (x, y, c). loss: step 3; background: step 4.
+// heatmap_type: a cvvdp::HeatmapType value.
+//   raw:                    grey = loss * raw_scale (not times the background)
+//   threshold:              0, 0.25, 0.5, 0.75, 1 JOD -> blue, cyan, green,
+//                           yellow, red
+//   supra-threshold:        0, 1.5, 3 JOD -> cyan, white, yellow
+// The coloured types: the colour at clamp(loss, 0, 1) times the background,
+// clamped to 0..1. Then * 255, truncated (as the official writer).
+Func colour_heatmap(const Func &loss, const Func &background, const Expr &heatmap_type,
+                    const Expr &raw_scale) {
+    Var x("x"), y("y"), c("c");
+    // The official tables, at JOD loss / 10.
+    const std::vector<float> threshold_at = {0.0f, 0.025f, 0.05f, 0.075f, 0.1f};
+    const std::vector<std::array<float, 3>> threshold_colours = {
+        {0.2f, 0.2f, 1.0f}, {0.2f, 1.0f, 1.0f}, {0.2f, 1.0f, 0.2f}, {1.0f, 1.0f, 0.2f}, {1.0f, 0.2f, 0.2f}};
+    const std::vector<float> supra_at = {0.0f, 0.15f, 0.3f};
+    const std::vector<std::array<float, 3>> supra_colours = {
+        {0.2f, 1.0f, 1.0f}, {1.0f, 1.0f, 1.0f}, {1.0f, 1.0f, 0.2f}};
+
+    Expr d = clamp(loss(x, y), 0.0f, 1.0f);
+    std::vector<Expr> threshold_rgb, supra_rgb;
+    for (int ch = 0; ch < 3; ch++) {
+        threshold_rgb.push_back(interpolate_table(threshold_at, normalised_channel(threshold_colours, ch), d));
+        supra_rgb.push_back(interpolate_table(supra_at, normalised_channel(supra_colours, ch), d));
+    }
+    Expr is_threshold = heatmap_type == static_cast<int>(cvvdp::HeatmapType::Threshold);
+    Expr colour = select(is_threshold, mux(c, threshold_rgb), mux(c, supra_rgb));
+    Expr coloured = clamp(colour * background(x, y), 0.0f, 1.0f);
+    Expr raw = clamp(loss(x, y) * raw_scale, 0.0f, 1.0f);
+    Expr is_raw = heatmap_type == static_cast<int>(cvvdp::HeatmapType::Raw);
+
+    Func heatmap("heatmap_rgb");
+    heatmap(x, y, c) = cast<uint8_t>(select(is_raw, raw, coloured) * 255.0f);
+    return heatmap;
+}
+
+// A simple CPU schedule for stage 10 (the heatmap's output itself is
+// scheduled by its generator):
+//   - D at each level is stored, so pooling and the heatmap both read it
+//     rather than each computing it;
+//   - each level's reconstruction and its expand's passes are stored (the
+//     expand reads every stored value several times), the band maps stay
+//     inline (read once);
+//   - the background's log luminance is stored (read by the histogram and
+//     the lookup); the frame-wide sums and the 1024-entry curve are computed
+//     once, on one thread (they're small, or one pass over the frame).
+//   - loss and the background are computed per output row, so the three
+//     colour channels share them.
+void schedule_heatmap(const HeatmapMap &map, const ToneMap &tm, const std::vector<MaskingLevel> &differences,
+                      Func output, int vector_size) {
+    for (const MaskingLevel &level : differences) {
+        store_vectorized(level.difference, vector_size);
+    }
+    for (int b = 0; b < cvvdp::kMaxBands; b++) {
+        store_vectorized(map.collapsed[b], vector_size);
+        if (map.expanded[b].defined()) {
+            store_vectorized(map.expanded[b], vector_size);
+            store_vectorized(map.expand_vertical[b], vector_size);
+        }
+    }
+    store_vectorized(tm.log_luminance, vector_size);
+    for (Func f : {tm.smallest_positive, tm.largest, tm.histogram, tm.root, tm.root_sum, tm.cumulative}) {
+        f.compute_root();
+    }
+    Var y = output.args()[1];
+    for (Func f : {map.loss, tm.result}) {
+        f.compute_at(output, y).vectorize(f.args()[0], vector_size, kTail);
+    }
+}
+
+// The GPU version of schedule_heatmap:
+//   - D, each level's reconstruction and expand passes, and the log
+//     luminance: a kernel each (gpu_store);
+//   - the frame's smallest and largest luminance: split by rows, as the
+//     baseband sums (schedule_level_sum_gpu);
+//   - the histogram: a thread per pixel in 16x16 blocks, each adding 1 to its
+//     bin with an atomic add (threads hitting the same bin at once would
+//     otherwise lose counts);
+//   - the 1024-entry curve: single GPU threads (small);
+//   - loss and the background inline in the output's kernel.
+void schedule_heatmap_gpu(const HeatmapMap &map, const ToneMap &tm,
+                          const std::vector<MaskingLevel> &differences) {
+    for (const MaskingLevel &level : differences) {
+        gpu_store(level.difference);
+    }
+    for (int b = 0; b < cvvdp::kMaxBands; b++) {
+        gpu_store(map.collapsed[b]);
+        if (map.expanded[b].defined()) {
+            gpu_store(map.expanded[b]);
+            gpu_store(map.expand_vertical[b]);
+        }
+    }
+    gpu_store(tm.log_luminance);
+    schedule_level_sum_gpu(tm.smallest_positive, tm.pixels);
+    schedule_level_sum_gpu(tm.largest, tm.pixels);
+
+    Func histogram = tm.histogram;  // (a handle to the same Func, so it can be scheduled)
+    Var bin = histogram.args()[0];
+    Var bin_thread("tone_map_bin_thread");
+    RVar px("tone_map_px"), py("tone_map_py"), pxi("tone_map_pxi"), pyi("tone_map_pyi");
+    histogram.compute_root().gpu_tile(bin, bin_thread, kGpuThreads1d, kTail);
+    histogram.update().atomic().gpu_tile(tm.pixels.x, tm.pixels.y, px, py, pxi, pyi, kGpuTile,
+                                         kGpuTile, kTail);
+    for (Func f : {tm.root, tm.root_sum, tm.cumulative}) {
+        f.compute_root().gpu_single_thread();
+        if (f.has_update_definition()) {
+            f.update().gpu_single_thread();
+        }
+    }
+}
+
+// ---- The video frame pipelines' schedule ----------------------------------------------
+
+// The Funcs of stages 1-9 for one video frame, which cvvdp_frame and
+// cvvdp_frame_heatmap both build and schedule the same way.
+struct FrameFuncs {
+    VideoRgb test_rgb, ref_rgb;
+    Func test_dkl, ref_dkl, test_temporal, ref_temporal;
+    SpatialPyramid test_pyr, ref_pyr;
+    std::vector<MaskingLevel> differences;
+    PoolingFuncs pooling;
+};
+
+// A simple CPU schedule: every stage is computed over its whole frame or
+// level once and stored, x in vectors of the target's natural size (8 floats
+// with AVX2), rows in parallel strips. test_slot, ref_slot: the ring slot
+// outputs.
+void schedule_frame(const FrameFuncs &f, Func test_slot, Func ref_slot, const Expr &eotf,
+                    const Expr &resize_mode, int vector_size) {
+    // Stage 1b, one copy per resize mode (see schedule_resize).
+    schedule_resize(f.test_rgb, resize_mode, vector_size);
+    schedule_resize(f.ref_rgb, resize_mode, vector_size);
+    // The new frame's A, RG, YV are used by both the ring slot and the
+    // temporal filters, so they're stored; one copy of their loop per EOTF
+    // (see schedule_slot).
+    for (Func dkl : {f.test_dkl, f.ref_dkl}) {
+        dkl.compute_root();
+        schedule_slot(dkl, eotf, vector_size);
+    }
+    // The ring slots just copy dkl.
+    for (Func slot : {test_slot, ref_slot}) {
+        Var x = slot.args()[0], y = slot.args()[1], c = slot.args()[2];
+        slot.bound(c, 0, 3)
+            .reorder(c, x, y)
+            .unroll(c)
+            .vectorize(x, vector_size, kTail)
+            .parallel(y, kRowsPerTask, kTail);
+    }
+    // Temporal filtering: the first frame's term (the pure definition), then
+    // the sum over the older frames (the update), each with x in vectors and
+    // rows in parallel; the frame loop runs inside.
+    for (Func temporal : {f.test_temporal, f.ref_temporal}) {
+        store_vectorized(temporal, vector_size);
+        temporal.update()
+            .vectorize(temporal.args()[0], vector_size, kTail)
+            .parallel(temporal.args()[1], kRowsPerTask, kTail);
+    }
+    schedule_pyramid(f.test_pyr, vector_size);
+    schedule_pyramid(f.ref_pyr, vector_size);
+    schedule_masking(f.differences, vector_size);
+    schedule_pooling(f.pooling, vector_size);
+}
+
+// A simple GPU schedule (CUDA or Vulkan), the same structure as the CPU one:
+// every stored stage is one GPU kernel over its whole frame or level. The
+// inputs (YUV planes, ring buffers) are read on the GPU and the ring slots
+// written there, so the ring buffers never leave the GPU; only the outputs
+// main asks for come back. (The caller schedules q and band_q.)
+void schedule_frame_gpu(const FrameFuncs &f, Func test_slot, Func ref_slot, const Expr &eotf,
+                        const Expr &resize_mode) {
+    schedule_resize_gpu(f.test_rgb, resize_mode);
+    schedule_resize_gpu(f.ref_rgb, resize_mode);
+    for (Func dkl : {f.test_dkl, f.ref_dkl}) {
+        dkl.compute_root();
+        schedule_slot_gpu(dkl, eotf);
+    }
+    // The ring slots just copy dkl.
+    for (Func slot : {test_slot, ref_slot}) {
+        Var x = slot.args()[0], y = slot.args()[1], c = slot.args()[2];
+        Var xi(slot.name() + "_xi"), yi(slot.name() + "_yi");
+        slot.bound(c, 0, 3).reorder(c, x, y).unroll(c).gpu_tile(x, y, xi, yi, kGpuTile, kGpuTile,
+                                                                kTail);
+    }
+    // Temporal filtering: the first frame's term, then the sum over the older
+    // frames, each a kernel with a thread per pixel.
+    for (Func temporal : {f.test_temporal, f.ref_temporal}) {
+        gpu_store(temporal);
+        Var txi(temporal.name() + "_update_xi"), tyi(temporal.name() + "_update_yi");
+        temporal.update()
+            .reorder(temporal.args()[2], temporal.args()[0], temporal.args()[1])
+            .gpu_tile(temporal.args()[0], temporal.args()[1], txi, tyi, kGpuTile, kGpuTile, kTail);
+    }
+    schedule_pyramid_gpu(f.test_pyr);
+    schedule_pyramid_gpu(f.ref_pyr);
+    schedule_masking_gpu(f.differences);
+    schedule_pooling_gpu(f.pooling);
+}
+
 // Note on syntax: the generators are class templates (for the sample type T),
 // so the usual shorthand Input<...>/Output<...> isn't visible inside them (C++
 // doesn't look names up in a base class that depends on a template
@@ -967,6 +1573,10 @@ public:
     Halide::GeneratorInput<bool> chroma_subsampling_x{"chroma_subsampling_x"};  // U/V half width
     Halide::GeneratorInput<bool> chroma_subsampling_y{"chroma_subsampling_y"};  // U/V half height
     Halide::GeneratorInput<bool> bt2020{"bt2020"};                 // else BT.709
+    // A cvvdp::ResizeMode value: --full-screen-resize. The frames are scaled to
+    // the slots' size (main makes the ring buffers the display's size); with
+    // None the slots must be the planes' size.
+    Halide::GeneratorInput<int> resize_mode{"resize_mode"};
     // The display model.
     Halide::GeneratorInput<int> eotf{"eotf"};
     Halide::GeneratorInput<float> y_peak{"y_peak"};
@@ -982,13 +1592,15 @@ public:
 
     void generate() {
         const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma};
-        // Stages 1-3 for each frame.
-        Func test_rgb = yuv_to_rgb(test_y, test_u, test_v, bit_depth, chroma_subsampling_x,
-                                   chroma_subsampling_y, bt2020, "test");
-        Func ref_rgb = yuv_to_rgb(ref_y, ref_u, ref_v, bit_depth, chroma_subsampling_x,
-                                  chroma_subsampling_y, bt2020, "ref");
-        test_dkl = rgb_to_dkl(display_model(test_rgb, dm, "test"), rgb2dkl, "test");
-        ref_dkl = rgb_to_dkl(display_model(ref_rgb, dm, "ref"), rgb2dkl, "ref");
+        // Stages 1 (and 1b, the optional resize) to 3 for each frame.
+        Expr width = test_ring_write_slot.dim(0).extent();
+        Expr height = test_ring_write_slot.dim(1).extent();
+        test_rgb = video_rgb(test_y, test_u, test_v, bit_depth, chroma_subsampling_x,
+                             chroma_subsampling_y, bt2020, resize_mode, width, height, "test");
+        ref_rgb = video_rgb(ref_y, ref_u, ref_v, bit_depth, chroma_subsampling_x,
+                            chroma_subsampling_y, bt2020, resize_mode, width, height, "ref");
+        test_dkl = rgb_to_dkl(display_model(test_rgb.rgb, dm, "test"), rgb2dkl, "test");
+        ref_dkl = rgb_to_dkl(display_model(ref_rgb.rgb, dm, "ref"), rgb2dkl, "ref");
 
         // Write them into the slots (views into the ring buffers).
         test_ring_write_slot(x, y, c) = test_dkl(x, y, c);
@@ -998,17 +1610,22 @@ public:
     void schedule() {
         if (this->get_target().has_gpu_feature()) {
             // GPU build (CUDA or Vulkan): the slots are on the GPU too.
+            schedule_resize_gpu(test_rgb, resize_mode);
+            schedule_resize_gpu(ref_rgb, resize_mode);
             schedule_slot_gpu(test_ring_write_slot, eotf);
             schedule_slot_gpu(ref_ring_write_slot, eotf);
             return;
         }
         const int vector_size = this->template natural_vector_size<float>();
+        schedule_resize(test_rgb, resize_mode, vector_size);
+        schedule_resize(ref_rgb, resize_mode, vector_size);
         schedule_slot(test_ring_write_slot, eotf, vector_size);
         schedule_slot(ref_ring_write_slot, eotf, vector_size);
     }
 
 private:
     Var x{"x"}, y{"y"}, c{"c"};
+    VideoRgb test_rgb, ref_rgb;
     Func test_dkl, ref_dkl;
 };
 
@@ -1028,6 +1645,7 @@ public:
     Halide::GeneratorInput<bool> chroma_subsampling_x{"chroma_subsampling_x"};
     Halide::GeneratorInput<bool> chroma_subsampling_y{"chroma_subsampling_y"};
     Halide::GeneratorInput<bool> bt2020{"bt2020"};
+    Halide::GeneratorInput<int> resize_mode{"resize_mode"};
     Halide::GeneratorInput<int> eotf{"eotf"};
     Halide::GeneratorInput<float> y_peak{"y_peak"};
     Halide::GeneratorInput<float> y_black{"y_black"};
@@ -1064,21 +1682,26 @@ public:
     Halide::GeneratorOutput<Buffer<float, 3>> test_ring_write_slot{"test_ring_write_slot"};
     Halide::GeneratorOutput<Buffer<float, 3>> ref_ring_write_slot{"ref_ring_write_slot"};
     Halide::GeneratorOutput<float> q{"q"};  // this frame's quality value
-    // Commented out for now: the heatmap will be an optional, separate pipeline.
-    // Halide::GeneratorOutput<Buffer<float, 2>> heatmap{"heatmap"};  // per-pixel difference (x, y)
+    // Each band's Q per channel, (channel, band), 4 x kMaxBands: the
+    // official's Q_per_ch for this frame, for --distogram. (The heatmap is a
+    // separate pipeline, cvvdp_frame_heatmap.)
+    Halide::GeneratorOutput<Buffer<float, 2>> band_q{"band_q"};
 
     void generate() {
         const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma};
 
-        // ---- 1. Input -> display-encoded R'G'B' (0..1) ----
-        Func test_rgb = yuv_to_rgb(test_y, test_u, test_v, bit_depth, chroma_subsampling_x,
-                                   chroma_subsampling_y, bt2020, "test");
-        Func ref_rgb = yuv_to_rgb(ref_y, ref_u, ref_v, bit_depth, chroma_subsampling_x,
-                                  chroma_subsampling_y, bt2020, "ref");
+        // ---- 1. Input -> display-encoded R'G'B' (0..1), resized to the
+        //         ring slots' size with --full-screen-resize (1b) ----
+        Expr width = test_ring_write_slot.dim(0).extent();
+        Expr height = test_ring_write_slot.dim(1).extent();
+        test_rgb = video_rgb(test_y, test_u, test_v, bit_depth, chroma_subsampling_x,
+                             chroma_subsampling_y, bt2020, resize_mode, width, height, "test");
+        ref_rgb = video_rgb(ref_y, ref_u, ref_v, bit_depth, chroma_subsampling_x,
+                            chroma_subsampling_y, bt2020, resize_mode, width, height, "ref");
 
         // ---- 2. Display model (Eq. 1) -> linear RGB, cd/m^2 ----
-        Func test_linear = display_model(test_rgb, dm, "test");
-        Func ref_linear = display_model(ref_rgb, dm, "ref");
+        Func test_linear = display_model(test_rgb.rgb, dm, "test");
+        Func ref_linear = display_model(ref_rgb.rgb, dm, "ref");
 
         // ---- 3. RGB -> LMS -> A, RG, YV ----
         test_dkl = rgb_to_dkl(test_linear, rgb2dkl, "test");
@@ -1104,9 +1727,8 @@ public:
         // band / L_bkg, where L_bkg is the blurred sustained A channel of the
         // same image (expand(g[b+1])), or its mean for the baseband (the last
         // band). See spatial_decomposition(). (tests/compare_pyramid.py
-        // checks it through the cvvdp_pyramid_debug pipeline.)
-        Expr width = test_y.dim(0).extent();
-        Expr height = test_y.dim(1).extent();
+        // checks it through the cvvdp_pyramid_debug pipeline.) At the slots'
+        // size (width, height above).
         test_pyr = spatial_decomposition(test_temporal, width, height, band_count, "test");
         ref_pyr = spatial_decomposition(ref_temporal, width, height, band_count, "ref");
 
@@ -1144,94 +1766,162 @@ public:
         // tests/compare_jod.py checks the per-frame Q and the JOD.)
         pooling = pool_frame(differences, test_pyr, band_count, ch_trans_w, baseband_weight, 4);
         q() = pooling.q();
-
-        // ---- 10. Heatmap ----
-        // Per-pixel D combined over channels (beta_tch) and bands, mapped
-        // through the JOD formula. (Commented out for now; see the output.)
-        // heatmap(x, y) = 0.0f;
+        band_q(c, band) = pooling.band_q(c, band);
     }
 
     void schedule() {
+        FrameFuncs funcs{test_rgb, ref_rgb, test_dkl, ref_dkl, test_temporal, ref_temporal,
+                         test_pyr, ref_pyr, differences, pooling};
         if (this->get_target().has_gpu_feature()) {
-            schedule_gpu();
+            schedule_frame_gpu(funcs, test_ring_write_slot, ref_ring_write_slot, eotf, resize_mode);
+            q.gpu_single_thread();
+            band_q.bound(c, 0, 4).bound(band, 0, cvvdp::kMaxBands).gpu_single_thread();
             return;
         }
-        // A simple CPU schedule: every stage is computed over its whole
-        // frame or level once and stored, x in vectors of the target's
-        // natural size (8 floats with AVX2), rows in parallel strips.
         const int vector_size = this->template natural_vector_size<float>();
-        //
-        // The new frame's A, RG, YV are used by both the ring slot and the
-        // temporal filters, so they're stored; one copy of their loop per
-        // EOTF (see schedule_slot).
-        for (Func f : {test_dkl, ref_dkl}) {
-            f.compute_root();
-            schedule_slot(f, eotf, vector_size);
-        }
-        // The ring slots just copy dkl.
-        test_ring_write_slot.bound(c, 0, 3)
-            .reorder(c, x, y)
-            .unroll(c)
-            .vectorize(x, vector_size, kTail)
-            .parallel(y, kRowsPerTask, kTail);
-        ref_ring_write_slot.bound(c, 0, 3)
-            .reorder(c, x, y)
-            .unroll(c)
-            .vectorize(x, vector_size, kTail)
-            .parallel(y, kRowsPerTask, kTail);
-        // Temporal filtering: the first frame's term (the pure definition),
-        // then the sum over the older frames (the update), each with x in
-        // vectors and rows in parallel; the frame loop runs inside.
-        for (Func f : {test_temporal, ref_temporal}) {
-            store_vectorized(f, vector_size);
-            f.update()
-                .vectorize(f.args()[0], vector_size, kTail)
-                .parallel(f.args()[1], kRowsPerTask, kTail);
-        }
-        schedule_pyramid(test_pyr, vector_size);
-        schedule_pyramid(ref_pyr, vector_size);
-        schedule_masking(differences, vector_size);
-        schedule_pooling(pooling, vector_size);
-    }
-
-    // A simple GPU schedule (CUDA or Vulkan), the same structure as the CPU
-    // one: every stored stage is one GPU kernel over its whole frame or
-    // level. The inputs (YUV planes, ring buffers) are read on the GPU and
-    // the ring slots written there, so the ring buffers never leave the GPU;
-    // only q comes back.
-    void schedule_gpu() {
-        for (Func f : {test_dkl, ref_dkl}) {
-            f.compute_root();
-            schedule_slot_gpu(f, eotf);
-        }
-        // The ring slots just copy dkl.
-        Var xi("slot_xi"), yi("slot_yi");
-        test_ring_write_slot.bound(c, 0, 3).reorder(c, x, y).unroll(c).gpu_tile(x, y, xi, yi, kGpuTile, kGpuTile, kTail);
-        ref_ring_write_slot.bound(c, 0, 3).reorder(c, x, y).unroll(c).gpu_tile(x, y, xi, yi, kGpuTile, kGpuTile, kTail);
-        // Temporal filtering: the first frame's term, then the sum over the
-        // older frames, each a kernel with a thread per pixel.
-        for (Func f : {test_temporal, ref_temporal}) {
-            gpu_store(f);
-            Var txi(f.name() + "_update_xi"), tyi(f.name() + "_update_yi");
-            f.update()
-                .reorder(f.args()[2], f.args()[0], f.args()[1])
-                .gpu_tile(f.args()[0], f.args()[1], txi, tyi, kGpuTile, kGpuTile, kTail);
-        }
-        schedule_pyramid_gpu(test_pyr);
-        schedule_pyramid_gpu(ref_pyr);
-        schedule_masking_gpu(differences);
-        schedule_pooling_gpu(pooling);
-        q.gpu_single_thread();
-        // Var hxi("heatmap_xi"), hyi("heatmap_yi");
-        // heatmap.gpu_tile(x, y, hxi, hyi, kGpuTile, kGpuTile, kTail);
+        schedule_frame(funcs, test_ring_write_slot, ref_ring_write_slot, eotf, resize_mode,
+                       vector_size);
+        band_q.bound(c, 0, 4).bound(band, 0, cvvdp::kMaxBands);
     }
 
 private:
-    Var x{"x"}, y{"y"}, c{"c"};
+    Var x{"x"}, y{"y"}, c{"c"}, band{"band"};
+    VideoRgb test_rgb, ref_rgb;
     Func test_dkl, ref_dkl, test_temporal, ref_temporal;
     SpatialPyramid test_pyr, ref_pyr;
     std::vector<MaskingLevel> differences;
     PoolingFuncs pooling;
+};
+
+// ---- cvvdp_frame_heatmap: real video frames, with a heatmap -------------------------
+
+// cvvdp_frame plus stage 10: the same inputs and outputs, and an 8-bit RGB
+// heatmap of the frame. A separate pipeline so cvvdp_frame doesn't pay for the
+// heatmap when there isn't one. Padding frames use cvvdp_pad as usual (they
+// have no heatmap).
+template<typename T>
+class CvvdpFrameHeatmap : public Halide::Generator<CvvdpFrameHeatmap<T>> {
+public:
+    // As cvvdp_frame.
+    Halide::GeneratorInput<Buffer<T, 2>> test_y{"test_y"};
+    Halide::GeneratorInput<Buffer<T, 2>> test_u{"test_u"};
+    Halide::GeneratorInput<Buffer<T, 2>> test_v{"test_v"};
+    Halide::GeneratorInput<Buffer<T, 2>> ref_y{"ref_y"};
+    Halide::GeneratorInput<Buffer<T, 2>> ref_u{"ref_u"};
+    Halide::GeneratorInput<Buffer<T, 2>> ref_v{"ref_v"};
+    Halide::GeneratorInput<int> bit_depth{"bit_depth"};
+    Halide::GeneratorInput<bool> chroma_subsampling_x{"chroma_subsampling_x"};
+    Halide::GeneratorInput<bool> chroma_subsampling_y{"chroma_subsampling_y"};
+    Halide::GeneratorInput<bool> bt2020{"bt2020"};
+    Halide::GeneratorInput<int> resize_mode{"resize_mode"};
+    Halide::GeneratorInput<int> eotf{"eotf"};
+    Halide::GeneratorInput<float> y_peak{"y_peak"};
+    Halide::GeneratorInput<float> y_black{"y_black"};
+    Halide::GeneratorInput<float> y_refl{"y_refl"};
+    Halide::GeneratorInput<float> gamma{"gamma"};
+    Halide::GeneratorInput<Buffer<float, 2>> rgb2dkl{"rgb2dkl"};
+    Halide::GeneratorInput<Buffer<float, 4>> test_ring{"test_ring"};
+    Halide::GeneratorInput<Buffer<float, 4>> ref_ring{"ref_ring"};
+    Halide::GeneratorInput<int> write_ring_index{"write_ring_index"};
+    Halide::GeneratorInput<Buffer<float, 2>> temporal_filters{"temporal_filters"};
+    Halide::GeneratorInput<int> band_count{"band_count", 1, 1, cvvdp::kMaxBands};
+    Halide::GeneratorInput<Buffer<float, 3>> csf_curves{"csf_curves"};
+    Halide::GeneratorInput<bool> lum_adapt_reference{"lum_adapt_reference"};
+    Halide::GeneratorInput<bool> csf_extrapolate{"csf_extrapolate"};
+    Halide::GeneratorInput<float> mask_p{"mask_p"};
+    Halide::GeneratorInput<Buffer<float, 1>> mask_q{"mask_q"};
+    Halide::GeneratorInput<Buffer<float, 2>> xcm_pow{"xcm_pow"};
+    Halide::GeneratorInput<float> d_max_pow{"d_max_pow"};
+    Halide::GeneratorInput<float> ch_trans_w{"ch_trans_w"};
+    Halide::GeneratorInput<Buffer<float, 1>> baseband_weight{"baseband_weight"};
+    // The heatmap's, as cvvdp_image_heatmap minus image_int (video doesn't use it).
+    Halide::GeneratorInput<float> jod_a{"jod_a"};
+    Halide::GeneratorInput<float> jod_exp{"jod_exp"};
+    Halide::GeneratorInput<int> heatmap_type{"heatmap_type", 1, 0, 2};
+    Halide::GeneratorInput<float> raw_scale{"raw_scale"};
+
+    // As cvvdp_frame, and the heatmap: (x, y, c), the slots' size, RGB
+    // interleaved (c innermost).
+    Halide::GeneratorOutput<Buffer<float, 3>> test_ring_write_slot{"test_ring_write_slot"};
+    Halide::GeneratorOutput<Buffer<float, 3>> ref_ring_write_slot{"ref_ring_write_slot"};
+    Halide::GeneratorOutput<float> q{"q"};
+    Halide::GeneratorOutput<Buffer<float, 2>> band_q{"band_q"};
+    Halide::GeneratorOutput<Buffer<uint8_t, 3>> heatmap{"heatmap"};
+
+    void generate() {
+        const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma};
+
+        // ---- 1-9. As cvvdp_frame (see there for each stage). ----
+        Expr width = test_ring_write_slot.dim(0).extent();
+        Expr height = test_ring_write_slot.dim(1).extent();
+        test_rgb = video_rgb(test_y, test_u, test_v, bit_depth, chroma_subsampling_x,
+                             chroma_subsampling_y, bt2020, resize_mode, width, height, "test");
+        ref_rgb = video_rgb(ref_y, ref_u, ref_v, bit_depth, chroma_subsampling_x,
+                            chroma_subsampling_y, bt2020, resize_mode, width, height, "ref");
+        test_dkl = rgb_to_dkl(display_model(test_rgb.rgb, dm, "test"), rgb2dkl, "test");
+        ref_dkl = rgb_to_dkl(display_model(ref_rgb.rgb, dm, "ref"), rgb2dkl, "ref");
+        test_ring_write_slot(x, y, c) = test_dkl(x, y, c);
+        ref_ring_write_slot(x, y, c) = ref_dkl(x, y, c);
+        test_temporal = temporal_channels(test_dkl, test_ring, write_ring_index,
+                                          temporal_filters, "test");
+        ref_temporal = temporal_channels(ref_dkl, ref_ring, write_ring_index,
+                                         temporal_filters, "ref");
+        test_pyr = spatial_decomposition(test_temporal, width, height, band_count, "test");
+        ref_pyr = spatial_decomposition(ref_temporal, width, height, band_count, "ref");
+        const Sensitivities sensitivities = contrast_sensitivity(
+            test_pyr, ref_pyr, csf_curves, lum_adapt_reference, csf_extrapolate);
+        differences = masked_differences(test_pyr, ref_pyr, sensitivities, band_count,
+                                         lum_adapt_reference, mask_p, mask_q, xcm_pow, d_max_pow, 4);
+        pooling = pool_frame(differences, test_pyr, band_count, ch_trans_w, baseband_weight, 4);
+        q() = pooling.q();
+        band_q(c, band) = pooling.band_q(c, band);
+
+        // ---- 10. Heatmap. image_int is only for images (1 here); the
+        //          background is the test frame's sustained A channel, the
+        //          official's R[:,0]. ----
+        map = heatmap_map(differences, test_pyr, band_count, ch_trans_w, baseband_weight,
+                          Expr(1.0f), jod_a, jod_exp, 4);
+        Func test_luminance("test_luminance");
+        test_luminance(x, y) = test_temporal(x, y, 0);
+        tone = tone_map(test_luminance, width, height);
+        heatmap(x, y, c) = colour_heatmap(map.loss, tone.result, heatmap_type, raw_scale)(x, y, c);
+    }
+
+    void schedule() {
+        FrameFuncs funcs{test_rgb, ref_rgb, test_dkl, ref_dkl, test_temporal, ref_temporal,
+                         test_pyr, ref_pyr, differences, pooling};
+        // The heatmap output, interleaved as cvvdp_image_heatmap's.
+        heatmap.dim(0).set_stride(3);
+        heatmap.dim(2).set_stride(1).set_bounds(0, 3);
+        Func out = heatmap;
+        if (this->get_target().has_gpu_feature()) {
+            schedule_frame_gpu(funcs, test_ring_write_slot, ref_ring_write_slot, eotf, resize_mode);
+            q.gpu_single_thread();
+            band_q.bound(c, 0, 4).bound(band, 0, cvvdp::kMaxBands).gpu_single_thread();
+            schedule_heatmap_gpu(map, tone, differences);
+            Var xi("heatmap_xi"), yi("heatmap_yi");
+            out.bound(c, 0, 3).reorder(c, x, y).unroll(c).gpu_tile(x, y, xi, yi, kGpuTile, kGpuTile,
+                                                                   kTail);
+            return;
+        }
+        const int vector_size = this->template natural_vector_size<float>();
+        schedule_frame(funcs, test_ring_write_slot, ref_ring_write_slot, eotf, resize_mode,
+                       vector_size);
+        band_q.bound(c, 0, 4).bound(band, 0, cvvdp::kMaxBands);
+        out.bound(c, 0, 3).reorder(c, x, y).unroll(c).vectorize(x, vector_size, kTail).parallel(
+            y, kRowsPerTask, kTail);
+        schedule_heatmap(map, tone, differences, out, vector_size);
+    }
+
+private:
+    Var x{"x"}, y{"y"}, c{"c"}, band{"band"};
+    VideoRgb test_rgb, ref_rgb;
+    Func test_dkl, ref_dkl, test_temporal, ref_temporal;
+    SpatialPyramid test_pyr, ref_pyr;
+    std::vector<MaskingLevel> differences;
+    PoolingFuncs pooling;
+    HeatmapMap map;
+    ToneMap tone;
 };
 
 // ---- cvvdp_temporal_debug: stages 1-4 only, for tests -----------------------------
@@ -1450,9 +2140,23 @@ public:
     Halide::GeneratorInput<float> y_refl{"y_refl"};
     Halide::GeneratorInput<float> gamma{"gamma"};
     Halide::GeneratorInput<Buffer<float, 2>> rgb2dkl{"rgb2dkl"};
+    // Stages 5-9: the same model inputs as cvvdp_frame (see there), minus the
+    // ring buffers, temporal filters and ch_trans_w (no transient channel).
+    Halide::GeneratorInput<int> band_count{"band_count", 1, 1, cvvdp::kMaxBands};
+    Halide::GeneratorInput<Buffer<float, 3>> csf_curves{"csf_curves"};
+    Halide::GeneratorInput<bool> lum_adapt_reference{"lum_adapt_reference"};
+    Halide::GeneratorInput<bool> csf_extrapolate{"csf_extrapolate"};
+    Halide::GeneratorInput<float> mask_p{"mask_p"};
+    Halide::GeneratorInput<Buffer<float, 1>> mask_q{"mask_q"};      // (4); the first 3 are used
+    Halide::GeneratorInput<Buffer<float, 2>> xcm_pow{"xcm_pow"};    // (4, 4); the top-left 3x3
+    Halide::GeneratorInput<float> d_max_pow{"d_max_pow"};
+    Halide::GeneratorInput<Buffer<float, 1>> baseband_weight{"baseband_weight"};  // (4); first 3
 
+    // The image's Q, before image_int (main multiplies by it, then makes the
+    // JOD); and each band's Q per channel, (channel, band), 3 x kMaxBands, for
+    // --distogram (as cvvdp_frame's). The heatmap is cvvdp_image_heatmap.
     Halide::GeneratorOutput<float> q{"q"};
-    Halide::GeneratorOutput<Buffer<float, 2>> heatmap{"heatmap"};
+    Halide::GeneratorOutput<Buffer<float, 2>> band_q{"band_q"};
 
     void generate() {
         const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma};
@@ -1463,25 +2167,218 @@ public:
         Func ref_rgb = image_to_rgb(ref, max_value, "ref");
 
         // ---- 2. Display model ----   ---- 3. RGB -> A, RG, YV ----
-        Func test_dkl = rgb_to_dkl(display_model(test_rgb, dm, "test"), rgb2dkl, "test");
-        Func ref_dkl = rgb_to_dkl(display_model(ref_rgb, dm, "ref"), rgb2dkl, "ref");
+        test_dkl = rgb_to_dkl(display_model(test_rgb, dm, "test"), rgb2dkl, "test");
+        ref_dkl = rgb_to_dkl(display_model(ref_rgb, dm, "ref"), rgb2dkl, "ref");
 
-        // ---- 4. No temporal filtering: the 3 channels are used as they are
-        //         (sustained A, RG, YV; no transient channel). ----
-        // ---- 5-8. As for video frames, with 3 channels. ----
-        // ---- 9. As for video, then Q *= image_int. ----
-        // ---- 10. Heatmap as for video. ----
+        // ---- 4. No temporal filtering: the official uses the 3 channels as
+        //         they are (sustained A, RG, YV; no transient channel). ----
 
-        // Placeholders until stages 4-10 exist. (test_dkl and ref_dkl are
-        // unused until then, so Halide leaves them out.)
-        (void)test_dkl;
-        (void)ref_dkl;
-        q() = 0.0f;
-        heatmap(x, y) = 0.0f;
+        // ---- 5-9. As for video frames (see cvvdp_frame), with 3 channels.
+        // The official image path only differs in the channel count: masking
+        // uses the first 3 mask_q and the top-left 3x3 of xcm_weights, and
+        // pooling the first 3 channel and baseband weights. ----
+        const int channels = 3;
+        Expr width = test.dim(0).extent();
+        Expr height = test.dim(1).extent();
+        test_pyr = spatial_decomposition(test_dkl, width, height, band_count, "test");
+        ref_pyr = spatial_decomposition(ref_dkl, width, height, band_count, "ref");
+        const Sensitivities sensitivities = contrast_sensitivity(
+            test_pyr, ref_pyr, csf_curves, lum_adapt_reference, csf_extrapolate);
+        differences = masked_differences(test_pyr, ref_pyr, sensitivities, band_count,
+                                         lum_adapt_reference, mask_p, mask_q, xcm_pow, d_max_pow,
+                                         channels);
+        // ch_trans_w is only used for channel 3, which images don't have.
+        pooling = pool_frame(differences, test_pyr, band_count, Expr(0.0f), baseband_weight,
+                             channels);
+        q() = pooling.q();
+        band_q(c, band) = pooling.band_q(c, band);
+    }
+
+    void schedule() {
+        // CPU only for now; the same schedule as cvvdp_frame's CPU one,
+        // without the ring slots and temporal stage.
+        const int vector_size = this->template natural_vector_size<float>();
+        for (Func f : {test_dkl, ref_dkl}) {
+            f.compute_root();
+            schedule_slot(f, eotf, vector_size);
+        }
+        schedule_pyramid(test_pyr, vector_size);
+        schedule_pyramid(ref_pyr, vector_size);
+        schedule_masking(differences, vector_size);
+        schedule_pooling(pooling, vector_size);
+        band_q.bound(c, 0, 3).bound(band, 0, cvvdp::kMaxBands);
     }
 
 private:
-    Var x{"x"}, y{"y"};
+    Var c{"c"}, band{"band"};
+    Func test_dkl, ref_dkl;
+    SpatialPyramid test_pyr, ref_pyr;
+    std::vector<MaskingLevel> differences;
+    PoolingFuncs pooling;
+};
+
+// ---- cvvdp_image_heatmap: images, with a heatmap ------------------------------------
+
+// cvvdp_image plus stage 10: the same inputs and Q, and an 8-bit RGB heatmap
+// of the image. A separate pipeline so cvvdp_image doesn't pay for the
+// heatmap when there isn't one.
+template<typename T>
+class CvvdpImageHeatmap : public Halide::Generator<CvvdpImageHeatmap<T>> {
+public:
+    // As cvvdp_image.
+    Halide::GeneratorInput<Buffer<T, 3>> test{"test"};
+    Halide::GeneratorInput<Buffer<T, 3>> ref{"ref"};
+    Halide::GeneratorInput<int> eotf{"eotf"};
+    Halide::GeneratorInput<float> y_peak{"y_peak"};
+    Halide::GeneratorInput<float> y_black{"y_black"};
+    Halide::GeneratorInput<float> y_refl{"y_refl"};
+    Halide::GeneratorInput<float> gamma{"gamma"};
+    Halide::GeneratorInput<Buffer<float, 2>> rgb2dkl{"rgb2dkl"};
+    Halide::GeneratorInput<int> band_count{"band_count", 1, 1, cvvdp::kMaxBands};
+    Halide::GeneratorInput<Buffer<float, 3>> csf_curves{"csf_curves"};
+    Halide::GeneratorInput<bool> lum_adapt_reference{"lum_adapt_reference"};
+    Halide::GeneratorInput<bool> csf_extrapolate{"csf_extrapolate"};
+    Halide::GeneratorInput<float> mask_p{"mask_p"};
+    Halide::GeneratorInput<Buffer<float, 1>> mask_q{"mask_q"};
+    Halide::GeneratorInput<Buffer<float, 2>> xcm_pow{"xcm_pow"};
+    Halide::GeneratorInput<float> d_max_pow{"d_max_pow"};
+    Halide::GeneratorInput<Buffer<float, 1>> baseband_weight{"baseband_weight"};
+    // The heatmap's: the version's image_int, jod_a and jod_exp (for the
+    // per-pixel JOD loss), the look (a cvvdp::HeatmapType value), and the
+    // grey scale for HeatmapType::Raw.
+    Halide::GeneratorInput<float> image_int{"image_int"};
+    Halide::GeneratorInput<float> jod_a{"jod_a"};
+    Halide::GeneratorInput<float> jod_exp{"jod_exp"};
+    Halide::GeneratorInput<int> heatmap_type{"heatmap_type", 1, 0, 2};
+    Halide::GeneratorInput<float> raw_scale{"raw_scale"};
+
+    // The image's Q and band_q, as cvvdp_image; and the heatmap, (x, y, c),
+    // the image's size, RGB interleaved (c innermost: R, G, B of a pixel next
+    // to each other, as image files and video encoders take it).
+    Halide::GeneratorOutput<float> q{"q"};
+    Halide::GeneratorOutput<Buffer<float, 2>> band_q{"band_q"};
+    Halide::GeneratorOutput<Buffer<uint8_t, 3>> heatmap{"heatmap"};
+
+    void generate() {
+        const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma};
+
+        // ---- 1-9. As cvvdp_image. ----
+        const float max_value = static_cast<float>(std::numeric_limits<T>::max());
+        Func test_rgb = image_to_rgb(test, max_value, "test");
+        Func ref_rgb = image_to_rgb(ref, max_value, "ref");
+        test_dkl = rgb_to_dkl(display_model(test_rgb, dm, "test"), rgb2dkl, "test");
+        ref_dkl = rgb_to_dkl(display_model(ref_rgb, dm, "ref"), rgb2dkl, "ref");
+        const int channels = 3;
+        Expr width = test.dim(0).extent();
+        Expr height = test.dim(1).extent();
+        test_pyr = spatial_decomposition(test_dkl, width, height, band_count, "test");
+        ref_pyr = spatial_decomposition(ref_dkl, width, height, band_count, "ref");
+        const Sensitivities sensitivities = contrast_sensitivity(
+            test_pyr, ref_pyr, csf_curves, lum_adapt_reference, csf_extrapolate);
+        differences = masked_differences(test_pyr, ref_pyr, sensitivities, band_count,
+                                         lum_adapt_reference, mask_p, mask_q, xcm_pow, d_max_pow,
+                                         channels);
+        pooling = pool_frame(differences, test_pyr, band_count, Expr(0.0f), baseband_weight,
+                             channels);
+        q() = pooling.q();
+        band_q(c, band) = pooling.band_q(c, band);
+
+        // ---- 10. Heatmap. Images have no temporal stage, so the background
+        //          is the test image's plain A channel. ----
+        map = heatmap_map(differences, test_pyr, band_count, Expr(0.0f), baseband_weight, image_int,
+                          jod_a, jod_exp, channels);
+        Func test_luminance("test_luminance");
+        test_luminance(x, y) = test_dkl(x, y, 0);
+        tone = tone_map(test_luminance, width, height);
+        heatmap(x, y, c) = colour_heatmap(map.loss, tone.result, heatmap_type, raw_scale)(x, y, c);
+    }
+
+    void schedule() {
+        // CPU only, as cvvdp_image: its schedule, plus stage 10's.
+        const int vector_size = this->template natural_vector_size<float>();
+        for (Func f : {test_dkl, ref_dkl}) {
+            f.compute_root();
+            schedule_slot(f, eotf, vector_size);
+        }
+        schedule_pyramid(test_pyr, vector_size);
+        schedule_pyramid(ref_pyr, vector_size);
+        schedule_masking(differences, vector_size);
+        schedule_pooling(pooling, vector_size);
+        band_q.bound(c, 0, 3).bound(band, 0, cvvdp::kMaxBands);
+
+        // The output, interleaved: channel stride 1, x stride 3 (main
+        // allocates it that way). The 3 channels of a pixel are computed
+        // together, x in vectors, rows in parallel.
+        heatmap.dim(0).set_stride(3);
+        heatmap.dim(2).set_stride(1).set_bounds(0, 3);
+        Func out = heatmap;
+        out.bound(c, 0, 3).reorder(c, x, y).unroll(c).vectorize(x, vector_size, kTail).parallel(
+            y, kRowsPerTask, kTail);
+        schedule_heatmap(map, tone, differences, out, vector_size);
+    }
+
+private:
+    Var x{"x"}, y{"y"}, c{"c"}, band{"band"};
+    Func test_dkl, ref_dkl;
+    SpatialPyramid test_pyr, ref_pyr;
+    std::vector<MaskingLevel> differences;
+    PoolingFuncs pooling;
+    HeatmapMap map;
+    ToneMap tone;
+};
+
+// ---- cvvdp_heatmap_gpu_check: tests only ------------------------------------------------
+
+// Stage 10's background and colouring alone, from a given luminance and loss,
+// with the GPU schedule when built for a GPU. For checking that the GPU
+// heatmap schedule compiles (the histogram's atomic adds) without building a
+// whole frame pipeline. Not built by CMake; run the generator by hand.
+class CvvdpHeatmapGpuCheck : public Halide::Generator<CvvdpHeatmapGpuCheck> {
+public:
+    Halide::GeneratorInput<Buffer<float, 2>> luminance{"luminance"};
+    Halide::GeneratorInput<Buffer<float, 2>> loss{"loss"};
+    Halide::GeneratorInput<int> heatmap_type{"heatmap_type", 1, 0, 2};
+    Halide::GeneratorInput<float> raw_scale{"raw_scale"};
+    Halide::GeneratorOutput<Buffer<uint8_t, 3>> heatmap{"heatmap"};
+
+    void generate() {
+        Func lum("lum");
+        lum(x, y) = luminance(x, y);
+        Func loss_f("loss_f");
+        loss_f(x, y) = loss(x, y);
+        tone = tone_map(lum, luminance.dim(0).extent(), luminance.dim(1).extent());
+        heatmap(x, y, c) = colour_heatmap(loss_f, tone.result, heatmap_type, raw_scale)(x, y, c);
+    }
+
+    void schedule() {
+        heatmap.dim(0).set_stride(3);
+        heatmap.dim(2).set_stride(1).set_bounds(0, 3);
+        Func out = heatmap;
+        if (this->get_target().has_gpu_feature()) {
+            gpu_store(tone.log_luminance);
+            schedule_level_sum_gpu(tone.smallest_positive, tone.pixels);
+            schedule_level_sum_gpu(tone.largest, tone.pixels);
+            Var bin = tone.histogram.args()[0];
+            Var bin_thread("bin_thread");
+            RVar px("px"), py("py"), pxi("pxi"), pyi("pyi");
+            tone.histogram.compute_root().gpu_tile(bin, bin_thread, kGpuThreads1d, kTail);
+            tone.histogram.update().atomic().gpu_tile(tone.pixels.x, tone.pixels.y, px, py, pxi,
+                                                      pyi, kGpuTile, kGpuTile, kTail);
+            for (Func f : {tone.root, tone.root_sum, tone.cumulative}) {
+                f.compute_root().gpu_single_thread();
+                if (f.has_update_definition()) {
+                    f.update().gpu_single_thread();
+                }
+            }
+            Var xi("xi"), yi("yi");
+            out.bound(c, 0, 3).reorder(c, x, y).unroll(c).gpu_tile(x, y, xi, yi, kGpuTile, kGpuTile,
+                                                                   kTail);
+        }
+    }
+
+private:
+    Var x{"x"}, y{"y"}, c{"c"};
+    ToneMap tone;
 };
 
 // The 8- and 16-bit versions. (Type aliases, because the registration macro
@@ -1490,8 +2387,12 @@ using CvvdpPadU8 = CvvdpPad<uint8_t>;
 using CvvdpPadU16 = CvvdpPad<uint16_t>;
 using CvvdpFrameU8 = CvvdpFrame<uint8_t>;
 using CvvdpFrameU16 = CvvdpFrame<uint16_t>;
+using CvvdpFrameHeatmapU8 = CvvdpFrameHeatmap<uint8_t>;
+using CvvdpFrameHeatmapU16 = CvvdpFrameHeatmap<uint16_t>;
 using CvvdpImageU8 = CvvdpImage<uint8_t>;
 using CvvdpImageU16 = CvvdpImage<uint16_t>;
+using CvvdpImageHeatmapU8 = CvvdpImageHeatmap<uint8_t>;
+using CvvdpImageHeatmapU16 = CvvdpImageHeatmap<uint16_t>;
 using CvvdpTemporalDebugU8 = CvvdpTemporalDebug<uint8_t>;
 using CvvdpTemporalDebugU16 = CvvdpTemporalDebug<uint16_t>;
 using CvvdpLevelsDebugU8 = CvvdpLevelsDebug<uint8_t>;
@@ -1503,8 +2404,13 @@ HALIDE_REGISTER_GENERATOR(CvvdpPadU8, cvvdp_pad_u8)
 HALIDE_REGISTER_GENERATOR(CvvdpPadU16, cvvdp_pad_u16)
 HALIDE_REGISTER_GENERATOR(CvvdpFrameU8, cvvdp_frame_u8)
 HALIDE_REGISTER_GENERATOR(CvvdpFrameU16, cvvdp_frame_u16)
+HALIDE_REGISTER_GENERATOR(CvvdpFrameHeatmapU8, cvvdp_frame_heatmap_u8)
+HALIDE_REGISTER_GENERATOR(CvvdpFrameHeatmapU16, cvvdp_frame_heatmap_u16)
+HALIDE_REGISTER_GENERATOR(CvvdpHeatmapGpuCheck, cvvdp_heatmap_gpu_check)
 HALIDE_REGISTER_GENERATOR(CvvdpImageU8, cvvdp_image_u8)
 HALIDE_REGISTER_GENERATOR(CvvdpImageU16, cvvdp_image_u16)
+HALIDE_REGISTER_GENERATOR(CvvdpImageHeatmapU8, cvvdp_image_heatmap_u8)
+HALIDE_REGISTER_GENERATOR(CvvdpImageHeatmapU16, cvvdp_image_heatmap_u16)
 HALIDE_REGISTER_GENERATOR(CvvdpTemporalDebugU8, cvvdp_temporal_debug_u8)
 HALIDE_REGISTER_GENERATOR(CvvdpTemporalDebugU16, cvvdp_temporal_debug_u16)
 HALIDE_REGISTER_GENERATOR(CvvdpLevelsDebugU8, cvvdp_levels_debug_u8)

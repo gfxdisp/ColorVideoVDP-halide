@@ -73,6 +73,8 @@ std::optional<DisplayParams> display_params(const std::string &name) {
         }
         DisplayParams params;
         params.ppd = pixels_per_degree(model);
+        params.width = model.resolution[0];
+        params.height = model.resolution[1];
         params.eotf = model.eotf;
         params.y_peak = static_cast<float>(model.y_peak);
         params.y_black = static_cast<float>(model.y_peak / model.contrast);
