@@ -1,9 +1,0 @@
-image-sdr_720x1280-standard_fhd-v0.5.6: JOD 9.990012, official 9.990012 (-1.7e-07) ok (Q max abs. error 5.9e-08)
-video-sdr_720x1280_30fps-standard_fhd-v0.5.6: JOD 5.731682, official 5.731682 (+1.8e-07) ok (Q max abs. error 1.1e-04)
-video-sdr_720x1280_240fps-standard_fhd-v0.5.6: JOD 6.414627, official 6.414627 (-7.5e-08) ok (Q max abs. error 1.7e-04)
-image-sdr_720x1280-sdr_4k_30-v0.5.6: JOD 9.999011, official 9.999011 (-4.0e-08) ok (Q max abs. error 3.7e-08)
-video-sdr_720x1280_30fps-sdr_4k_30-v0.5.6: JOD 6.429091, official 6.429091 (-4.5e-07) ok (Q max abs. error 1.1e-04)
-video-sdr_720x1280_240fps-sdr_4k_30-v0.5.6: JOD 7.390409, official 7.390409 (+7.2e-09) ok (Q max abs. error 1.2e-04)
-image-sdr_3840x2160-standard_fhd-v0.5.6: JOD 8.519567, official 8.519567 (+4.6e-07) ok (Q max abs. error 7.6e-06)
-video-sdr_3840x2160_30fps-standard_fhd-v0.5.6: JOD 7.887018, official 7.887018 (-2.0e-07) ok (Q max abs. error 6.1e-05)
-video-sdr_3840x2160_240fps-standard_fhd-v0.5.6: 

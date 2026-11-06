@@ -7,10 +7,10 @@
       "generator": "Visual Studio 18 2026",
       "architecture": "x64",
       "binaryDir": "${sourceDir}/build",
-      "toolchainFile": "A:/libs/vcpkg/scripts/buildsystems/vcpkg.cmake",
+      "toolchainFile": "$env{CVVDP_VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
       "cacheVariables": {
-        "Halide_DIR": "A:/libs/halide/lib/cmake/Halide",
-        "HalideHelpers_DIR": "A:/libs/halide/lib/cmake/HalideHelpers",
+        "Halide_DIR": "$env{HALIDE_ROOT}/lib/cmake/Halide",
+        "HalideHelpers_DIR": "$env{HALIDE_ROOT}/lib/cmake/HalideHelpers",
         "VCPKG_TARGET_TRIPLET": "x64-windows"
       }
     }

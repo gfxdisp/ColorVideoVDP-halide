@@ -81,6 +81,15 @@ def official_rgb(frame, colorspace):
     official code (video_reader_yuv_pytorch.unpack). `colorspace` is the
     stream's colour space (codec_context.colorspace). Returns the H x W x 3
     float32 tensor and the official reader object (for its settings)."""
+    flat, reader = official_yuv(frame, colorspace)
+    return reader.unpack(flat, torch.device("cpu")), reader
+
+
+def official_yuv(frame, colorspace):
+    """One PyAV-decoded YUV frame as the official reader receives it from
+    ffmpeg: its planes concatenated (a flat NumPy array), and an official
+    video_reader_yuv_pytorch set up for it, whose unpack(flat, device) gives
+    the display-encoded RGB (H x W x 3 float32) on that device."""
     pix_fmt = frame.format.name                      # e.g. yuv420p10le
     bit_depth = 8 if "p1" not in pix_fmt else int(pix_fmt.split("p")[-1][:2])
     dtype = np.uint8 if bit_depth == 8 else np.uint16
@@ -107,8 +116,7 @@ def official_rgb(frame, colorspace):
     uv_w, uv_h = frame.planes[1].width, frame.planes[1].height
     reader.uv_pixels = uv_w * uv_h
     reader.uv_shape = (uv_h, uv_w)
-
-    return reader.unpack(flat, torch.device("cpu")), reader
+    return flat, reader
 
 
 def official_dkl(path, display):
