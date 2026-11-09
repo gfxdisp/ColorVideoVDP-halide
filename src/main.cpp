@@ -32,6 +32,7 @@
 #include <fstream>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -42,31 +43,35 @@
 #include "bands.h"
 #include "csf.h"
 #include "masking.h"
-#include "cvvdp_frame_heatmap_u16.h"
-#include "cvvdp_frame_heatmap_u8.h"
-#include "cvvdp_frame_u16.h"
-#include "cvvdp_frame_u8.h"
+// The pipelines. Colour (stages 1-3, input -> A, RG, YV), one video or image
+// per call, for 8- and 16-bit samples:
+#include "cvvdp_colour_rgb_u16.h"
+#include "cvvdp_colour_rgb_u8.h"
+#include "cvvdp_colour_yuv_u16.h"
+#include "cvvdp_colour_yuv_u8.h"
+// Metric (stages 4-10, A, RG, YV -> Q and the heatmap):
+#include "cvvdp_frame.h"
+#include "cvvdp_image.h"
+#ifdef CVVDP_HEATMAP  // the heatmap pipelines (CMake option CVVDP_HEATMAP)
+#include "cvvdp_frame_heatmap.h"
+#include "cvvdp_image_heatmap.h"
+#endif
 #ifdef CVVDP_CUDA
 #include "HalideRuntimeCuda.h"
-#include "cvvdp_frame_cuda_u16.h"
-#include "cvvdp_frame_cuda_u8.h"
+#include "cvvdp_colour_rgb_cuda_u16.h"
+#include "cvvdp_colour_rgb_cuda_u8.h"
+#include "cvvdp_colour_yuv_cuda_u16.h"
+#include "cvvdp_colour_yuv_cuda_u8.h"
+#include "cvvdp_frame_cuda.h"
 #ifdef CVVDP_CUDA_HEATMAP
-#include "cvvdp_frame_heatmap_cuda_u16.h"
-#include "cvvdp_frame_heatmap_cuda_u8.h"
+#include "cvvdp_frame_heatmap_cuda.h"
 #endif
-#include "cvvdp_pad_cuda_u16.h"
-#include "cvvdp_pad_cuda_u8.h"
 #endif
-#include "cvvdp_image_heatmap_u16.h"
-#include "cvvdp_image_heatmap_u8.h"
-#include "cvvdp_image_u16.h"
-#include "cvvdp_image_u8.h"
-#include "cvvdp_pad_u16.h"
-#include "cvvdp_pad_u8.h"
 #include "cvvdp_params.h"
 #include "cvvdp_versions.h"
 #include "display_model.h"
 #include "halide_image_io.h"
+#include "image_sequence.h"
 #include "temporal.h"
 #include "video_reader.h"
 #include "video_writer.h"
@@ -136,7 +141,11 @@ void print_usage() {
                  "       cvvdp_halide -i      (read command lines from the input)\n"
                  "\n"
                  "Compares test images or videos against references with ColorVideoVDP.\n"
-                 "Each pair must be two images (.png, .jpg) or two videos.\n"
+                 "Each pair is two images (.png, .jpg), or two videos: video files\n"
+                 "(Y'CbCr or RGB) or image sequences, in any mix. An image sequence is\n"
+                 "a file name with a frame number, e.g. frames/test_%%04d.png (frames\n"
+                 "0, 1, 2, ... until one is missing), and needs --fps. A one-frame\n"
+                 "video is scored as an image, as the official does.\n"
                  "\n"
                  "Options:\n"
                  "  -t, --test FILE...   test images/videos\n"
@@ -382,6 +391,14 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
                 print_usage();
                 return std::nullopt;
             }
+#ifndef CVVDP_HEATMAP
+            // Built without the heatmap pipelines (CVVDP_HEATMAP off).
+            if (options.heatmap) {
+                std::fprintf(stderr, "error: this build has no heatmaps (configure with "
+                             "-DCVVDP_HEATMAP=ON)\n");
+                return std::nullopt;
+            }
+#endif
         } else if (arg == "-o" || arg == "--output-dir") {
             options.output_dir = value;
         } else if (arg == "--frame-q") {
@@ -421,18 +438,6 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
         options.display_params.ppd = *options.pix_per_deg;
     }
     return options;
-}
-
-// Images are recognised by extension; everything else is opened as a video.
-bool is_image_path(const std::string &path) {
-    const size_t dot = path.find_last_of('.');
-    if (dot == std::string::npos) {
-        return false;
-    }
-    std::string ext = path.substr(dot + 1);
-    std::transform(ext.begin(), ext.end(), ext.begin(),
-                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return ext == "png" || ext == "jpg" || ext == "jpeg";
 }
 
 // Chooses the spatial frequency bands for a width x height input (stage 5)
@@ -491,6 +496,9 @@ struct PairResult {
     std::vector<double> band_frequencies;  // the bands' peaks, cycles/degree; baseband last
     double fps = 0.0;                      // the rate compared at; 0 for images
     int channels = 0;                      // 4 for video, 3 for images
+    // Scored as an image (an image pair, or a one-frame video, as the
+    // official): the JOD uses image_int.
+    bool image = false;
 };
 
 // A pipeline's band_q output, (channel, band), on the CPU, as a BandQ with
@@ -505,54 +513,95 @@ BandQ read_band_q(const Halide::Runtime::Buffer<float, 2> &buffer, int channels,
     return band_q;
 }
 
-// ---- Images ----------------------------------------------------------------------
+// ---- Colour pipelines (stages 1-3) -------------------------------------------------
 
-// Loads an 8- or 16-bit RGB image. Returns nullopt (after printing why) if
-// it can't be loaded or isn't RGB.
-std::optional<Halide::Runtime::Buffer<void, 3>> load_rgb_image(const std::string &path) {
-    // load() returns false on failure; load_image() would abort the program.
-    Halide::Runtime::Buffer<> image;
-    if (!Halide::Tools::load(path, &image)) {
-        std::fprintf(stderr, "error: could not load '%s'\n", path.c_str());
-        return std::nullopt;
+// Which colour pipeline one video's (or image's) frames go through, and how
+// to read them. Each video has its own, so test and reference can differ
+// (Y'CbCr or R'G'B', 8- or 16-bit).
+struct ColourPipeline {
+    bool rgb = false;  // R'G'B' frames (rgb_pipeline), else Y'CbCr (yuv_pipeline)
+    decltype(&cvvdp_colour_yuv_u8) yuv_pipeline = nullptr;
+    decltype(&cvvdp_colour_rgb_u8) rgb_pipeline = nullptr;
+    // Y'CbCr only: how to read the planes.
+    int bit_depth = 8;
+    bool chroma_subsampling_x = false;  // U/V are half width (4:2:0, 4:2:2)
+    bool chroma_subsampling_y = false;  // U/V are half height (4:2:0)
+    bool bt2020 = false;
+};
+
+// The colour pipeline for frames that are R'G'B' (rgb) or Y'CbCr, with
+// samples of bit_depth bits; on the CPU (gpu nullptr) or the GPU.
+ColourPipeline colour_pipeline(bool rgb, int bit_depth, const halide_device_interface_t *gpu) {
+    const bool is_16_bit = bit_depth > 8;
+    ColourPipeline c;
+    c.rgb = rgb;
+    c.bit_depth = bit_depth;
+    if (rgb) {
+        c.rgb_pipeline = is_16_bit ? cvvdp_colour_rgb_u16 : cvvdp_colour_rgb_u8;
+    } else {
+        c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_u16 : cvvdp_colour_yuv_u8;
     }
-    if (image.dimensions() != 3 || image.channels() != 3) {
-        std::fprintf(stderr, "error: '%s' is not an RGB image (grey and alpha images are not "
-                     "supported yet)\n", path.c_str());
-        return std::nullopt;
+#ifdef CVVDP_CUDA
+    if (gpu == halide_cuda_device_interface()) {
+        if (rgb) {
+            c.rgb_pipeline = is_16_bit ? cvvdp_colour_rgb_cuda_u16 : cvvdp_colour_rgb_cuda_u8;
+        } else {
+            c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_cuda_u16 : cvvdp_colour_yuv_cuda_u8;
+        }
     }
-    return Halide::Runtime::Buffer<void, 3>(image);
+#else
+    (void)gpu;
+#endif
+    return c;
 }
 
-// Returns the image's Q (one "frame") and, with --distogram, its band Q; or
-// nullopt on error.
-std::optional<PairResult> run_images(const Options &options) {
-    if (options.resize) {
-        std::fprintf(stderr, "error: --full-screen-resize is only for videos (the official "
-                     "doesn't support it for images either)\n");
-        return std::nullopt;
+// The colour pipeline for a video's (or image sequence's) frames.
+ColourPipeline colour_pipeline(const FrameSource &source, const halide_device_interface_t *gpu) {
+    ColourPipeline c = colour_pipeline(source.is_rgb(), source.bit_depth(), gpu);
+    c.chroma_subsampling_x = source.chroma_subsampling() != ChromaSubsampling::Yuv444;
+    c.chroma_subsampling_y = source.chroma_subsampling() == ChromaSubsampling::Yuv420;
+    c.bt2020 = source.color_matrix() == ColorMatrix::Bt2020;
+    return c;
+}
+
+// Stages 1-3 for one frame: its A, RG, YV into `out`, (x, y, channel) with 3
+// channels, at out's size (with resize_mode, a cvvdp::ResizeMode value, the
+// frame is scaled to it; with None it must be the frame's size). `out` is a
+// ring slot (videos) or an image buffer. Returns false (after printing why)
+// on error. (rgb2dkl isn't const: the pipelines take halide_buffer_t *.)
+bool run_colour_pipeline(const ColourPipeline &c, VideoFrame &frame, int resize_mode,
+                         const cvvdp::DisplayParams &dm, Halide::Runtime::Buffer<float, 2> &rgb2dkl,
+                         Halide::Runtime::Buffer<float, 3> &out) {
+    const int eotf = static_cast<int>(dm.eotf);
+    int err = 0;
+    if (c.rgb) {
+        err = c.rgb_pipeline(frame.rgb, resize_mode, eotf, dm.y_peak, dm.y_black, dm.y_refl,
+                             dm.gamma, rgb2dkl, out);
+    } else {
+        err = c.yuv_pipeline(frame.y, frame.u, frame.v, c.bit_depth, c.chroma_subsampling_x,
+                             c.chroma_subsampling_y, c.bt2020, resize_mode, eotf, dm.y_peak,
+                             dm.y_black, dm.y_refl, dm.gamma, rgb2dkl, out);
     }
-    std::optional<Halide::Runtime::Buffer<void, 3>> test = load_rgb_image(options.test_path);
-    std::optional<Halide::Runtime::Buffer<void, 3>> ref = load_rgb_image(options.ref_path);
-    if (!test || !ref) {
-        return std::nullopt;
+    if (err != 0) {
+        std::fprintf(stderr, "error: the colour pipeline failed (%d)\n", err);
+        return false;
     }
-    if (test->width() != ref->width() || test->height() != ref->height()) {
-        std::fprintf(stderr, "error: test is %dx%d but reference is %dx%d\n", test->width(),
-                     test->height(), ref->width(), ref->height());
-        return std::nullopt;
-    }
-    // The pipeline's input type is fixed when it's compiled: pick the 8- or
-    // 16-bit version (both have the same signature).
-    if (test->type() != ref->type()) {
-        std::fprintf(stderr, "error: test and reference images must have the same bit depth\n");
-        return std::nullopt;
-    }
-    const bool is_16_bit = test->type() == halide_type_of<uint16_t>();
-    decltype(&cvvdp_image_u8) image_pipeline = is_16_bit ? cvvdp_image_u16 : cvvdp_image_u8;
-    info("Images: %dx%d, %d-bit\n", test->width(), test->height(), is_16_bit ? 16 : 8);
+    return true;
+}
+
+// ---- Images ----------------------------------------------------------------------
+
+// Stages 4-9 (and 10, the heatmap) for an image pair, from their A, RG, YV
+// (x, y, channel; 3 channels, the same size): the image Q (one "frame") and,
+// with --distogram, its band Q; or nullopt on error. Also used for one-frame
+// videos, which the official scores as images.
+std::optional<PairResult> score_images(const Options &options,
+                                       Halide::Runtime::Buffer<float, 3> &test_dkl,
+                                       Halide::Runtime::Buffer<float, 3> &ref_dkl) {
+    const int width = test_dkl.width();
+    const int height = test_dkl.height();
     const std::optional<std::vector<double>> bands =
-        choose_bands(test->width(), test->height(), options.display_params.ppd, *options.version);
+        choose_bands(width, height, options.display_params.ppd, *options.version);
     if (!bands) {
         return std::nullopt;
     }
@@ -571,19 +620,16 @@ std::optional<PairResult> run_images(const Options &options) {
     const int channels = 3;
     const int band_count = static_cast<int>(bands->size());
     Halide::Runtime::Buffer<float, 2> band_q(channels, cvvdp::kMaxBands);
-    Halide::Runtime::Buffer<float, 2> rgb2dkl = cvvdp::rgb2dkl_buffer(options.display_params);
-    const cvvdp::DisplayParams &dm = options.display_params;
 
     PairResult result;
+    result.image = true;
     result.band_frequencies = *bands;
     result.channels = channels;
     if (!options.heatmap) {
-        const int err = image_pipeline(*test, *ref, static_cast<int>(dm.eotf), dm.y_peak,
-                                       dm.y_black, dm.y_refl, dm.gamma, rgb2dkl, band_count,
-                                       csf_curves, version.lum_adapt_reference,
-                                       version.csf_extrapolate, masking.mask_p, masking.mask_q,
-                                       masking.xcm_pow, masking.d_max_pow, baseband_weight, q,
-                                       band_q);
+        const int err = cvvdp_image(test_dkl, ref_dkl, band_count, csf_curves,
+                                    version.lum_adapt_reference, version.csf_extrapolate,
+                                    masking.mask_p, masking.mask_q, masking.xcm_pow,
+                                    masking.d_max_pow, baseband_weight, q, band_q);
         if (err != 0) {
             std::fprintf(stderr, "error: the image pipeline failed (%d)\n", err);
             return std::nullopt;
@@ -595,25 +641,28 @@ std::optional<PairResult> run_images(const Options &options) {
         return result;
     }
 
+#ifndef CVVDP_HEATMAP
+    // No heatmap pipelines in this build: parse_args refuses --heatmap, so
+    // this isn't reached.
+    return std::nullopt;
+#else
     // With a heatmap: the heatmap pipeline (the same Q, plus the heatmap),
-    // then the heatmap saved as a PNG. The heatmap is RGB interleaved, as the
-    // pipeline writes it.
+    // then the heatmap saved as a PNG (as the official does for an image or a
+    // one-frame video). The heatmap is RGB interleaved, as the pipeline
+    // writes it.
     const std::optional<std::string> path = output_path(options, "_heatmap.png");
     if (!path) {
         return std::nullopt;
     }
-    decltype(&cvvdp_image_heatmap_u8) heatmap_pipeline =
-        is_16_bit ? cvvdp_image_heatmap_u16 : cvvdp_image_heatmap_u8;
     Halide::Runtime::Buffer<uint8_t, 3> heatmap =
-        Halide::Runtime::Buffer<uint8_t, 3>::make_interleaved(test->width(), test->height(), 3);
-    const int err = heatmap_pipeline(*test, *ref, static_cast<int>(dm.eotf), dm.y_peak, dm.y_black,
-                                     dm.y_refl, dm.gamma, rgb2dkl, band_count, csf_curves,
-                                     version.lum_adapt_reference, version.csf_extrapolate,
-                                     masking.mask_p, masking.mask_q, masking.xcm_pow,
-                                     masking.d_max_pow, baseband_weight, version.image_int,
-                                     version.jod_a, version.jod_exp,
-                                     static_cast<int>(*options.heatmap), kRawScale, q, band_q,
-                                     heatmap);
+        Halide::Runtime::Buffer<uint8_t, 3>::make_interleaved(width, height, 3);
+    const int err = cvvdp_image_heatmap(test_dkl, ref_dkl, band_count, csf_curves,
+                                        version.lum_adapt_reference, version.csf_extrapolate,
+                                        masking.mask_p, masking.mask_q, masking.xcm_pow,
+                                        masking.d_max_pow, baseband_weight, version.image_int,
+                                        version.jod_a, version.jod_exp,
+                                        static_cast<int>(*options.heatmap), kRawScale, q, band_q,
+                                        heatmap);
     if (err != 0) {
         std::fprintf(stderr, "error: the image heatmap pipeline failed (%d)\n", err);
         return std::nullopt;
@@ -629,6 +678,59 @@ std::optional<PairResult> run_images(const Options &options) {
         result.band_q.push_back(read_band_q(band_q, channels, band_count));
     }
     return result;
+#endif
+}
+
+// A single image pair: loads both, runs the RGB colour pipeline on each (on
+// the CPU, like the image metric pipelines), then score_images. nullopt on
+// error.
+std::optional<PairResult> run_images(const Options &options) {
+    if (options.resize) {
+        std::fprintf(stderr, "error: --full-screen-resize is only for videos (the official "
+                     "doesn't support it for images either)\n");
+        return std::nullopt;
+    }
+    std::optional<Halide::Runtime::Buffer<void, 3>> test = load_rgb_image(options.test_path);
+    std::optional<Halide::Runtime::Buffer<void, 3>> ref = load_rgb_image(options.ref_path);
+    if (!test || !ref) {
+        return std::nullopt;
+    }
+    if (test->width() != ref->width() || test->height() != ref->height()) {
+        std::fprintf(stderr, "error: test is %dx%d but reference is %dx%d\n", test->width(),
+                     test->height(), ref->width(), ref->height());
+        return std::nullopt;
+    }
+    const int test_bits = test->type() == halide_type_of<uint16_t>() ? 16 : 8;
+    const int ref_bits = ref->type() == halide_type_of<uint16_t>() ? 16 : 8;
+    if (test_bits == ref_bits) {
+        info("Images: %dx%d, %d-bit\n", test->width(), test->height(), test_bits);
+    } else {
+        info("Images: %dx%d, test %d-bit, reference %d-bit\n", test->width(), test->height(),
+             test_bits, ref_bits);
+    }
+
+    // ---- Stages 1-3: each image -> A, RG, YV (the RGB colour pipeline, for
+    //      each image's bit depth). Images are never resized (the official
+    //      doesn't either). ----
+    Halide::Runtime::Buffer<float, 2> rgb2dkl = cvvdp::rgb2dkl_buffer(options.display_params);
+    const int no_resize = static_cast<int>(cvvdp::ResizeMode::None);
+    Halide::Runtime::Buffer<float, 3> test_dkl(test->width(), test->height(), 3);
+    Halide::Runtime::Buffer<float, 3> ref_dkl(ref->width(), ref->height(), 3);
+    VideoFrame test_frame;
+    test_frame.is_rgb = true;
+    test_frame.rgb = interleaved_copy(*test);
+    VideoFrame ref_frame;
+    ref_frame.is_rgb = true;
+    ref_frame.rgb = interleaved_copy(*ref);
+    if (!run_colour_pipeline(colour_pipeline(true, test_bits, nullptr), test_frame, no_resize,
+                             options.display_params, rgb2dkl, test_dkl) ||
+        !run_colour_pipeline(colour_pipeline(true, ref_bits, nullptr), ref_frame, no_resize,
+                             options.display_params, rgb2dkl, ref_dkl)) {
+        return std::nullopt;
+    }
+
+    // ---- Stages 4-10: the image metric pipeline. ----
+    return score_images(options, test_dkl, ref_dkl);
 }
 
 // ---- Videos ----------------------------------------------------------------------
@@ -644,7 +746,7 @@ const char *chroma_name(ChromaSubsampling chroma) {
 
 // Checks that test and reference can be compared frame by frame. Different
 // frame rates are only allowed with --temp-resample (`resample`).
-bool videos_match(const VideoReader &test, const VideoReader &ref, bool resample) {
+bool videos_match(const FrameSource &test, const FrameSource &ref, bool resample) {
     if (test.width() != ref.width() || test.height() != ref.height()) {
         std::fprintf(stderr, "error: test is %dx%d but reference is %dx%d\n", test.width(),
                      test.height(), ref.width(), ref.height());
@@ -684,8 +786,8 @@ std::optional<double> resample_rate(double test_fps, double ref_fps, double max_
 
 // A decoded test frame and the reference frame at the same position.
 struct FramePair {
-    YuvFrame test;
-    YuvFrame ref;
+    VideoFrame test;
+    VideoFrame ref;
 };
 
 enum class PairStatus { Frame, End, Error };
@@ -702,7 +804,7 @@ enum class PairStatus { Frame, End, Error };
 class PairSource {
 public:
     // test_fps, ref_fps: the videos' rates (--fps replaces both).
-    PairSource(VideoReader &test, VideoReader &ref, double test_fps, double ref_fps,
+    PairSource(FrameSource &test, FrameSource &ref, double test_fps, double ref_fps,
                std::optional<double> resample_fps, int max_frames)
         : test_{&test, test_fps},
           ref_{&ref, ref_fps},
@@ -722,23 +824,23 @@ public:
 
 private:
     struct Stream {
-        VideoReader *reader;
+        FrameSource *reader;
         double fps;
-        int decoded = -1;  // the index of `current`
-        YuvFrame current;  // the last frame decoded
+        int decoded = -1;    // the index of `current`
+        VideoFrame current;  // the last frame decoded
     };
 
     PairStatus next_in_step(FramePair &pair) {
-        const VideoReader::Status test_status = test_.reader->next_frame(pair.test);
-        const VideoReader::Status ref_status = ref_.reader->next_frame(pair.ref);
-        if (test_status == VideoReader::Status::Error || ref_status == VideoReader::Status::Error) {
+        const FrameSource::Status test_status = test_.reader->next_frame(pair.test);
+        const FrameSource::Status ref_status = ref_.reader->next_frame(pair.ref);
+        if (test_status == FrameSource::Status::Error || ref_status == FrameSource::Status::Error) {
             return PairStatus::Error;
         }
-        if (test_status == VideoReader::Status::End || ref_status == VideoReader::Status::End) {
+        if (test_status == FrameSource::Status::End || ref_status == FrameSource::Status::End) {
             if (test_status != ref_status) {
                 std::fprintf(stderr, "warning: the %s video has more frames; comparing only the "
                              "frames both have\n",
-                             test_status == VideoReader::Status::Frame ? "test" : "reference");
+                             test_status == FrameSource::Status::Frame ? "test" : "reference");
             }
             return PairStatus::End;
         }
@@ -746,13 +848,13 @@ private:
     }
 
     // Decodes `stream` up to its frame `wanted` and shares it into `out`.
-    PairStatus frame_at(Stream &stream, int wanted, YuvFrame &out) {
+    PairStatus frame_at(Stream &stream, int wanted, VideoFrame &out) {
         while (stream.decoded < wanted) {
-            const VideoReader::Status status = stream.reader->next_frame(stream.current);
-            if (status == VideoReader::Status::Error) {
+            const FrameSource::Status status = stream.reader->next_frame(stream.current);
+            if (status == FrameSource::Status::Error) {
                 return PairStatus::Error;
             }
-            if (status == VideoReader::Status::End) {
+            if (status == FrameSource::Status::End) {
                 return PairStatus::End;
             }
             stream.decoded++;
@@ -833,13 +935,15 @@ struct VideoPipelines {
     // The device the pipelines run on: a GPU's Halide device interface, or
     // nullptr for the CPU.
     const halide_device_interface_t *gpu;
-    decltype(&cvvdp_pad_u8) pad;
-    decltype(&cvvdp_frame_u8) frame;
-    decltype(&cvvdp_frame_heatmap_u8) frame_heatmap;  // used with --heatmap
-    int bit_depth;
-    bool chroma_subsampling_x;  // U/V are half width (4:2:0, 4:2:2)
-    bool chroma_subsampling_y;  // U/V are half height (4:2:0)
-    bool bt2020;
+    // Stages 1-3, one video per call, for each video's frames (Y'CbCr or
+    // R'G'B', 8- or 16-bit); used for padding and real frames alike.
+    ColourPipeline test_colour;
+    ColourPipeline ref_colour;
+    // Stages 4-9 for a real frame, from the ring buffers.
+    decltype(&cvvdp_frame) frame;
+#ifdef CVVDP_HEATMAP
+    decltype(&cvvdp_frame_heatmap) frame_heatmap;  // used with --heatmap
+#endif
     int resize_mode = static_cast<int>(cvvdp::ResizeMode::None);  // --full-screen-resize
     // --heatmap: the look (a cvvdp::HeatmapType value); -1: no heatmap. And
     // the version's jod_a, jod_exp for it.
@@ -863,31 +967,29 @@ struct VideoPipelines {
 
 // gpu: from choose_device (nullptr: the CPU pipelines). fps: the rate the
 // frames are compared at (for the temporal filters).
-VideoPipelines make_video_pipelines(const VideoReader &reader, const cvvdp::DisplayParams &display,
+VideoPipelines make_video_pipelines(const FrameSource &test, const FrameSource &ref,
+                                    const cvvdp::DisplayParams &display,
                                     const halide_device_interface_t *gpu, double fps) {
-    const bool is_16_bit = reader.bit_depth() > 8;
     VideoPipelines p;
     p.gpu = gpu;
-    p.pad = is_16_bit ? cvvdp_pad_u16 : cvvdp_pad_u8;
-    p.frame = is_16_bit ? cvvdp_frame_u16 : cvvdp_frame_u8;
-    p.frame_heatmap = is_16_bit ? cvvdp_frame_heatmap_u16 : cvvdp_frame_heatmap_u8;
+    p.test_colour = colour_pipeline(test, gpu);
+    p.ref_colour = colour_pipeline(ref, gpu);
+    p.frame = cvvdp_frame;
+#ifdef CVVDP_HEATMAP
+    p.frame_heatmap = cvvdp_frame_heatmap;
+#endif
 #ifdef CVVDP_CUDA
     if (gpu == halide_cuda_device_interface()) {
-        p.pad = is_16_bit ? cvvdp_pad_cuda_u16 : cvvdp_pad_cuda_u8;
-        p.frame = is_16_bit ? cvvdp_frame_cuda_u16 : cvvdp_frame_cuda_u8;
+        p.frame = cvvdp_frame_cuda;
 #ifdef CVVDP_CUDA_HEATMAP
-        p.frame_heatmap = is_16_bit ? cvvdp_frame_heatmap_cuda_u16 : cvvdp_frame_heatmap_cuda_u8;
-#else
+        p.frame_heatmap = cvvdp_frame_heatmap_cuda;
+#elif defined(CVVDP_HEATMAP)
         // Not built (CVVDP_CUDA_HEATMAP off): run_videos uses the CPU for
         // videos with --heatmap, so this is never called on the GPU.
         p.frame_heatmap = nullptr;
 #endif
     }
 #endif
-    p.bit_depth = reader.bit_depth();
-    p.chroma_subsampling_x = reader.chroma_subsampling() != ChromaSubsampling::Yuv444;
-    p.chroma_subsampling_y = reader.chroma_subsampling() == ChromaSubsampling::Yuv420;
-    p.bt2020 = reader.color_matrix() == ColorMatrix::Bt2020;
     p.display = display;
     p.rgb2dkl = cvvdp::rgb2dkl_buffer(display);
     p.temporal_filters = cvvdp::temporal_filters(fps);
@@ -910,7 +1012,8 @@ double ms_since(Clock::time_point start) {
 // Where one real frame's time went.
 struct FrameTiming {
     double decode_ms = 0.0;  // decoding this frame of both videos (FFmpeg)
-    double call_ms = 0.0;    // the frame pipeline call, until it returns. On a
+    double call_ms = 0.0;    // the pipeline calls (colour for each video, then
+                             // the frame pipeline), until they return. On a
                              // GPU: queuing the kernels, plus any waits inside
                              // (freeing GPU memory waits for the GPU)
     double wait_ms = 0.0;    // copying q back: on a GPU, waiting for it to
@@ -927,32 +1030,31 @@ void keep_on_gpu(BufferType &buffer) {
     buffer.set_device_dirty(false);
 }
 
-// A padding frame: colour-transforms the pair into ring slot `slot`. The
-// output buffers are slices of the rings (one slot each, as a 3D view with no
-// copy), so Halide writes straight into them. Returns false on error.
-bool run_pad(VideoPipelines &p, FramePair &pair, cvvdp::RingBuffers &rings, int slot) {
-    Halide::Runtime::Buffer<float, 3> test_ring_write_slot = rings.test.sliced(3, slot);
-    Halide::Runtime::Buffer<float, 3> ref_ring_write_slot = rings.ref.sliced(3, slot);
-    const cvvdp::DisplayParams &dm = p.display;
-    const int err = p.pad(pair.test.y, pair.test.u, pair.test.v, pair.ref.y, pair.ref.u, pair.ref.v,
-                          p.bit_depth, p.chroma_subsampling_x, p.chroma_subsampling_y, p.bt2020,
-                          p.resize_mode, static_cast<int>(dm.eotf), dm.y_peak, dm.y_black,
-                          dm.y_refl, dm.gamma, p.rgb2dkl, test_ring_write_slot,
-                          ref_ring_write_slot);
-    if (err != 0) {
-        std::fprintf(stderr, "error: the padding pipeline failed (%d)\n", err);
+// Stages 1-3 for one video's frame: the colour pipeline writes its A, RG, YV
+// into slot `slot` of that video's ring. The output is a slice of the ring
+// (one slot, as a 3D view with no copy), so Halide writes straight into it.
+// Returns false on error.
+bool run_colour(VideoPipelines &p, const ColourPipeline &colour, VideoFrame &frame,
+                Halide::Runtime::Buffer<float, 4> &ring, int slot) {
+    Halide::Runtime::Buffer<float, 3> ring_write_slot = ring.sliced(3, slot);
+    if (!run_colour_pipeline(colour, frame, p.resize_mode, p.display, p.rgb2dkl, ring_write_slot)) {
         return false;
     }
-    keep_on_gpu(test_ring_write_slot);
-    keep_on_gpu(ref_ring_write_slot);
+    keep_on_gpu(ring_write_slot);
     return true;
 }
 
-// A real frame: writes ring slot `slot` like run_pad, reads the other fl-1
-// slots, and returns the frame's Q (nullopt on error). The whole rings are
-// passed as inputs and only the write slot as outputs; the pipeline never
-// reads the write slot, so reads and writes don't touch the same memory.
-// Fills in timing's call_ms and wait_ms.
+// A padding frame: the pair's A, RG, YV into ring slot `slot` of each ring.
+// Returns false on error.
+bool run_pad(VideoPipelines &p, FramePair &pair, cvvdp::RingBuffers &rings, int slot) {
+    return run_colour(p, p.test_colour, pair.test, rings.test, slot) &&
+           run_colour(p, p.ref_colour, pair.ref, rings.ref, slot);
+}
+
+// A real frame: writes ring slot `slot` like run_pad, then runs the frame
+// pipeline, which reads all fl slots (the new frame and the fl-1 before it),
+// and returns the frame's Q (nullopt on error). Fills in timing's call_ms
+// (all three pipeline calls) and wait_ms.
 // band_q: if not null, the frame's band Q goes here (--distogram).
 // heatmap: if not null (--heatmap), the heatmap pipeline is used and the
 // frame's heatmap (RGB interleaved, the slots' size) is written here, on the
@@ -960,41 +1062,38 @@ bool run_pad(VideoPipelines &p, FramePair &pair, cvvdp::RingBuffers &rings, int 
 std::optional<float> run_frame(VideoPipelines &p, FramePair &pair, cvvdp::RingBuffers &rings, int slot,
                                FrameTiming &timing, BandQ *band_q,
                                Halide::Runtime::Buffer<uint8_t, 3> *heatmap) {
-    Halide::Runtime::Buffer<float, 3> test_ring_write_slot = rings.test.sliced(3, slot);
-    Halide::Runtime::Buffer<float, 3> ref_ring_write_slot = rings.ref.sliced(3, slot);
     Halide::Runtime::Buffer<float, 0> q = Halide::Runtime::Buffer<float, 0>::make_scalar();
     Halide::Runtime::Buffer<float, 2> band_q_buffer(4, cvvdp::kMaxBands);
-    const cvvdp::DisplayParams &dm = p.display;
     const Clock::time_point call_start = Clock::now();
+    // ---- Stages 1-3: the new frames into their slots. ----
+    if (!run_pad(p, pair, rings, slot)) {
+        return std::nullopt;
+    }
+    // ---- Stages 4-9 (and 10): the frame pipeline, from the rings. ----
     int err = 0;
     if (heatmap == nullptr) {
-        err = p.frame(pair.test.y, pair.test.u, pair.test.v, pair.ref.y, pair.ref.u, pair.ref.v,
-                      p.bit_depth, p.chroma_subsampling_x, p.chroma_subsampling_y, p.bt2020,
-                      p.resize_mode, static_cast<int>(dm.eotf), dm.y_peak, dm.y_black, dm.y_refl,
-                      dm.gamma, p.rgb2dkl, rings.test, rings.ref, slot, p.temporal_filters,
-                      p.band_count, p.csf_curves, p.lum_adapt_reference, p.csf_extrapolate,
-                      p.masking.mask_p, p.masking.mask_q, p.masking.xcm_pow, p.masking.d_max_pow,
-                      p.ch_trans_w, p.baseband_weight, test_ring_write_slot, ref_ring_write_slot,
-                      q, band_q_buffer);
+        err = p.frame(rings.test, rings.ref, slot, p.temporal_filters, p.band_count, p.csf_curves,
+                      p.lum_adapt_reference, p.csf_extrapolate, p.masking.mask_p, p.masking.mask_q,
+                      p.masking.xcm_pow, p.masking.d_max_pow, p.ch_trans_w, p.baseband_weight, q,
+                      band_q_buffer);
     } else {
-        err = p.frame_heatmap(pair.test.y, pair.test.u, pair.test.v, pair.ref.y, pair.ref.u,
-                              pair.ref.v, p.bit_depth, p.chroma_subsampling_x,
-                              p.chroma_subsampling_y, p.bt2020, p.resize_mode,
-                              static_cast<int>(dm.eotf), dm.y_peak, dm.y_black, dm.y_refl, dm.gamma,
-                              p.rgb2dkl, rings.test, rings.ref, slot, p.temporal_filters,
-                              p.band_count, p.csf_curves, p.lum_adapt_reference, p.csf_extrapolate,
+#ifdef CVVDP_HEATMAP
+        err = p.frame_heatmap(rings.test, rings.ref, slot, p.temporal_filters, p.band_count,
+                              p.csf_curves, p.lum_adapt_reference, p.csf_extrapolate,
                               p.masking.mask_p, p.masking.mask_q, p.masking.xcm_pow,
                               p.masking.d_max_pow, p.ch_trans_w, p.baseband_weight, p.jod_a,
-                              p.jod_exp, p.heatmap_type, kRawScale, test_ring_write_slot,
-                              ref_ring_write_slot, q, band_q_buffer, *heatmap);
+                              p.jod_exp, p.heatmap_type, kRawScale, q, band_q_buffer, *heatmap);
+#else
+        // No heatmap pipelines in this build: parse_args refuses --heatmap,
+        // so no heatmap frame is ever asked for.
+        err = -1;
+#endif
     }
     timing.call_ms = ms_since(call_start);
     if (err != 0) {
         std::fprintf(stderr, "error: the frame pipeline failed (%d)\n", err);
         return std::nullopt;
     }
-    keep_on_gpu(test_ring_write_slot);
-    keep_on_gpu(ref_ring_write_slot);
     // On a GPU, q was computed there: copy the one float back (waits for
     // the GPU to finish the frame). On the CPU this does nothing. The same
     // for band_q and the heatmap when they're wanted.
@@ -1060,7 +1159,8 @@ void print_timing(const SetupTiming &setup, const std::vector<FrameTiming> &fram
                     rest.decode_ms / n, rest.call_ms / n, rest.wait_ms / n,
                     (rest.decode_ms + rest.call_ms + rest.wait_ms) / n, frames.size() - 1);
     }
-    std::printf("  decode: FFmpeg, both videos; call: the frame pipeline until it returns;\n"
+    std::printf("  decode: FFmpeg, both videos; call: the colour and frame pipelines until\n"
+                "  they return;\n"
                 "  wait: copying Q back (on a GPU, waiting for the frame to finish)\n");
 
     // The metric alone, without decoding, as metric benchmarks usually time
@@ -1078,14 +1178,68 @@ void print_timing(const SetupTiming &setup, const std::vector<FrameTiming> &fram
     std::printf("\n");
 }
 
+// Opens one input of a video pair: an image sequence (a file name with a
+// frame number, e.g. frames/test_%04d.png; needs --fps, as in the official)
+// or a video file (Y'CbCr or R'G'B'). Returns null (after printing why) if
+// it can't be opened.
+std::unique_ptr<FrameSource> open_source(const std::string &path, const Options &options) {
+    if (is_image_sequence_path(path)) {
+        if (!options.fps) {
+            std::fprintf(stderr, "error: '%s' is an image sequence: it needs --fps (the frame "
+                         "rate sets the temporal filters)\n", path.c_str());
+            return nullptr;
+        }
+        std::optional<ImageSequence> sequence = ImageSequence::open(path, *options.fps);
+        if (!sequence) {
+            return nullptr;
+        }
+        return std::make_unique<ImageSequence>(std::move(*sequence));
+    }
+    if (is_image_path(path)) {
+        std::fprintf(stderr, "error: '%s' is a single image: it can only be compared with another "
+                     "image (for an image sequence, give a frame number pattern, e.g. "
+                     "test_%%04d.png)\n", path.c_str());
+        return nullptr;
+    }
+    std::optional<VideoReader> reader = VideoReader::open(path);
+    if (!reader) {
+        return nullptr;
+    }
+    return std::make_unique<VideoReader>(std::move(*reader));
+}
+
+// One input, for messages: e.g. "1920x1080, 25 fps, 8-bit 4:2:0 BT.709" or
+// "1920x1080, 30 fps, 16-bit RGB".
+std::string describe_source(const FrameSource &source) {
+    char text[160];
+    if (source.is_rgb()) {
+        std::snprintf(text, sizeof(text), "%dx%d, %g fps, %d-bit RGB", source.width(),
+                      source.height(), source.frames_per_second(), source.bit_depth());
+    } else {
+        std::snprintf(text, sizeof(text), "%dx%d, %g fps, %d-bit %s %s", source.width(),
+                      source.height(), source.frames_per_second(), source.bit_depth(),
+                      chroma_name(source.chroma_subsampling()),
+                      source.color_matrix() == ColorMatrix::Bt2020 ? "BT.2020" : "BT.709");
+    }
+    return text;
+}
+
 // Returns each frame's Q and, with --distogram, its band Q; or nullopt on
-// error. Writes the heatmap video with --heatmap.
+// error. Writes the heatmap video with --heatmap. Test and reference can be
+// any mix of videos (Y'CbCr or R'G'B') and image sequences, of the same size.
 std::optional<PairResult> run_videos(const Options &options) {
     const bool resample = options.temp_resample_max_fps.has_value();
-    std::optional<VideoReader> test = VideoReader::open(options.test_path);
-    std::optional<VideoReader> ref = VideoReader::open(options.ref_path);
-    if (!test || !ref || !videos_match(*test, *ref, resample)) {
+    std::unique_ptr<FrameSource> test = open_source(options.test_path, options);
+    std::unique_ptr<FrameSource> ref = open_source(options.ref_path, options);
+    // (--fps replaces both rates, so they needn't match then.)
+    if (!test || !ref || !videos_match(*test, *ref, resample || options.fps.has_value())) {
         return std::nullopt;
+    }
+    const std::string test_description = describe_source(*test);
+    const std::string ref_description = describe_source(*ref);
+    info("Video: %s\n", test_description.c_str());
+    if (ref_description != test_description) {
+        info("Reference: %s\n", ref_description.c_str());
     }
     // The rates: the videos' own, or --fps for both; with --temp-resample,
     // frames are compared at a common rate.
@@ -1145,12 +1299,23 @@ std::optional<PairResult> run_videos(const Options &options) {
     const int known_frame_count = static_cast<int>(lookahead.size());
 
     // The official scores a one-frame video as an image (it decides by
-    // N_frames == 1). Our image pipeline takes RGB, not YUV, so this needs a
-    // YUV version of it first.
+    // N_frames == 1): each frame's A, RG, YV from its colour pipeline (on the
+    // CPU, like the image metric pipelines; resized with
+    // --full-screen-resize, as the official's video reader does), then the
+    // image metric.
     if (ended_early && known_frame_count == 1) {
-        std::fprintf(stderr, "error: one-frame videos are not supported yet (the official "
-                     "scores them as images)\n");
-        return std::nullopt;
+        info("One frame: scored as an image, as the official does\n");
+        Halide::Runtime::Buffer<float, 2> rgb2dkl = cvvdp::rgb2dkl_buffer(display);
+        Halide::Runtime::Buffer<float, 3> test_dkl(width, height, 3);
+        Halide::Runtime::Buffer<float, 3> ref_dkl(width, height, 3);
+        const int resize = static_cast<int>(resize_mode);
+        if (!run_colour_pipeline(colour_pipeline(*test, nullptr), lookahead[0].test, resize, display,
+                                 rgb2dkl, test_dkl) ||
+            !run_colour_pipeline(colour_pipeline(*ref, nullptr), lookahead[0].ref, resize, display,
+                                 rgb2dkl, ref_dkl)) {
+            return std::nullopt;
+        }
+        return score_images(options, test_dkl, ref_dkl);
     }
 
     SetupTiming setup;
@@ -1169,7 +1334,7 @@ std::optional<PairResult> run_videos(const Options &options) {
     if (!gpu) {
         return std::nullopt;
     }
-    VideoPipelines pipelines = make_video_pipelines(*test, display, *gpu, fps);
+    VideoPipelines pipelines = make_video_pipelines(*test, *ref, display, *gpu, fps);
     pipelines.resize_mode = static_cast<int>(resize_mode);
     if (options.heatmap) {
         pipelines.heatmap_type = static_cast<int>(*options.heatmap);
@@ -1195,9 +1360,6 @@ std::optional<PairResult> run_videos(const Options &options) {
     if (*gpu != nullptr) {
         halide_reuse_device_allocations(nullptr, true);
     }
-    info("Video: %dx%d, %g fps, %d-bit %s %s\n", test->width(), test->height(),
-         test->frames_per_second(), test->bit_depth(), chroma_name(test->chroma_subsampling()),
-         test->color_matrix() == ColorMatrix::Bt2020 ? "BT.2020" : "BT.709");
     if (resize_mode != cvvdp::ResizeMode::None) {
         info("Resized to the display's %dx%d\n", width, height);
     }
@@ -1443,18 +1605,19 @@ bool write_distogram(const std::string &path, const Options &options, const Pair
 // Compares options.test_path with options.ref_path and prints the JOD.
 // Returns the JOD, or nullopt on error (after printing why).
 std::optional<float> run_pair(const Options &options) {
-    const bool test_is_image = is_image_path(options.test_path);
-    if (test_is_image != is_image_path(options.ref_path)) {
-        std::fprintf(stderr, "error: '%s' and '%s' must both be images or both be videos\n",
-                     options.test_path.c_str(), options.ref_path.c_str());
-        return std::nullopt;
-    }
+    // Two single images: the image path. Anything else (videos, image
+    // sequences, in any mix): the video path, which says if a single image
+    // was paired with a video.
+    const bool test_is_image =
+        is_image_path(options.test_path) && !is_image_sequence_path(options.test_path);
+    const bool ref_is_image =
+        is_image_path(options.ref_path) && !is_image_sequence_path(options.ref_path);
     info("ColorVideoVDP %s, display %s: %s vs %s\n", options.version->version,
          options.display.c_str(), options.test_path.c_str(), options.ref_path.c_str());
 
     const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     const std::optional<PairResult> result =
-        test_is_image ? run_images(options) : run_videos(options);
+        test_is_image && ref_is_image ? run_images(options) : run_videos(options);
     if (!result) {
         return std::nullopt;
     }
@@ -1471,7 +1634,7 @@ std::optional<float> run_pair(const Options &options) {
         }
         info("Distogram data: %s\n", path->c_str());
     }
-    const float jod = test_is_image ? image_jod(result->q_per_frame.front(), *options.version)
+    const float jod = result->image ? image_jod(result->q_per_frame.front(), *options.version)
                                     : video_jod(result->q_per_frame, *options.version);
     if (g_quiet) {
         std::printf("%.4f\n", jod);  // the official's --quiet format

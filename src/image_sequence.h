@@ -1,0 +1,71 @@
+// ImageSequence: a video given as numbered image files, as the official
+// ColorVideoVDP takes them (video_source_image_frames): a file name with a
+// C-style frame number, e.g. "frames/test_%04d.png", and a frame rate
+// (--fps, required). Frames are numbered from 0 and read until the first
+// missing file. Each frame is an 8- or 16-bit RGB image (PNG, JPEG), loaded
+// when it's read and handed out as interleaved R'G'B'.
+//
+// Also the image helpers the single-image path shares.
+
+#pragma once
+
+#include "HalideBuffer.h"
+
+#include <optional>
+#include <string>
+
+#include "video_reader.h"  // FrameSource, VideoFrame
+
+// True if `path` names an image file (by extension: .png, .jpg, .jpeg).
+bool is_image_path(const std::string &path);
+
+// True if `path` is an image file name with a frame number pattern (%d,
+// %04d, ...): an image sequence.
+bool is_image_sequence_path(const std::string &path);
+
+// Loads an 8- or 16-bit RGB image. Returns nullopt (after printing why) if
+// it can't be loaded or isn't RGB.
+std::optional<Halide::Runtime::Buffer<void, 3>> load_rgb_image(const std::string &path);
+
+// An interleaved copy (RGBRGB...) of an image, as the RGB colour pipeline
+// takes it. (Halide's loader gives separate R, G and B planes.)
+Halide::Runtime::Buffer<void, 3> interleaved_copy(const Halide::Runtime::Buffer<void, 3> &image);
+
+class ImageSequence : public FrameSource {
+public:
+    // Opens the sequence `pattern` (see is_image_sequence_path) at `fps`
+    // frames per second: counts its frames and loads frame 0 (for the size
+    // and bit depth). Returns nullopt (after printing why) if there's no
+    // frame 0 or it can't be loaded.
+    static std::optional<ImageSequence> open(const std::string &pattern, double fps);
+
+    int width() const override { return width_; }
+    int height() const override { return height_; }
+    double frames_per_second() const override { return fps_; }
+    int bit_depth() const override { return bit_depth_; }
+    bool is_rgb() const override { return true; }
+    ChromaSubsampling chroma_subsampling() const override { return ChromaSubsampling::Yuv444; }
+    ColorMatrix color_matrix() const override { return ColorMatrix::Bt709; }
+    int frame_count() const { return frame_count_; }
+
+    Status next_frame(VideoFrame &frame) override;
+
+private:
+    ImageSequence() = default;
+
+    // The file name of frame `index`.
+    std::string file_name(int index) const;
+
+    std::string prefix_;  // the pattern before and after the frame number
+    std::string suffix_;
+    int digits_ = 0;      // the number's minimum width (%04d: 4; %d: 0)
+    char pad_ = '0';      // what it's padded with: %04d '0', %4d ' '
+    int frame_count_ = 0;
+    int next_ = 0;        // the next frame to read
+    int width_ = 0;
+    int height_ = 0;
+    double fps_ = 0.0;
+    int bit_depth_ = 8;
+    // Frame 0, loaded by open(), handed out by the first next_frame().
+    Halide::Runtime::Buffer<void, 3> first_;
+};

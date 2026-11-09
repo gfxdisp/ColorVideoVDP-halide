@@ -83,6 +83,9 @@ def main():
     parser.add_argument("--temp-padding", default=None, choices=["replicate", "symmetric"])
     parser.add_argument("--pix-per-deg", type=float, default=None)
     parser.add_argument("--fps", type=float, default=None)
+    # The official's --ffmpeg-cc: ffmpeg converts frames to RGB (rgb24/rgb48),
+    # the only way the official reads RGB videos.
+    parser.add_argument("--ffmpeg-cc", action="store_true")
     args = parser.parse_args()
 
     import torch
@@ -120,7 +123,7 @@ def main():
         source = pycvvdp.video_source_file(
             args.test, args.ref, display_photometry=args.display,
             full_screen_resize=args.full_screen_resize, resize_resolution=geometry.resolution,
-            frames=frames, fps=args.fps)
+            frames=frames, fps=args.fps, ffmpeg_cc=args.ffmpeg_cc)
     start = time.perf_counter()
     with torch.no_grad():
         jod, stats = metric.predict_video_source(source)

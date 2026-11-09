@@ -14,8 +14,8 @@
 #include <string>
 
 #include "HalideBuffer.h"
-#include "cvvdp_pad_u16.h"
-#include "cvvdp_pad_u8.h"
+#include "cvvdp_colour_yuv_u16.h"
+#include "cvvdp_colour_yuv_u8.h"
 #include "cvvdp_params.h"  // cvvdp::ResizeMode
 #include "display_model.h"
 #include "video_reader.h"
@@ -36,7 +36,12 @@ int main(int argc, char **argv) {
     if (!reader) {
         return 1;
     }
-    YuvFrame frame;
+    if (reader->is_rgb()) {
+        std::fprintf(stderr, "error: '%s' is an RGB video; dump_colour only checks Y'CbCr\n",
+                     video_path.c_str());
+        return 1;
+    }
+    VideoFrame frame;
     if (reader->next_frame(frame) != VideoReader::Status::Frame) {
         std::fprintf(stderr, "error: no frame decoded\n");
         return 1;
@@ -44,27 +49,23 @@ int main(int argc, char **argv) {
 
     Halide::Runtime::Buffer<float, 2> rgb2dkl = cvvdp::rgb2dkl_buffer(*display);
 
-    // Small 3-slot rings, written the way main does it: the output is a slice
-    // (one slot) of each ring. The same frame is used for test and reference,
-    // and only the test result is saved. The rings start as NaN so we can
-    // check that exactly the sliced slot was written.
+    // A small 3-slot ring, written the way main does it: the output is a slice
+    // (one slot) of the ring. The ring starts as NaN so we can check that
+    // exactly the sliced slot was written.
     const int slots = 3;
     const int write_ring_index = 1;
     Halide::Runtime::Buffer<float, 4> test_ring(reader->width(), reader->height(), 3, slots);
-    Halide::Runtime::Buffer<float, 4> ref_ring(reader->width(), reader->height(), 3, slots);
     test_ring.fill(std::numeric_limits<float>::quiet_NaN());
-    ref_ring.fill(std::numeric_limits<float>::quiet_NaN());
     Halide::Runtime::Buffer<float, 3> test_ring_write_slot = test_ring.sliced(3, write_ring_index);
-    Halide::Runtime::Buffer<float, 3> ref_ring_write_slot = ref_ring.sliced(3, write_ring_index);
     const bool chroma_subsampling_x = reader->chroma_subsampling() != ChromaSubsampling::Yuv444;
     const bool chroma_subsampling_y = reader->chroma_subsampling() == ChromaSubsampling::Yuv420;
     const bool bt2020 = reader->color_matrix() == ColorMatrix::Bt2020;
-    decltype(&cvvdp_pad_u8) pad = reader->bit_depth() > 8 ? cvvdp_pad_u16 : cvvdp_pad_u8;
-    const int err = pad(frame.y, frame.u, frame.v, frame.y, frame.u, frame.v, reader->bit_depth(),
-                        chroma_subsampling_x, chroma_subsampling_y, bt2020,
-                        static_cast<int>(cvvdp::ResizeMode::None), static_cast<int>(display->eotf),
-                        display->y_peak, display->y_black, display->y_refl, display->gamma,
-                        rgb2dkl, test_ring_write_slot, ref_ring_write_slot);
+    decltype(&cvvdp_colour_yuv_u8) colour =
+        reader->bit_depth() > 8 ? cvvdp_colour_yuv_u16 : cvvdp_colour_yuv_u8;
+    const int err = colour(frame.y, frame.u, frame.v, reader->bit_depth(), chroma_subsampling_x,
+                           chroma_subsampling_y, bt2020, static_cast<int>(cvvdp::ResizeMode::None),
+                           static_cast<int>(display->eotf), display->y_peak, display->y_black,
+                           display->y_refl, display->gamma, rgb2dkl, test_ring_write_slot);
     if (err != 0) {
         std::fprintf(stderr, "error: pipeline failed (%d)\n", err);
         return 1;
