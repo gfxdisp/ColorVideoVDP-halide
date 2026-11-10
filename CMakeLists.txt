@@ -85,6 +85,33 @@ endif ()
 # error.
 option(CVVDP_HEATMAP "Build the heatmap pipelines (--heatmap)" ON)
 
+# Autoscheduling (off by default; the windows-auto preset turns it on, in
+# build-auto/): the pipelines are scheduled by Halide's autoschedulers instead
+# of the hand-written schedules, to compare their speed. Each generator's
+# schedule() then only gives the typical input sizes (1920x1080).
+#   CPU pipelines: Adams2019, for 16 CPU threads, with beam size 1 (a greedy
+#     search: at each step it keeps only the best-looking choice). The
+#     default (32) took over an hour on cvvdp_frame alone without finishing.
+#   CUDA pipelines: Mullapudi2016, with its (experimental) GPU schedules
+#     on, for a GPU with 15 SMs (GTX 1070). Neither GPU autoscheduler works
+#     here in Halide 22.1.0: this one fails on every CUDA pipeline (an
+#     internal error, "iter != m.end()"), and Anderson2021 crashes on
+#     cvvdp_frame_cuda. So for now build-auto is built with CVVDP_CUDA=OFF.
+# Only the pipelines the benchmark uses are set up for it, so heatmaps and
+# Vulkan must be off.
+option(CVVDP_AUTOSCHEDULE "Schedule the pipelines with Halide's autoschedulers" OFF)
+set(cpu_autoschedule "")
+set(cuda_autoschedule "")
+if (CVVDP_AUTOSCHEDULE)
+  if (CVVDP_HEATMAP OR CVVDP_VULKAN)
+    message(FATAL_ERROR "CVVDP_AUTOSCHEDULE needs CVVDP_HEATMAP=OFF and CVVDP_VULKAN=OFF")
+  endif ()
+  set(cpu_autoschedule AUTOSCHEDULER Halide::Adams2019 PARAMS autoscheduler.parallelism=16
+      autoscheduler.beam_size=1)
+  set(cuda_autoschedule AUTOSCHEDULER Halide::Mullapudi2016 PARAMS autoscheduler.parallelism=15
+      autoscheduler.experimental_gpu_schedule=1)
+endif ()
+
 # One Halide runtime shared by all the pipelines, with whatever the
 # pipelines need: the profiler, each GPU API's device interface.
 set(runtime_target host)
@@ -111,12 +138,14 @@ foreach (format IN ITEMS yuv rgb)
   foreach (bits IN ITEMS u8 u16)
     add_halide_library(cvvdp_colour_${format}_${bits} FROM cvvdp_colour.generator
                        GENERATOR cvvdp_colour_${format}_${bits}
+                       ${cpu_autoschedule}
                        USE_RUNTIME cvvdp_runtime)
     list(APPEND cvvdp_pipelines cvvdp_colour_${format}_${bits})
     foreach (api IN LISTS gpu_apis)
       add_halide_library(cvvdp_colour_${format}_${api}_${bits} FROM cvvdp_colour.generator
                          GENERATOR cvvdp_colour_${format}_${bits}
                          FEATURES ${${api}_features}
+                         ${${api}_autoschedule}
                          USE_RUNTIME cvvdp_runtime)
       list(APPEND cvvdp_pipelines cvvdp_colour_${format}_${api}_${bits})
     endforeach ()
@@ -143,6 +172,7 @@ foreach (pipeline IN LISTS metric_pipelines)
   add_halide_library(cvvdp_${pipeline} FROM cvvdp_metric.generator
                      GENERATOR cvvdp_${pipeline}
                      ${features}
+                     ${cpu_autoschedule}
                      USE_RUNTIME cvvdp_runtime)
   list(APPEND cvvdp_pipelines cvvdp_${pipeline})
   if (pipeline MATCHES "^frame")
@@ -150,6 +180,7 @@ foreach (pipeline IN LISTS metric_pipelines)
       add_halide_library(cvvdp_${pipeline}_${api} FROM cvvdp_metric.generator
                          GENERATOR cvvdp_${pipeline}
                          FEATURES ${${api}_features} ${frame_features}
+                         ${${api}_autoschedule}
                          USE_RUNTIME cvvdp_runtime)
       list(APPEND cvvdp_pipelines cvvdp_${pipeline}_${api})
     endforeach ()

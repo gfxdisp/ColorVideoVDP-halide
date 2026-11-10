@@ -13,12 +13,29 @@
         "HalideHelpers_DIR": "$env{HALIDE_ROOT}/lib/cmake/HalideHelpers",
         "VCPKG_TARGET_TRIPLET": "x64-windows"
       }
+    },
+    {
+      "name": "windows-auto",
+      "displayName": "Windows, autoscheduled pipelines (build-auto)",
+      "inherits": "windows",
+      "binaryDir": "${sourceDir}/build-auto",
+      "cacheVariables": {
+        "HalideAutoschedulers_DIR": "$env{HALIDE_ROOT}/lib/cmake/HalideAutoschedulers",
+        "CVVDP_AUTOSCHEDULE": "ON",
+        "CVVDP_HEATMAP": "OFF",
+        "CVVDP_VULKAN": "OFF"
+      }
     }
   ],
   "buildPresets": [
     {
       "name": "release",
       "configurePreset": "windows",
+      "configuration": "Release"
+    },
+    {
+      "name": "release-auto",
+      "configurePreset": "windows-auto",
       "configuration": "Release"
     },
     {

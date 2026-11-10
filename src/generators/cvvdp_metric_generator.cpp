@@ -1097,6 +1097,36 @@ void schedule_frame_gpu(const FrameFuncs &f) {
     schedule_pooling_gpu(f.pooling);
 }
 
+// ---- Autoscheduling (CMake option CVVDP_AUTOSCHEDULE) ---------------------------------
+
+// With an autoscheduler (Adams2019 on the CPU, Anderson2021 on the GPU; see
+// CMakeLists.txt), schedule() skips the hand-written schedule and only tells
+// the autoscheduler how big the inputs and outputs usually are ("estimates");
+// it tunes the schedule for those sizes. They describe a 1920x1080 video at
+// 25 fps (a 9-frame ring: temporal_filter_length(25)) on standard_4k (8
+// bands). Scalars get a typical value; only band_count changes how much work
+// there is.
+constexpr int kEstimateWidth = 1920;
+constexpr int kEstimateHeight = 1080;
+constexpr int kEstimateRingSlots = 9;
+constexpr int kEstimateBands = 8;
+
+// The model inputs and band_q output every metric pipeline has. `G` is the
+// generator (CvvdpFrame or CvvdpImage); `channels` is 4 for video, 3 for images.
+template<typename G>
+void set_model_estimates(G &g, int channels) {
+    g.band_count.set_estimate(kEstimateBands);
+    g.csf_curves.set_estimates({{0, 32}, {0, 4}, {0, cvvdp::kMaxBands}});
+    g.lum_adapt_reference.set_estimate(false);
+    g.csf_extrapolate.set_estimate(false);
+    g.mask_p.set_estimate(2.0f);
+    g.mask_q.set_estimates({{0, 4}});
+    g.xcm_pow.set_estimates({{0, 4}, {0, 4}});
+    g.d_max_pow.set_estimate(500.0f);
+    g.baseband_weight.set_estimates({{0, 4}});
+    g.band_q.set_estimates({{0, channels}, {0, cvvdp::kMaxBands}});
+}
+
 // ---- cvvdp_frame: video frames ------------------------------------------------------
 
 class CvvdpFrame : public Generator<CvvdpFrame> {
@@ -1188,6 +1218,17 @@ public:
     }
 
     void schedule() {
+        if (using_autoscheduler()) {
+            test_ring.set_estimates({{0, kEstimateWidth}, {0, kEstimateHeight}, {0, 3},
+                                     {0, kEstimateRingSlots}});
+            ref_ring.set_estimates({{0, kEstimateWidth}, {0, kEstimateHeight}, {0, 3},
+                                    {0, kEstimateRingSlots}});
+            write_ring_index.set_estimate(0);
+            temporal_filters.set_estimates({{0, kEstimateRingSlots}, {0, 4}});
+            ch_trans_w.set_estimate(1.0f);
+            set_model_estimates(*this, 4);
+            return;
+        }
         FrameFuncs funcs{test_temporal, ref_temporal, test_pyr, ref_pyr, differences, pooling};
         if (get_target().has_gpu_feature()) {
             schedule_frame_gpu(funcs);
@@ -1355,6 +1396,12 @@ public:
     }
 
     void schedule() {
+        if (using_autoscheduler()) {
+            test.set_estimates({{0, kEstimateWidth}, {0, kEstimateHeight}, {0, 3}});
+            ref.set_estimates({{0, kEstimateWidth}, {0, kEstimateHeight}, {0, 3}});
+            set_model_estimates(*this, 3);
+            return;
+        }
         // CPU only for now; the same schedule as cvvdp_frame's CPU one,
         // without the temporal stage.
         const int vector_size = natural_vector_size<float>();

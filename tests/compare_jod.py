@@ -409,9 +409,9 @@ def main():
     parser.add_argument("--only", help="only run cases whose name matches this regex")
     parser.add_argument("--list", action="store_true", help="list the cases and exit")
     parser.add_argument("--work-dir", type=Path, default=REPO / "build" / "jod_cases")
-    parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"],
-                        help="where cvvdp_halide runs (default: auto, as the program: CUDA "
-                             "if there's a GPU, else CPU)")
+    parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "vulkan"],
+                        help="where cvvdp_halide runs (default: auto, as the program: CUDA, "
+                             "then Vulkan, if there's a GPU, else CPU)")
     parser.add_argument("--official-device", default="auto", choices=["auto", "cpu", "cuda"],
                         help="where the official code runs (default: auto)")
     parser.add_argument("--ffmpeg-dir", type=Path, default=DEFAULT_FFMPEG_DIR,

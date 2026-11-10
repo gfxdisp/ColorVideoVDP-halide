@@ -436,6 +436,29 @@ void schedule_colour(const VideoRgb &rgb, Func out, const Expr &eotf, const Expr
 // parameter). The full names Halide::GeneratorInput / GeneratorOutput are the
 // same thing.
 
+// ---- Autoscheduling (CMake option CVVDP_AUTOSCHEDULE) -------------------------------------
+
+// With an autoscheduler (see CMakeLists.txt), schedule() skips the
+// hand-written schedule and only tells the autoscheduler how big the inputs
+// and output usually are ("estimates"), as cvvdp_metric_generator.cpp does: a
+// 1920x1080 frame, not resized, on an sRGB display (standard_4k).
+constexpr int kEstimateWidth = 1920;
+constexpr int kEstimateHeight = 1080;
+
+// The display inputs and the output both colour pipelines have. `G` is the
+// generator (CvvdpColourYuv or CvvdpColourRgb).
+template<typename G>
+void set_display_estimates(G &g) {
+    g.resize_mode.set_estimate(static_cast<int>(cvvdp::ResizeMode::None));
+    g.eotf.set_estimate(static_cast<int>(cvvdp::Eotf::Srgb));
+    g.y_peak.set_estimate(200.0f);
+    g.y_black.set_estimate(0.2f);
+    g.y_refl.set_estimate(0.4f);
+    g.gamma.set_estimate(2.2f);
+    g.rgb2dkl.set_estimates({{0, 3}, {0, 3}});
+    g.dkl.set_estimates({{0, kEstimateWidth}, {0, kEstimateHeight}, {0, 3}});
+}
+
 // ---- cvvdp_colour_yuv: Y'CbCr video frames ------------------------------------------------
 
 template<typename T>
@@ -477,6 +500,18 @@ public:
     }
 
     void schedule() {
+        if (this->using_autoscheduler()) {
+            // 4:2:0 (U and V half size), BT.709; 8-bit, or 10-bit for u16.
+            y_plane.set_estimates({{0, kEstimateWidth}, {0, kEstimateHeight}});
+            u_plane.set_estimates({{0, kEstimateWidth / 2}, {0, kEstimateHeight / 2}});
+            v_plane.set_estimates({{0, kEstimateWidth / 2}, {0, kEstimateHeight / 2}});
+            bit_depth.set_estimate(sizeof(T) == 1 ? 8 : 10);
+            chroma_subsampling_x.set_estimate(true);
+            chroma_subsampling_y.set_estimate(true);
+            bt2020.set_estimate(false);
+            set_display_estimates(*this);
+            return;
+        }
         schedule_colour(frame_rgb, dkl, eotf, resize_mode, this->get_target(),
                         this->template natural_vector_size<float>());
     }
@@ -521,6 +556,11 @@ public:
         // The input's interleaved layout, so its reads are known to be dense.
         rgb.dim(0).set_stride(3);
         rgb.dim(2).set_stride(1).set_bounds(0, 3);
+        if (this->using_autoscheduler()) {
+            rgb.set_estimates({{0, kEstimateWidth}, {0, kEstimateHeight}, {0, 3}});
+            set_display_estimates(*this);
+            return;
+        }
         schedule_colour(frame_rgb, dkl, eotf, resize_mode, this->get_target(),
                         this->template natural_vector_size<float>());
     }
