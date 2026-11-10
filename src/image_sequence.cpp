@@ -14,9 +14,6 @@ namespace {
 // optional digits then d, e.g. %d, %4d, %04d.
 const std::regex kFrameNumber("%(\\d)*d");
 
-// The official checks at most this many frame numbers (range(0, 10000)).
-constexpr int kMaxFrames = 10000;
-
 template<typename T>
 Halide::Runtime::Buffer<T, 3> interleaved_copy_of(const Halide::Runtime::Buffer<void, 3> &image) {
     Halide::Runtime::Buffer<T, 3> out =
@@ -69,7 +66,8 @@ Halide::Runtime::Buffer<void, 3> interleaved_copy(const Halide::Runtime::Buffer<
     return out;
 }
 
-std::optional<ImageSequence> ImageSequence::open(const std::string &pattern, double fps) {
+std::optional<ImageSequence> ImageSequence::open(const std::string &pattern, double fps,
+                                                 const FrameRange &range) {
     std::smatch match;
     if (!std::regex_search(pattern, match, kFrameNumber)) {
         std::fprintf(stderr, "error: '%s' has no frame number (e.g. %%04d)\n", pattern.c_str());
@@ -84,20 +82,25 @@ std::optional<ImageSequence> ImageSequence::open(const std::string &pattern, dou
     sequence.digits_ = spec.size() > 2 ? std::stoi(spec.substr(1, spec.size() - 2)) : 0;
     sequence.pad_ = spec.size() > 2 && spec[1] == '0' ? '0' : ' ';
     sequence.fps_ = fps;
+    sequence.range_ = range;
 
-    // Count the frames: 0, 1, 2, ... until a file is missing.
-    while (sequence.frame_count_ < kMaxFrames &&
-           std::filesystem::exists(sequence.file_name(sequence.frame_count_))) {
+    // Count the frames: the range's numbers in order, until a file is missing.
+    // (long long: first + count * step can pass the int range for a big step.)
+    for (long long number = range.first; number <= range.last; number += range.step) {
+        if (!std::filesystem::exists(sequence.file_name(static_cast<int>(number)))) {
+            break;
+        }
         sequence.frame_count_++;
     }
     if (sequence.frame_count_ == 0) {
         std::fprintf(stderr, "error: no frames found for '%s' (its first frame would be '%s')\n",
-                     pattern.c_str(), sequence.file_name(0).c_str());
+                     pattern.c_str(), sequence.file_name(range.first).c_str());
         return std::nullopt;
     }
 
-    // Frame 0 gives the size and bit depth.
-    std::optional<Halide::Runtime::Buffer<void, 3>> first = load_rgb_image(sequence.file_name(0));
+    // The first frame gives the size and bit depth.
+    std::optional<Halide::Runtime::Buffer<void, 3>> first =
+        load_rgb_image(sequence.file_name(range.first));
     if (!first) {
         return std::nullopt;
     }
@@ -108,20 +111,20 @@ std::optional<ImageSequence> ImageSequence::open(const std::string &pattern, dou
     return sequence;
 }
 
-std::string ImageSequence::file_name(int index) const {
+std::string ImageSequence::file_name(int number) const {
     // As printf's %0<digits>d or %<digits>d.
-    std::string number = std::to_string(index);
-    if (static_cast<int>(number.size()) < digits_) {
-        number.insert(0, static_cast<size_t>(digits_) - number.size(), pad_);
+    std::string text = std::to_string(number);
+    if (static_cast<int>(text.size()) < digits_) {
+        text.insert(0, static_cast<size_t>(digits_) - text.size(), pad_);
     }
-    return prefix_ + number + suffix_;
+    return prefix_ + text + suffix_;
 }
 
 ImageSequence::Status ImageSequence::next_frame(VideoFrame &frame) {
     if (next_ >= frame_count_) {
         return Status::End;
     }
-    const std::string name = file_name(next_);
+    const std::string name = file_name(frame_number(next_));
     Halide::Runtime::Buffer<void, 3> image;
     if (next_ == 0) {
         image = first_;

@@ -160,6 +160,7 @@ endforeach ()
 # No Halide::Halide here: the app only needs the generated pipeline and its
 # runtime, not the large LLVM-based Halide.dll.
 add_executable(cvvdp_halide src/main.cpp src/video_reader.cpp src/image_sequence.cpp
+               src/wildcards.cpp
                src/video_writer.cpp src/display_model.cpp src/temporal.cpp src/bands.cpp
                src/csf.cpp src/masking.cpp)
 target_link_libraries(cvvdp_halide PRIVATE ${cvvdp_pipelines} cvvdp_runtime

@@ -86,6 +86,7 @@
 #include "temporal.h"
 #include "video_reader.h"
 #include "video_writer.h"
+#include "wildcards.h"
 
 namespace {
 
@@ -106,9 +107,10 @@ void info(const char *format, ...) {
 }
 
 struct Options {
-    // -t/--test, -r/--ref: one or more files each. Pair k is test k with
-    // reference k; if one list is shorter, its last file is used for the rest
-    // (so one reference can be compared with many tests), as the official.
+    // -t/--test, -r/--ref: one or more files each (names with a * are
+    // expanded: see wildcards.h). As the official, the two lists are the same
+    // length (pair k is test k with reference k), or one of them is a single
+    // file, which is then compared with every file of the other.
     std::vector<std::string> test_paths;
     std::vector<std::string> ref_paths;
     // The pair being compared (set for each pair before running it).
@@ -134,7 +136,9 @@ struct Options {
     std::optional<double> pix_per_deg;                    // --pix-per-deg
     std::optional<cvvdp::TemporalPadding> temp_padding;   // --temp-padding
     std::optional<double> fps;                            // --fps (videos)
-    int max_frames = -1;  // --frames: compare at most this many frames; -1: all
+    // --frames first:step:last: which frames of image sequences to compare
+    // (as the official, videos and single images ignore it). Unset: all.
+    std::optional<FrameRange> frames;
     // --temp-resample: compare videos with different frame rates at a common
     // rate, at most this (unset: the rates must match).
     std::optional<double> temp_resample_max_fps;
@@ -155,13 +159,17 @@ void print_usage() {
                  "Each pair is two images (.png, .jpg), or two videos: video files\n"
                  "(Y'CbCr or RGB) or image sequences, in any mix. An image sequence is\n"
                  "a file name with a frame number, e.g. frames/test_%%04d.png (frames\n"
-                 "0, 1, 2, ... until one is missing), and needs --fps. A one-frame\n"
+                 "0, 1, 2, ... until one is missing, or those --frames picks), and\n"
+                 "needs --fps. A one-frame\n"
                  "video is scored as an image, as the official does.\n"
                  "\n"
                  "Options:\n"
                  "  -t, --test FILE...   test images/videos\n"
-                 "  -r, --ref FILE...    references: pair k is test k with reference k;\n"
-                 "                   the shorter list's last file is used for the rest\n"
+                 "  -r, --ref FILE...    references: as many as tests (pair k is test k\n"
+                 "                   with reference k), or one for all tests, or several\n"
+                 "                   for one test. A name with a * is a wildcard pattern\n"
+                 "                   (* ? [...], e.g. \"videos/*.mp4\"): its files, in A-Z\n"
+                 "                   order\n"
                  "  --version V      model version:");
     for (const cvvdp::VersionParams &v : cvvdp::kVersions) {
         std::fprintf(stderr, " %s", v.version);
@@ -197,7 +205,10 @@ void print_usage() {
                  "                   temporal filters: replicate or symmetric (default:\n"
                  "                   the version's)\n"
                  "  --fps FPS        use this frame rate instead of the videos'\n"
-                 "  --frames N       compare only the first N frames\n"
+                 "  --frames RANGE   image sequences only: the frames to compare, as\n"
+                 "                   first:step:last, first:last or first: (e.g. 0:2:20 =\n"
+                 "                   frames 0, 2, 4 ... 20; a single number N = N:). Each\n"
+                 "                   part can be left out (first 0, step 1, last 10000)\n"
                  "  --temp-resample [MAX]  compare videos with different frame rates, at a\n"
                  "                   common rate of at most MAX fps (default 166), by\n"
                  "                   repeating frames\n"
@@ -257,6 +268,50 @@ bool parse_number(const std::string &text, double &value) {
     return end != nullptr && *end == '\0';
 }
 
+// --frames, as the official reads it: "first:step:last", "first:last" or
+// "first" (each part a whole number, or empty for its default: first 0,
+// step 1, last 10000; last is included). So "5" and "5:" both mean frame 5 to
+// the last. Returns nullopt if a part isn't a whole number, there are more
+// than three parts, or the step is 0. (The official silently uses the
+// default for a part that isn't a number, and fails on a step of 0.)
+std::optional<FrameRange> parse_frame_range(const std::string &text) {
+    std::vector<std::string> parts(1);
+    for (char ch : text) {
+        if (ch == ':') {
+            parts.emplace_back();
+        } else {
+            parts.back() += ch;
+        }
+    }
+    if (parts.size() > 3) {
+        return std::nullopt;
+    }
+    // The defaults: [first, step, last] or [first, last].
+    std::vector<int> values = parts.size() == 3 ? std::vector<int>{0, 1, 10000}
+                                                : std::vector<int>{0, 10000};
+    for (size_t k = 0; k < parts.size(); k++) {
+        const std::string &part = parts[k];
+        if (part.empty()) {
+            continue;
+        }
+        // Digits only (as Python's isnumeric(): no sign), at most 9 so it fits an int.
+        if (part.size() > 9 || !std::all_of(part.begin(), part.end(), [](char c) {
+                return std::isdigit(static_cast<unsigned char>(c)) != 0;
+            })) {
+            return std::nullopt;
+        }
+        values[k] = std::stoi(part);
+    }
+    FrameRange range;
+    range.first = values[0];
+    range.step = parts.size() == 3 ? values[1] : 1;
+    range.last = values.back();
+    if (range.step < 1) {
+        return std::nullopt;
+    }
+    return range;
+}
+
 const cvvdp::VersionParams *find_version(const std::string &name) {
     for (const cvvdp::VersionParams &v : cvvdp::kVersions) {
         if (name == v.version) {
@@ -271,6 +326,7 @@ const cvvdp::VersionParams *find_version(const std::string &name) {
 std::optional<Options> parse_args(const std::vector<std::string> &args) {
     Options options;
     g_quiet = false;  // (each interactive line sets its own)
+    bool frames_single_number = false;  // --frames N (no colon): see the note below
     const int count = static_cast<int>(args.size());
     for (int i = 0; i < count; i++) {
         const std::string &arg = args[i];
@@ -336,7 +392,7 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
         }
         const std::string value = args[++i];
         double number = 0.0;
-        if (arg == "--pix-per-deg" || arg == "--fps" || arg == "--frames") {
+        if (arg == "--pix-per-deg" || arg == "--fps") {
             if (!parse_number(value, number) || number <= 0.0) {
                 std::fprintf(stderr, "error: %s needs a positive number, not '%s'\n\n", arg.c_str(),
                              value.c_str());
@@ -359,7 +415,15 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
         } else if (arg == "--fps") {
             options.fps = number;
         } else if (arg == "--frames") {
-            options.max_frames = static_cast<int>(number);
+            options.frames = parse_frame_range(value);
+            if (!options.frames) {
+                std::fprintf(stderr, "error: --frames needs first:step:last, first:last or "
+                             "first: with whole numbers (0 or more; a part can be left out), "
+                             "and a step of 1 or more, not '%s'\n\n", value.c_str());
+                print_usage();
+                return std::nullopt;
+            }
+            frames_single_number = value.find(':') == std::string::npos;
         } else if (arg == "--result") {
             options.result_path = value;
         } else if (arg == "--temp-padding") {
@@ -429,6 +493,13 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
             return std::nullopt;
         }
     }
+    // After the loop, so a -q anywhere on the line hides it. (Not for 0,
+    // which is every frame either way.)
+    if (frames_single_number && options.frames->first > 0) {
+        info("note: --frames %d means frame %d to the last, not the first %d frames (use 0:%d "
+             "for those)\n", options.frames->first, options.frames->first, options.frames->first,
+             options.frames->first - 1);
+    }
     // -d ? and -i need nothing else (main handles them).
     if (options.list_displays || options.interactive) {
         return options;
@@ -436,6 +507,25 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
     if (options.test_paths.empty() || options.ref_paths.empty()) {
         std::fprintf(stderr, "error: --test and --ref are both required\n\n");
         print_usage();
+        return std::nullopt;
+    }
+    // Wildcards, then the official's checks on the lists (and its messages).
+    options.test_paths = expand_wildcards(options.test_paths);
+    options.ref_paths = expand_wildcards(options.ref_paths);
+    if (options.test_paths.empty()) {
+        std::fprintf(stderr, "error: No test images/videos found.\n");
+        return std::nullopt;
+    }
+    if (options.ref_paths.empty()) {
+        std::fprintf(stderr, "error: No reference images/videos found.\n");
+        return std::nullopt;
+    }
+    const size_t test_count = options.test_paths.size();
+    const size_t ref_count = options.ref_paths.size();
+    if (test_count != ref_count && test_count != 1 && ref_count != 1) {
+        std::fprintf(stderr, "error: Pass the same number of reference and test sources, or a "
+                     "single reference (to be used with all test sources), or a single test (to "
+                     "be used with all reference sources).\n");
         return std::nullopt;
     }
     const std::optional<cvvdp::DisplayParams> display = cvvdp::display_params(options.display);
@@ -710,6 +800,9 @@ std::optional<PairResult> run_images(const Options &options) {
                      "doesn't support it for images either)\n");
         return std::nullopt;
     }
+    if (options.frames) {
+        std::fprintf(stderr, "warning: --frames only works with image sequences\n");
+    }
     std::optional<Halide::Runtime::Buffer<void, 3>> test = load_rgb_image(options.test_path);
     std::optional<Halide::Runtime::Buffer<void, 3>> ref = load_rgb_image(options.ref_path);
     if (!test || !ref) {
@@ -819,22 +912,18 @@ enum class PairStatus { Frame, End, Error };
 //     choice: the frame showing at the middle of output frame i). Frames are
 //     repeated (shared, not copied) when R > f.
 // Ends when either video ends (the shorter one decides the length, as in the
-// official; without resampling it warns if the other still has frames), or
-// after max_frames pairs (--frames; -1: no limit).
+// official; without resampling it warns if the other still has frames).
+// (--frames is applied by the image sequences themselves.)
 class PairSource {
 public:
     // test_fps, ref_fps: the videos' rates (--fps replaces both).
     PairSource(FrameSource &test, FrameSource &ref, double test_fps, double ref_fps,
-               std::optional<double> resample_fps, int max_frames)
+               std::optional<double> resample_fps)
         : test_{&test, test_fps},
           ref_{&ref, ref_fps},
-          resample_fps_(resample_fps),
-          max_frames_(max_frames) {}
+          resample_fps_(resample_fps) {}
 
     PairStatus next(FramePair &pair) {
-        if (max_frames_ >= 0 && produced_ >= max_frames_) {
-            return PairStatus::End;
-        }
         PairStatus status = resample_fps_ ? next_resampled(pair) : next_in_step(pair);
         if (status == PairStatus::Frame) {
             produced_++;
@@ -896,7 +985,6 @@ private:
 
     Stream test_, ref_;
     std::optional<double> resample_fps_;
-    int max_frames_;
     int produced_ = 0;
 };
 
@@ -1239,7 +1327,8 @@ std::unique_ptr<FrameSource> open_source(const std::string &path, const Options 
                          "rate sets the temporal filters)\n", path.c_str());
             return nullptr;
         }
-        std::optional<ImageSequence> sequence = ImageSequence::open(path, *options.fps);
+        std::optional<ImageSequence> sequence =
+            ImageSequence::open(path, *options.fps, options.frames.value_or(FrameRange()));
         if (!sequence) {
             return nullptr;
         }
@@ -1279,6 +1368,21 @@ std::string describe_source(const FrameSource &source) {
 // any mix of videos (Y'CbCr or R'G'B') and image sequences, of the same size.
 std::optional<PairResult> run_videos(const Options &options) {
     const bool resample = options.temp_resample_max_fps.has_value();
+    // --frames picks frames from image sequences only (open_source); say so
+    // when one or both sides are video files.
+    if (options.frames) {
+        const bool test_sequence = is_image_sequence_path(options.test_path);
+        const bool ref_sequence = is_image_sequence_path(options.ref_path);
+        if (!test_sequence && !ref_sequence) {
+            std::fprintf(stderr, "warning: --frames only works with image sequences; comparing "
+                         "every frame\n");
+        } else if (test_sequence != ref_sequence) {
+            std::fprintf(stderr, "warning: --frames only picks the frames of the image sequence "
+                         "(the %s); the %s video's frames are all used, in order\n",
+                         test_sequence ? "test" : "reference",
+                         test_sequence ? "reference" : "test");
+        }
+    }
     std::unique_ptr<FrameSource> test = open_source(options.test_path, options);
     std::unique_ptr<FrameSource> ref = open_source(options.ref_path, options);
     // (--fps replaces both rates, so they needn't match then.)
@@ -1317,7 +1421,7 @@ std::optional<PairResult> run_videos(const Options &options) {
     const int fl = cvvdp::temporal_filter_length(fps);
     const cvvdp::TemporalPadding padding =
         options.temp_padding ? *options.temp_padding : options.version->temporal_padding;
-    PairSource source(*test, *ref, test_fps, ref_fps, resample_fps, options.max_frames);
+    PairSource source(*test, *ref, test_fps, ref_fps, resample_fps);
 
     // Decode the first min(fl, N) frames ahead. Symmetric padding needs
     // frames 1..fl-1 before frame 0 can be scored, and decoding ahead also

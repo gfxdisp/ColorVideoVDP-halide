@@ -43,8 +43,9 @@ The cases:
   Command-line cases (cli-*): the official run_cvvdp.py options our program
   copies, each given to both programs, both versions: --full-screen-resize
   (4 filters, up- and downscaling), --temp-resample (30 vs 60 fps,
-  test_media/command_line/temp_resample), --frames, --temp-padding,
-  --pix-per-deg, --fps; some of them again through interactive mode (-i, all
+  test_media/command_line/temp_resample), --temp-padding, --pix-per-deg,
+  --fps, --frames (a first:step:last range on the PNG sequences in
+  videos/sequences/); some of them again through interactive mode (-i, all
   in one process); and several -t/-r at once with --result and --quiet
   (checked against the official result for each pair).
   Edge cases (edge-*): test_media/edge_cases/: a 1-frame video, a 4-frame one
@@ -150,7 +151,6 @@ CLI_CASES = [
     *[(f"resize-{f}-down", "sdr_3840x2160_30fps", ["--full-screen-resize", f], "standard_fhd")
       for f in ["nearest", "bilinear", "bicubic", "area"]],    # 3840x2160 -> 1920x1080
     ("temp_resample", "command_line/temp_resample", ["--temp-resample"], "standard_fhd"),  # 30 vs 60 fps
-    ("frames-10", "sdr_720x1280_30fps", ["--frames", "10"], "standard_fhd"),
     ("temp_padding-replicate", "sdr_720x1280_30fps", ["--temp-padding", "replicate"], "standard_fhd"),
     ("temp_padding-symmetric", "sdr_720x1280_30fps", ["--temp-padding", "symmetric"], "standard_fhd"),
     ("pix_per_deg-45", "sdr_720x1280_30fps", ["--pix-per-deg", "45"], "standard_fhd"),
@@ -158,7 +158,14 @@ CLI_CASES = [
 ]
 # These CLI cases are also run through interactive mode (-i), all in one
 # process, one line each; they must give the official JODs too.
-INTERACTIVE_CASES = ["frames-10", "pix_per_deg-45", "temp_padding-replicate", "fps-60"]
+INTERACTIVE_CASES = ["pix_per_deg-45", "temp_padding-replicate", "fps-60"]
+# --frames: a range of an image sequence (the official only applies it to
+# sequences): videos/sequences/ holds 10 frames (0-9) of the ferris clips;
+# 2:2:8 compares frames 2, 4, 6 and 8. Also run through interactive mode.
+SEQUENCE_DIR = REPO / "videos" / "sequences"
+SEQUENCE_TEST = "nearest-bicubic_%04d.png"
+SEQUENCE_REF = "ref_%04d.png"
+SEQUENCE_CASE = ("frames-2_2_8", ["--frames", "2:2:8", "--fps", "25"], "standard_fhd")
 # Several -t/-r at once with --result and --quiet: these tests against one
 # reference (the small 25 fps ferris clips), in videos/.
 MULTI_PAIR_TESTS = ["ferris-nearest-bicubic.mp4", "ferris-ref.mp4"]
@@ -205,6 +212,15 @@ def cli_cases():
                 cases.append(media_case(f"cli-interactive-{name}-{display}-v{version}", folder,
                                         version, display, args=options, interactive=True,
                                         official_name=f"cli-{name}-{display}-v{version}"))
+        name, options, display = SEQUENCE_CASE
+        sequence = {"test": SEQUENCE_DIR / SEQUENCE_TEST, "ref": SEQUENCE_DIR / SEQUENCE_REF,
+                    # The frame files (the patterns themselves aren't files).
+                    "files": sorted(SEQUENCE_DIR.glob("*.png")),
+                    "version": version, "display": display, "args": options}
+        plain_name = f"cli-sequence-{name}-{display}-v{version}"
+        cases.append({"name": plain_name, **sequence})
+        cases.append({"name": f"cli-interactive-sequence-{name}-{display}-v{version}",
+                      **sequence, "interactive": True, "official_name": plain_name})
         cases.append({
             "name": f"cli-multi_pair-{MULTI_PAIR_DISPLAY}-v{version}", "multi": True,
             "tests": [REPO / "videos" / t for t in MULTI_PAIR_TESTS],
@@ -254,7 +270,9 @@ def is_image(path):
 
 
 def case_files(case):
-    """Every file the case reads."""
+    """Every file the case reads ("files" for an image sequence case)."""
+    if "files" in case:
+        return list(case["files"])
     return list(case.get("tests", [case["test"]])) + [case["ref"]]
 
 

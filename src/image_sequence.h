@@ -1,8 +1,8 @@
 // ImageSequence: a video given as numbered image files, as the official
 // ColorVideoVDP takes them (video_source_image_frames): a file name with a
 // C-style frame number, e.g. "frames/test_%04d.png", and a frame rate
-// (--fps, required). Frames are numbered from 0 and read until the first
-// missing file. Each frame is an 8- or 16-bit RGB image (PNG, JPEG), loaded
+// (--fps, required). Frames are read from 0, or the frames --frames picks
+// (see FrameRange), until the first missing file. Each frame is an 8- or 16-bit RGB image (PNG, JPEG), loaded
 // when it's read and handed out as interleaved R'G'B'.
 //
 // Also the image helpers the single-image path shares.
@@ -31,13 +31,24 @@ std::optional<Halide::Runtime::Buffer<void, 3>> load_rgb_image(const std::string
 // takes it. (Halide's loader gives separate R, G and B planes.)
 Halide::Runtime::Buffer<void, 3> interleaved_copy(const Halide::Runtime::Buffer<void, 3> &image);
 
+// Which frames of a sequence to read (--frames first:step:last, as the
+// official): first, first + step, first + 2 * step, ... up to last
+// (included), stopping at the first missing file. The default is the
+// official's when --frames isn't given: 0, 1, 2, ... 9999.
+struct FrameRange {
+    int first = 0;
+    int step = 1;
+    int last = 9999;
+};
+
 class ImageSequence : public FrameSource {
 public:
     // Opens the sequence `pattern` (see is_image_sequence_path) at `fps`
-    // frames per second: counts its frames and loads frame 0 (for the size
-    // and bit depth). Returns nullopt (after printing why) if there's no
-    // frame 0 or it can't be loaded.
-    static std::optional<ImageSequence> open(const std::string &pattern, double fps);
+    // frames per second: counts its frames in `range` and loads the first
+    // (for the size and bit depth). Returns nullopt (after printing why) if
+    // the range's first frame is missing or can't be loaded.
+    static std::optional<ImageSequence> open(const std::string &pattern, double fps,
+                                             const FrameRange &range);
 
     int width() const override { return width_; }
     int height() const override { return height_; }
@@ -53,19 +64,22 @@ public:
 private:
     ImageSequence() = default;
 
-    // The file name of frame `index`.
-    std::string file_name(int index) const;
+    // The file name of frame number `number` (the number in the file name).
+    std::string file_name(int number) const;
+    // The frame number of the sequence's frame `index` (0 = the range's first).
+    int frame_number(int index) const { return range_.first + index * range_.step; }
 
     std::string prefix_;  // the pattern before and after the frame number
     std::string suffix_;
     int digits_ = 0;      // the number's minimum width (%04d: 4; %d: 0)
     char pad_ = '0';      // what it's padded with: %04d '0', %4d ' '
+    FrameRange range_;
     int frame_count_ = 0;
-    int next_ = 0;        // the next frame to read
+    int next_ = 0;        // the index of the next frame to read
     int width_ = 0;
     int height_ = 0;
     double fps_ = 0.0;
     int bit_depth_ = 8;
-    // Frame 0, loaded by open(), handed out by the first next_frame().
+    // The first frame, loaded by open(), handed out by the first next_frame().
     Halide::Runtime::Buffer<void, 3> first_;
 };

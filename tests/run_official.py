@@ -75,7 +75,8 @@ def main():
     parser.add_argument("--full-screen-resize", "-f", default=None,
                         choices=["bilinear", "bicubic", "nearest", "area"])
     parser.add_argument("--temp-resample", type=float, nargs="?", const=0, default=-1)
-    parser.add_argument("--frames", type=int, default=-1)
+    # first:step:last, first:last or first: (image sequences only).
+    parser.add_argument("--frames", type=str, default=None)
     # The official --count-frames: count a video's frames by decoding it,
     # rather than floor(duration * fps) from the file's tags, which drops the
     # last frame of short .mkv files (and leaves a 1-frame one empty).
@@ -110,8 +111,22 @@ def main():
     if args.temp_padding is not None:
         metric_args["temp_padding"] = args.temp_padding
     metric = pycvvdp.cvvdp(**metric_args)
-    # As run_cvvdp.py: -2 asks the reader to count the frames.
-    frames = -2 if args.count_frames else args.frames
+    # As run_cvvdp.py: -2 asks the reader to count the frames (and -n, the
+    # frame count, isn't used here, so -1: all frames).
+    frames = -2 if args.count_frames else -1
+    # As run_cvvdp.py: --frames is a Matlab-style range, given to the image
+    # sequence reader (video_source_image_frames) only.
+    frame_range = None
+    if args.frames is not None:
+        ss = args.frames.split(':')
+        sn = [0, 1, 10000] if len(ss) == 3 else [0, 10000]
+        for kk in range(len(ss)):
+            if ss[kk].isnumeric():
+                sn[kk] = int(ss[kk])
+        if len(ss) == 3:
+            frame_range = range(sn[0], sn[2] + 1, sn[1])
+        else:
+            frame_range = range(sn[0], sn[1] + 1)
     if args.temp_resample >= 0:
         if args.temp_resample > 0:
             pycvvdp.video_source_temp_resample_file.max_fps = args.temp_resample
@@ -123,7 +138,7 @@ def main():
         source = pycvvdp.video_source_file(
             args.test, args.ref, display_photometry=args.display,
             full_screen_resize=args.full_screen_resize, resize_resolution=geometry.resolution,
-            frames=frames, fps=args.fps, ffmpeg_cc=args.ffmpeg_cc)
+            frames=frames, fps=args.fps, frame_range=frame_range, ffmpeg_cc=args.ffmpeg_cc)
     start = time.perf_counter()
     with torch.no_grad():
         jod, stats = metric.predict_video_source(source)

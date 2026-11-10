@@ -165,7 +165,7 @@ Other useful options:
 |--------|--------------|
 | `-q`, `--quiet` | Print only each pair's JOD. |
 | `-g`, `--distogram` | Save each frame's quality per band and channel as JSON. |
-| `--frames N` | Compare only the first N frames. |
+| `--frames first:step:last` | Image sequences only: compare these frames, e.g. `0:2:20` for frames 0, 2, 4 … 20, or `5:` for frame 5 onwards. |
 | `--fps FPS` | Use this frame rate instead of the videos' own. |
 | `--temp-resample [MAX]` | Compare videos that have different frame rates. |
 | `-f`, `--full-screen-resize F` | Scale both videos to the display's resolution (`bilinear`, `bicubic`, `nearest` or `area`). |
