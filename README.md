@@ -31,7 +31,7 @@ run. Only the metric is timed: both programs start from decoded YUV frames in me
 - **CMake 3.28 or newer.** The one installed with Visual Studio works, and so does the one vcpkg
   downloads.
 - **vcpkg**, for FFmpeg, libpng and libjpeg-turbo.
-- **Halide 21.0.0.**
+- **Halide 22.1.0** (or a newer 22.x).
 - **Python 3.12**, only for installing Halide with pip.
 - For the GPU version, an **NVIDIA GPU** of compute capability 6.1 or newer (GTX 10-series or
   later) and its driver. The CUDA toolkit is *not* needed: Halide generates the GPU code itself.
@@ -55,15 +55,15 @@ FFmpeg is used to read videos, and OpenH264 to write video heatmaps. Building FF
 > but that copy can't be used here: it only installs libraries for projects with a `vcpkg.json`
 > file, and the `vcpkg install` command above fails with it. Use a separate clone, as above.
 
-### 3. Install Halide 21
+### 3. Install Halide 22
 
 Install the Halide pip package into a folder of its own:
 
 ```bat
-py -3.12 -m pip install --target C:\libs\halide-21 halide==21.0.0
+py -3.12 -m pip install --target C:\libs\halide-22 halide==22.1.0
 ```
 
-This puts Halide (including its CMake files) in `C:\libs\halide-21\halide`.
+This puts Halide (including its CMake files) in `C:\libs\halide-22\halide`.
 
 ### 4. Tell CMake where they are
 
@@ -72,13 +72,13 @@ The CMake preset reads two environment variables:
 | Variable           | Points to                                      |
 |--------------------|------------------------------------------------|
 | `CVVDP_VCPKG_ROOT` | the vcpkg folder from step 2 (e.g. `C:\libs\vcpkg`) |
-| `HALIDE_ROOT`      | the Halide folder that contains `lib\cmake\Halide` (e.g. `C:\libs\halide-21\halide`) |
+| `HALIDE_ROOT`      | the Halide folder that contains `lib\cmake\Halide` (e.g. `C:\libs\halide-22\halide`) |
 
 Set them once with `setx`, then open a new command prompt so they take effect:
 
 ```bat
 setx CVVDP_VCPKG_ROOT C:\libs\vcpkg
-setx HALIDE_ROOT C:\libs\halide-21\halide
+setx HALIDE_ROOT C:\libs\halide-22\halide
 ```
 
 (The usual name, `VCPKG_ROOT`, isn't used because the Visual Studio command prompt sets it to
@@ -109,7 +109,8 @@ Pass these to the configure step, e.g. `cmake --preset windows -DCVVDP_CUDA=OFF`
 | Option               | Default | What it does |
 |----------------------|---------|--------------|
 | `CVVDP_CUDA`         | `ON`    | Also build the CUDA versions of the video pipelines. `OFF` gives a CPU-only program and a much shorter build. |
-| `CVVDP_CUDA_HEATMAP` | `ON`    | Also build the CUDA version of the video heatmap pipeline, the slowest to build (over an hour each). When it's `OFF`, videos with `--heatmap` run on the CPU. |
+| `CVVDP_VULKAN`       | `OFF`   | Also build Vulkan versions of the video pipelines (experimental), for any GPU with a Vulkan 1.3 driver, e.g. AMD or Intel. Run them with `--device vulkan`; `auto` tries CUDA first. |
+| `CVVDP_HEATMAP`      | `ON`    | Build the heatmap pipelines, for `--heatmap` (on the CPU and every GPU API that's on). `OFF` gives a shorter build, and `--heatmap` is then an error. |
 | `CVVDP_PROFILE`      | `OFF`   | Build the video pipelines with Halide's profiler, which prints where the time goes when the program exits. |
 
 ### Troubleshooting

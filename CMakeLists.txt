@@ -5,7 +5,11 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
-find_package(Halide 21 REQUIRED)
+# Halide 22 or newer: Halide 21's Vulkan backend passes bool kernel arguments
+# (including comparisons it hoists out of kernels) in an invalid layout, so
+# Vulkan pipelines read wrong values and give wrong JODs (Halide issue #9471,
+# fixed by PR #9547 in Halide 22). tests/vulkan_check part F checks for it.
+find_package(Halide 22 REQUIRED)
 # PNG/JPEG must be found before Halide::ImageIO is used: that target only
 # enables formats whose CMake targets exist.
 find_package(PNG REQUIRED)
@@ -53,48 +57,55 @@ endforeach ()
 # program exits. Off by default: it slows the pipeline down a little.
 option(CVVDP_PROFILE "Build the frame pipelines with Halide's profiler" OFF)
 
-# GPU: with CVVDP_CUDA (on by default), the video pipelines (the colour
-# pipelines and cvvdp_frame) are also built for CUDA, as cvvdp_colour_*_cuda_*
-# and cvvdp_frame_cuda, and main picks CPU or GPU when it runs (--device).
-# Halide generates the GPU code itself, so building needs no CUDA toolkit;
-# running on the GPU needs only the NVIDIA driver. Compute capability 6.1 is
-# Pascal (GTX 10xx); newer GPUs run it too. Turn it off to halve the build.
+# GPUs: the video pipelines (the colour pipelines and cvvdp_frame, and with
+# CVVDP_HEATMAP cvvdp_frame_heatmap) are also built for each GPU API that's
+# on, as cvvdp_colour_*_<api>_* and cvvdp_frame_<api>, and main picks CPU or
+# GPU when it runs (--device). Halide generates the GPU code itself, so
+# building needs no CUDA toolkit or Vulkan SDK; running needs only the GPU
+# driver.
+#   CVVDP_CUDA (on by default): NVIDIA GPUs. Compute capability 6.1 is
+#     Pascal (GTX 10xx); newer GPUs run it too.
+#   CVVDP_VULKAN (off by default; experimental): any GPU with a Vulkan 1.3
+#     driver (NVIDIA, AMD, Intel), with 8- and 16-bit storage (for the
+#     input samples).
 option(CVVDP_CUDA "Also build CUDA versions of the video pipelines" ON)
+option(CVVDP_VULKAN "Also build Vulkan versions of the video pipelines (experimental)" OFF)
 set(cuda_features cuda cuda_capability_61)
-# The CUDA version of the video heatmap pipeline (cvvdp_frame_heatmap_cuda)
-# takes much the longest to build (over an hour). Off: it isn't built,
-# and videos with --heatmap run on the CPU. Only matters with CVVDP_CUDA.
-option(CVVDP_CUDA_HEATMAP "Also build the CUDA version of the video heatmap pipeline" ON)
-# Heatmaps (--heatmap): with CVVDP_HEATMAP off, none of the heatmap pipelines
-# are built (cvvdp_frame_heatmap, cvvdp_image_heatmap, cvvdp_frame_heatmap_cuda),
-# for quicker builds, and --heatmap gives an error. CVVDP_CUDA_HEATMAP then
-# doesn't matter.
-option(CVVDP_HEATMAP "Build the heatmap pipelines (--heatmap)" ON)
-if (NOT CVVDP_HEATMAP)
-  set(CVVDP_CUDA_HEATMAP OFF)
+set(vulkan_features vulkan vk_int8 vk_int16 vk_v13)
+set(gpu_apis "")
+if (CVVDP_CUDA)
+  list(APPEND gpu_apis cuda)
 endif ()
+if (CVVDP_VULKAN)
+  list(APPEND gpu_apis vulkan)
+endif ()
+# Heatmaps (--heatmap): with CVVDP_HEATMAP off, none of the heatmap pipelines
+# are built (cvvdp_frame_heatmap, cvvdp_image_heatmap, and each GPU's
+# cvvdp_frame_heatmap_<api>), for quicker builds, and --heatmap gives an
+# error.
+option(CVVDP_HEATMAP "Build the heatmap pipelines (--heatmap)" ON)
 
 # One Halide runtime shared by all the pipelines, with whatever the
-# pipelines need: the profiler, the CUDA device interface.
+# pipelines need: the profiler, each GPU API's device interface.
 set(runtime_target host)
 set(frame_features "")
 if (CVVDP_PROFILE)
   string(APPEND runtime_target "-profile")
   list(APPEND frame_features profile)
 endif ()
-if (CVVDP_CUDA)
-  foreach (feature IN LISTS cuda_features)
+foreach (api IN LISTS gpu_apis)
+  foreach (feature IN LISTS ${api}_features)
     string(APPEND runtime_target "-${feature}")
   endforeach ()
-endif ()
+endforeach ()
 add_halide_runtime(cvvdp_runtime TARGETS ${runtime_target})
 
 # The colour pipelines (stages 1-3, one video or image per call):
 # cvvdp_colour_yuv_* (Y'CbCr video frames) and cvvdp_colour_rgb_* (images,
-# R'G'B' video frames), each for 8-bit (_u8) and 16-bit (_u16) samples; with
-# CVVDP_CUDA, also cvvdp_colour_yuv_cuda_* and cvvdp_colour_rgb_cuda_* (images
-# use the CPU ones). Each generator's schedule() picks the GPU schedule when
-# the target has a GPU.
+# R'G'B' video frames), each for 8-bit (_u8) and 16-bit (_u16) samples; and
+# for each GPU API, cvvdp_colour_yuv_<api>_* and cvvdp_colour_rgb_<api>_*
+# (images use the CPU ones). Each generator's schedule() picks the GPU
+# schedule when the target has a GPU.
 set(cvvdp_pipelines "")
 foreach (format IN ITEMS yuv rgb)
   foreach (bits IN ITEMS u8 u16)
@@ -102,21 +113,21 @@ foreach (format IN ITEMS yuv rgb)
                        GENERATOR cvvdp_colour_${format}_${bits}
                        USE_RUNTIME cvvdp_runtime)
     list(APPEND cvvdp_pipelines cvvdp_colour_${format}_${bits})
-    if (CVVDP_CUDA)
-      add_halide_library(cvvdp_colour_${format}_cuda_${bits} FROM cvvdp_colour.generator
+    foreach (api IN LISTS gpu_apis)
+      add_halide_library(cvvdp_colour_${format}_${api}_${bits} FROM cvvdp_colour.generator
                          GENERATOR cvvdp_colour_${format}_${bits}
-                         FEATURES ${cuda_features}
+                         FEATURES ${${api}_features}
                          USE_RUNTIME cvvdp_runtime)
-      list(APPEND cvvdp_pipelines cvvdp_colour_${format}_cuda_${bits})
-    endif ()
+      list(APPEND cvvdp_pipelines cvvdp_colour_${format}_${api}_${bits})
+    endforeach ()
   endforeach ()
 endforeach ()
 
 # The metric pipelines (stages 4-10, from A, RG, YV; all float, so one version
 # each): cvvdp_frame (video frames), cvvdp_frame_heatmap (video frames, with a
-# heatmap), cvvdp_image and cvvdp_image_heatmap (images); with CVVDP_CUDA,
-# also cvvdp_frame_cuda and cvvdp_frame_heatmap_cuda (the image pipelines are
-# CPU only).
+# heatmap), cvvdp_image and cvvdp_image_heatmap (images); and for each GPU
+# API, cvvdp_frame_<api> and cvvdp_frame_heatmap_<api> (the image pipelines
+# are CPU only).
 set(metric_pipelines frame image)
 if (CVVDP_HEATMAP)
   list(APPEND metric_pipelines frame_heatmap image_heatmap)
@@ -134,13 +145,14 @@ foreach (pipeline IN LISTS metric_pipelines)
                      ${features}
                      USE_RUNTIME cvvdp_runtime)
   list(APPEND cvvdp_pipelines cvvdp_${pipeline})
-  if (CVVDP_CUDA AND pipeline MATCHES "^frame" AND
-      (CVVDP_CUDA_HEATMAP OR NOT pipeline STREQUAL "frame_heatmap"))
-    add_halide_library(cvvdp_${pipeline}_cuda FROM cvvdp_metric.generator
-                       GENERATOR cvvdp_${pipeline}
-                       FEATURES ${cuda_features} ${frame_features}
-                       USE_RUNTIME cvvdp_runtime)
-    list(APPEND cvvdp_pipelines cvvdp_${pipeline}_cuda)
+  if (pipeline MATCHES "^frame")
+    foreach (api IN LISTS gpu_apis)
+      add_halide_library(cvvdp_${pipeline}_${api} FROM cvvdp_metric.generator
+                         GENERATOR cvvdp_${pipeline}
+                         FEATURES ${${api}_features} ${frame_features}
+                         USE_RUNTIME cvvdp_runtime)
+      list(APPEND cvvdp_pipelines cvvdp_${pipeline}_${api})
+    endforeach ()
   endif ()
 endforeach ()
 
@@ -160,9 +172,9 @@ if (CVVDP_HEATMAP)
 endif ()
 if (CVVDP_CUDA)
   target_compile_definitions(cvvdp_halide PRIVATE CVVDP_CUDA)  # main offers --device cuda
-  if (CVVDP_CUDA_HEATMAP)
-    target_compile_definitions(cvvdp_halide PRIVATE CVVDP_CUDA_HEATMAP)
-  endif ()
+endif ()
+if (CVVDP_VULKAN)
+  target_compile_definitions(cvvdp_halide PRIVATE CVVDP_VULKAN)  # main offers --device vulkan
 endif ()
 target_include_directories(cvvdp_halide PRIVATE "${CMAKE_BINARY_DIR}/generated"
                            ${FFMPEG_INCLUDE_DIRS})
@@ -235,6 +247,35 @@ target_link_libraries(dump_colour PRIVATE cvvdp_colour_yuv_u8 cvvdp_colour_yuv_u
 add_executable(dump_bands tests/dump_bands.cpp src/display_model.cpp src/bands.cpp)
 target_include_directories(dump_bands PRIVATE src "${CMAKE_BINARY_DIR}/generated")
 target_link_libraries(dump_bands PRIVATE Halide::Runtime)
+
+# Developer tool for debugging the Vulkan pipelines: compares each piece
+# (colour pipeline, ring slots, frame pipeline) on Vulkan with the CPU.
+if (CVVDP_VULKAN)
+  # The metric pipeline's GPU reductions alone (tests/vulkan_debug_generator.cpp),
+  # for the CPU and Vulkan.
+  add_halide_generator(vulkan_debug.generator SOURCES tests/vulkan_debug_generator.cpp)
+  set_target_properties(vulkan_debug.generator PROPERTIES MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
+  # halide_schedule.h and cvvdp_metric_generator.cpp (included), and what it includes
+  target_include_directories(vulkan_debug.generator PRIVATE src/generators src
+                             "${CMAKE_BINARY_DIR}/generated")
+  set(vulkan_debug_pipelines "")
+  foreach (check IN ITEMS vk_band_sum_check vk_level_sum_check vk_frame_stages
+                          vk_scalar_check)
+    add_halide_library(${check} FROM vulkan_debug.generator GENERATOR ${check}
+                       USE_RUNTIME cvvdp_runtime)
+    add_halide_library(${check}_vulkan FROM vulkan_debug.generator GENERATOR ${check}
+                       FEATURES ${vulkan_features} USE_RUNTIME cvvdp_runtime)
+    list(APPEND vulkan_debug_pipelines ${check} ${check}_vulkan)
+  endforeach ()
+  add_executable(vulkan_check tests/vulkan_check.cpp src/video_reader.cpp src/display_model.cpp
+                 src/temporal.cpp src/bands.cpp src/csf.cpp src/masking.cpp)
+  target_include_directories(vulkan_check PRIVATE src "${CMAKE_BINARY_DIR}/generated"
+                             ${FFMPEG_INCLUDE_DIRS})
+  target_link_directories(vulkan_check PRIVATE ${FFMPEG_LIBRARY_DIRS})
+  target_link_libraries(vulkan_check PRIVATE cvvdp_colour_yuv_u8 cvvdp_colour_yuv_vulkan_u8
+                        cvvdp_frame cvvdp_frame_vulkan ${vulkan_debug_pipelines} cvvdp_runtime
+                        ${FFMPEG_LIBRARIES})
+endif ()
 
 add_test(NAME missing_ref_is_an_error COMMAND cvvdp_halide --test images/parrot.jpg
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

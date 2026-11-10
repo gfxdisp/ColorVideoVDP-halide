@@ -138,8 +138,9 @@ Func yuv_to_rgb(const Plane &y_plane, const Plane &u_plane, const Plane &v_plane
 // of `in` pixels; read(i) gives input pixel i (0 .. in - 1). mode: a
 // cvvdp::ResizeMode value other than None. Every mode's formula is here;
 // the schedule specializes on the mode so each copy of the loop has one.
+// name: a unique name for this direction's area sum (see below).
 Expr resize_1d(const Expr &mode, const Expr &o, const Expr &in_size, const Expr &out_size,
-               const std::function<Expr(Expr)> &read) {
+               const std::function<Expr(Expr)> &read, const std::string &name) {
     // max(, 1): a frame is never empty, but the compiler can't know that, and
     // every integer division below would otherwise make it try to prove the
     // divisor isn't 0, in every place the expression is copied to (which made
@@ -186,10 +187,13 @@ Expr resize_1d(const Expr &mode, const Expr &o, const Expr &in_size, const Expr 
 
     // Area: the mean over [start, end). The window is at most
     // ceil(in / out) + 1 pixels; positions past end are left out.
+    // The sum is named (x and y differently) so the two are easy to tell apart
+    // in Halide's error messages and generated code. (On the GPU the x pass
+    // is inlined into the y pass, so the y sum contains the x sum.)
     Expr start = (o * in) / out;
     Expr end = ((o + 1) * in + out - 1) / out;
     RDom window(0, (in + out - 1) / out + 1);
-    Expr area = sum(select(start + window < end, read(min(start + window, last)), 0.0f)) /
+    Expr area = sum(select(start + window < end, read(min(start + window, last)), 0.0f), name) /
                 cast<float>(end - start);
 
     return select(mode == static_cast<int>(cvvdp::ResizeMode::Nearest), nearest,
@@ -228,10 +232,11 @@ VideoRgb resized_rgb(const Func &unclamped, const Expr &in_width, const Expr &in
     VideoRgb out;
     out.along_x = Func(name + "_resize_x");
     out.along_x(x, y, c) = resize_1d(resize_mode, x, in_width, out_width,
-                                     [&](Expr i) { return unclamped(i, y, c); });
+                                     [&](Expr i) { return unclamped(i, y, c); },
+                                     name + "_area_sum_x");
     Func along_x = out.along_x;
     Expr along_y = resize_1d(resize_mode, y, in_height, out_height,
-                             [&](Expr i) { return along_x(x, i, c); });
+                             [&](Expr i) { return along_x(x, i, c); }, name + "_area_sum_y");
 
     out.resized = Func(name + "_resized");
     out.resized(x, y, c) = select(resize_mode == static_cast<int>(cvvdp::ResizeMode::None),
@@ -330,11 +335,15 @@ void schedule_slot_gpu(Func slot, const Expr &eotf) {
 
 // The GPU version of schedule_resize: one kernel per resize mode, with the x
 // pass inline (the GPU compiler handles the size).
+// c is a plain loop inside each thread, not unrolled: unrolled, each of the
+// three copies computes its own area x sum inside the same thread, and Halide
+// 22 stops with an internal error ("allocations sharing the name
+// frame_area_sum_x have overlapping lifetimes", FuseGPUThreadLoops.cpp).
 void schedule_resize_gpu(const VideoRgb &rgb, const Expr &resize_mode) {
     Func resized = rgb.resized;
     Var x = resized.args()[0], y = resized.args()[1], c = resized.args()[2];
     Var xi(resized.name() + "_xi"), yi(resized.name() + "_yi");
-    resized.compute_root().bound(c, 0, 3).reorder(c, x, y).unroll(c).gpu_tile(
+    resized.compute_root().bound(c, 0, 3).reorder(c, x, y).gpu_tile(
         x, y, xi, yi, kGpuTile, kGpuTile, kTail);
     specialize_resize(resized, resize_mode);
 }

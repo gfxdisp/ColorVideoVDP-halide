@@ -63,8 +63,19 @@
 #include "cvvdp_colour_yuv_cuda_u16.h"
 #include "cvvdp_colour_yuv_cuda_u8.h"
 #include "cvvdp_frame_cuda.h"
-#ifdef CVVDP_CUDA_HEATMAP
+#ifdef CVVDP_HEATMAP
 #include "cvvdp_frame_heatmap_cuda.h"
+#endif
+#endif
+#ifdef CVVDP_VULKAN
+#include "HalideRuntimeVulkan.h"
+#include "cvvdp_colour_rgb_vulkan_u16.h"
+#include "cvvdp_colour_rgb_vulkan_u8.h"
+#include "cvvdp_colour_yuv_vulkan_u16.h"
+#include "cvvdp_colour_yuv_vulkan_u8.h"
+#include "cvvdp_frame_vulkan.h"
+#ifdef CVVDP_HEATMAP
+#include "cvvdp_frame_heatmap_vulkan.h"
 #endif
 #endif
 #include "cvvdp_params.h"
@@ -116,7 +127,7 @@ struct Options {
     std::string output_dir = ".";
     std::string result_path;   // --result: a CSV of the pairs' JODs; empty: none
     std::string frame_q_path;  // empty: don't save the per-frame Q values
-    std::string device = "auto";  // auto, cpu or cuda (videos; images use the CPU)
+    std::string device = "auto";  // auto, cpu, cuda or vulkan (videos; images use the CPU)
     bool verbose = false;         // print a breakdown of where the time goes
     bool interactive = false;     // -i: read further command lines from the input
     // Overrides (unset: the display's, video's or version's own value).
@@ -174,8 +185,9 @@ void print_usage() {
                  "  -q, --quiet      print only each pair's JOD\n"
                  "  --frame-q FILE   also save each frame's Q (before pooling over\n"
                  "                   frames) to FILE, one per line\n"
-                 "  --device D       where to run videos: auto (the GPU if there is one,\n"
-                 "                   else the CPU), cpu or cuda (default auto)\n"
+                 "  --device D       where to run videos: auto (a GPU if there is one:\n"
+                 "                   CUDA, then Vulkan; else the CPU), cpu, cuda or vulkan\n"
+                 "                   (default auto)\n"
                  "  --verbose        print where the time goes (videos): set-up, padding,\n"
                  "                   and per frame decoding, pipeline call and GPU wait\n"
                  "  -i, --interactive  read command lines (these options) from the input,\n"
@@ -404,8 +416,8 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
         } else if (arg == "--frame-q") {
             options.frame_q_path = value;
         } else if (arg == "--device") {
-            if (value != "auto" && value != "cpu" && value != "cuda") {
-                std::fprintf(stderr, "error: unknown device '%s' (auto, cpu or cuda)\n\n",
+            if (value != "auto" && value != "cpu" && value != "cuda" && value != "vulkan") {
+                std::fprintf(stderr, "error: unknown device '%s' (auto, cpu, cuda or vulkan)\n\n",
                              value.c_str());
                 print_usage();
                 return std::nullopt;
@@ -549,9 +561,17 @@ ColourPipeline colour_pipeline(bool rgb, int bit_depth, const halide_device_inte
             c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_cuda_u16 : cvvdp_colour_yuv_cuda_u8;
         }
     }
-#else
-    (void)gpu;
 #endif
+#ifdef CVVDP_VULKAN
+    if (gpu == halide_vulkan_device_interface()) {
+        if (rgb) {
+            c.rgb_pipeline = is_16_bit ? cvvdp_colour_rgb_vulkan_u16 : cvvdp_colour_rgb_vulkan_u8;
+        } else {
+            c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_vulkan_u16 : cvvdp_colour_yuv_vulkan_u8;
+        }
+    }
+#endif
+    (void)gpu;  // unused in a CPU-only build
     return c;
 }
 
@@ -899,36 +919,62 @@ bool gpu_available(const halide_device_interface_t *gpu) {
     return err == 0;  // probe frees the allocation when it goes out of scope
 }
 
-// Picks where videos run from --device, as pycvvdp does: "auto" uses the GPU
-// if there is one, else the CPU. Returns the GPU's Halide device interface,
-// nullptr for the CPU, or nullopt (after printing why) if the requested
-// device can't be used. Prints the choice.
+// A GPU API this build has pipelines for.
+struct GpuApi {
+    const char *name;                       // as --device takes it
+    const halide_device_interface_t *gpu;   // Halide's device interface for it
+    const char *missing;                    // why it can't be used, if it can't
+};
+
+// The GPU APIs this build has, in the order --device auto tries them: CUDA
+// first (the tested and, on NVIDIA, faster one), then Vulkan.
+std::vector<GpuApi> built_gpu_apis() {
+    std::vector<GpuApi> apis;
+#ifdef CVVDP_CUDA
+    apis.push_back({"cuda", halide_cuda_device_interface(), "no CUDA GPU (or NVIDIA driver) was found"});
+#endif
+#ifdef CVVDP_VULKAN
+    apis.push_back({"vulkan", halide_vulkan_device_interface(),
+                    "no GPU with a Vulkan 1.3 driver was found"});
+#endif
+    return apis;
+}
+
+// Picks where videos run from --device, as pycvvdp does: "auto" uses a GPU
+// if there is one (CUDA, then Vulkan), else the CPU; "cuda" or "vulkan" that
+// API only. Returns the GPU's Halide device interface, nullptr for the CPU,
+// or nullopt (after printing why) if the requested device can't be used.
+// Prints the choice.
 std::optional<const halide_device_interface_t *> choose_device(const std::string &name) {
     if (name == "cpu") {
         info("Device: cpu\n");
         return nullptr;
     }
-#ifdef CVVDP_CUDA
-    const halide_device_interface_t *cuda = halide_cuda_device_interface();
-    if (gpu_available(cuda)) {
-        info("Device: cuda\n");
-        return cuda;
-    }
-    if (name == "cuda") {
-        std::fprintf(stderr, "error: --device cuda, but no CUDA GPU (or NVIDIA driver) was found\n");
+    const std::vector<GpuApi> apis = built_gpu_apis();
+    if (name != "auto") {
+        for (const GpuApi &api : apis) {
+            if (name == api.name) {
+                if (!gpu_available(api.gpu)) {
+                    std::fprintf(stderr, "error: --device %s, but %s\n", api.name, api.missing);
+                    return std::nullopt;
+                }
+                info("Device: %s\n", api.name);
+                return api.gpu;
+            }
+        }
+        std::fprintf(stderr, "error: --device %s, but this build has no %s support (configure "
+                     "with -DCVVDP_%s=ON)\n", name.c_str(), name.c_str(),
+                     name == "cuda" ? "CUDA" : "VULKAN");
         return std::nullopt;
     }
-    info("Device: cpu (no CUDA GPU found)\n");
-    return nullptr;
-#else
-    if (name == "cuda") {
-        std::fprintf(stderr, "error: --device cuda, but this build has no CUDA support "
-                     "(configure with -DCVVDP_CUDA=ON)\n");
-        return std::nullopt;
+    for (const GpuApi &api : apis) {
+        if (gpu_available(api.gpu)) {
+            info("Device: %s\n", api.name);
+            return api.gpu;
+        }
     }
-    info("Device: cpu\n");
+    info(apis.empty() ? "Device: cpu\n" : "Device: cpu (no GPU found)\n");
     return nullptr;
-#endif
 }
 
 struct VideoPipelines {
@@ -981,12 +1027,16 @@ VideoPipelines make_video_pipelines(const FrameSource &test, const FrameSource &
 #ifdef CVVDP_CUDA
     if (gpu == halide_cuda_device_interface()) {
         p.frame = cvvdp_frame_cuda;
-#ifdef CVVDP_CUDA_HEATMAP
+#ifdef CVVDP_HEATMAP
         p.frame_heatmap = cvvdp_frame_heatmap_cuda;
-#elif defined(CVVDP_HEATMAP)
-        // Not built (CVVDP_CUDA_HEATMAP off): run_videos uses the CPU for
-        // videos with --heatmap, so this is never called on the GPU.
-        p.frame_heatmap = nullptr;
+#endif
+    }
+#endif
+#ifdef CVVDP_VULKAN
+    if (gpu == halide_vulkan_device_interface()) {
+        p.frame = cvvdp_frame_vulkan;
+#ifdef CVVDP_HEATMAP
+        p.frame_heatmap = cvvdp_frame_heatmap_vulkan;
 #endif
     }
 #endif
@@ -1320,16 +1370,7 @@ std::optional<PairResult> run_videos(const Options &options) {
 
     SetupTiming setup;
     Clock::time_point start = Clock::now();
-    std::string device = options.device;
-#if defined(CVVDP_CUDA) && !defined(CVVDP_CUDA_HEATMAP)
-    // This build has no GPU version of the video heatmap pipeline
-    // (CVVDP_CUDA_HEATMAP off), so a video with a heatmap runs on the CPU.
-    if (options.heatmap && device != "cpu") {
-        info("Note: no GPU video heatmap in this build (CVVDP_CUDA_HEATMAP=OFF); using the CPU\n");
-        device = "cpu";
-    }
-#endif
-    const std::optional<const halide_device_interface_t *> gpu = choose_device(device);
+    const std::optional<const halide_device_interface_t *> gpu = choose_device(options.device);
     setup.device_ms = ms_since(start);
     if (!gpu) {
         return std::nullopt;
