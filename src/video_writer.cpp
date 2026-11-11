@@ -54,11 +54,17 @@ std::optional<VideoWriter> VideoWriter::open(const std::string &path, int width,
     }
     writer.format_.reset(format);
 
-    // The encoder.
+    // The encoder: H.264 with OpenH264 (what vcpkg's FFmpeg has, with its
+    // openh264 feature), or else libx264 (what Linux distributions' FFmpeg
+    // has, e.g. Ubuntu's, which has no OpenH264).
     const AVCodec *codec = avcodec_find_encoder_by_name("libopenh264");
+    const bool openh264 = codec != nullptr;
+    if (!openh264) {
+        codec = avcodec_find_encoder_by_name("libx264");
+    }
     if (codec == nullptr) {
-        std::fprintf(stderr, "error: this FFmpeg has no OpenH264 encoder (vcpkg: install "
-                     "ffmpeg with the openh264 feature)\n");
+        std::fprintf(stderr, "error: this FFmpeg has no H.264 encoder (OpenH264 or libx264; "
+                     "vcpkg: install ffmpeg with the openh264 feature)\n");
         return std::nullopt;
     }
     writer.codec_.reset(avcodec_alloc_context3(codec));
@@ -80,8 +86,11 @@ std::optional<VideoWriter> VideoWriter::open(const std::string &path, int width,
     if (writer.format_->oformat->flags & AVFMT_GLOBALHEADER) {
         c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     }
-    // Never drop frames to meet the bitrate: every frame of the heatmap is kept.
-    av_opt_set_int(c->priv_data, "allow_skip_frames", 0, 0);
+    // Never drop frames to meet the bitrate: every frame of the heatmap is
+    // kept. (OpenH264 only; libx264 never drops frames.)
+    if (openh264) {
+        av_opt_set_int(c->priv_data, "allow_skip_frames", 0, 0);
+    }
     err = avcodec_open2(c, codec, nullptr);
     if (err < 0) {
         std::fprintf(stderr, "error: can't start the H.264 encoder: %s\n",
