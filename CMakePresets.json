@@ -33,7 +33,7 @@
       "binaryDir": "${sourceDir}/build-linux",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "CMAKE_PREFIX_PATH": "$env{HALIDE_ROOT}"
+        "Halide_DIR": "$env{HALIDE_ROOT}/lib64/cmake/Halide"
       }
     }
   ],
