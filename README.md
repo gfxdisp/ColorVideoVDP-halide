@@ -9,12 +9,20 @@ the CPU or on an NVIDIA GPU.
 
 ## Performance
 
-![Processing time against frame resolution](timing.png)
-
 *Time to compute ColorVideoVDP 0.6.0 on a 50-frame video pair (the road video, 25 fps) at 720p,
-1080p, 1440p and 2160p, on an NVIDIA GTX 1070. Each point is the mean of 5 runs, after a warm-up
-run. Only the metric is timed: both programs start from decoded YUV frames in memory. Measured with
-`tests/run_benchmarks.py`.*
+1080p, 1440p and 2160p, on two NVIDIA GPUs: a GTX 1070 (Windows) and an A10 (Linux, a Lambda
+cloud machine). Each point is the mean of 5 runs, after a warm-up run. Only the metric is timed:
+both programs start from decoded YUV frames in memory. Measured with `tests/run_benchmarks.py`.*
+
+<table>
+<tr>
+<th>NVIDIA GTX 1070</th>
+<th>NVIDIA A10</th>
+</tr>
+<tr>
+<td>
+
+<img src="timing1070.png" alt="Processing time against frame resolution, GTX 1070" width="100%">
 
 | Resolution | PyTorch | Halide | Speed-up |
 |------------|--------:|-------:|---------:|
@@ -22,6 +30,22 @@ run. Only the metric is timed: both programs start from decoded YUV frames in me
 | 1080p      | 6.21 s  | 1.66 s | 3.7×     |
 | 1440p      | 11.29 s | 2.66 s | 4.2×     |
 | 2160p      | 25.30 s | 5.37 s | 4.7×     |
+
+</td>
+<td>
+
+<img src="timingA10.png" alt="Processing time against frame resolution, A10" width="100%">
+
+| Resolution | PyTorch | Halide | Speed-up |
+|------------|--------:|-------:|---------:|
+| 720p       | 0.75 s  | 0.45 s | 1.7×     |
+| 1080p      | 1.59 s  | 0.86 s | 1.8×     |
+| 1440p      | 2.81 s  | 1.44 s | 2.0×     |
+| 2160p      | 6.26 s  | 3.01 s | 2.1×     |
+
+</td>
+</tr>
+</table>
 
 ## Building on Windows
 
