@@ -19,9 +19,10 @@ Videos are read with the official video_source_file (FFmpeg), so the official
 decodes them its own way; it needs ffmpeg/ffprobe (--ffmpeg-dir).
 
 The official results are cached in test_results.json in the project folder:
-for each case (by name) its JOD, every frame's Q, and its files' sizes and
-dates, so the official code only runs once per case and reruns when a file
-changes; --refresh-official reruns it.
+for each case (by name) its JOD, every frame's Q, and its files' names and
+sizes, so the official code only runs once per case and reruns when a file
+changes; --refresh-official reruns it. (Not the files' dates: a clone or copy
+of the project, e.g. on another machine, gives every file a new date.)
 
 The cases:
   The test plan: every combination of
@@ -277,9 +278,9 @@ def case_files(case):
 
 
 def file_info(case):
-    """The case's files' names, sizes and dates, so a cached result is rerun when
-    a file changes. (The version, display and options are in the case's name.)"""
-    return [[str(p.name), p.stat().st_size, int(p.stat().st_mtime)] for p in case_files(case)]
+    """The case's files' names and sizes, so a cached result is rerun when a
+    file changes. (The version, display and options are in the case's name.)"""
+    return [[str(p.name), p.stat().st_size] for p in case_files(case)]
 
 
 # ---- The official code ---------------------------------------------------------
@@ -446,7 +447,10 @@ def main():
         now and cached. (result, None) or (None, error)."""
         files = file_info(case)
         cached = cache.get(cache_name)
-        if cached and cached["files"] == files and not args.refresh_official:
+        # Compares names and sizes only: older entries also have each file's
+        # date, as a third item, which is ignored.
+        if (cached and [f[:2] for f in cached["files"]] == files
+                and not args.refresh_official):
             return cached, None
         result, error = official(case, args.ffmpeg_dir, args.official_device)
         if error:  # e.g. out of memory: report it and go on
