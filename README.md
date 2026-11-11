@@ -92,10 +92,12 @@ From the repository folder:
 git clone https://github.com/gfxdisp/ColorVideoVDP-halide.git
 cd ColorVideoVDP-halide
 cmake --preset windows
-cmake --build --preset release
+cmake --build --preset release --parallel
 ```
 
 The program is `build\Release\cvvdp_halide.exe`. vcpkg copies the DLLs it needs next to it.
+`--parallel` lets MSBuild build several pipelines at once, up to the number of CPU cores (without
+it, it builds them one at a time).
 
 **The first build is slow.** Halide compiles every pipeline ahead of time, for both 8-bit and
 16-bit input. The CPU pipelines take a few minutes each, and the CUDA ones take much longer (40
@@ -118,6 +120,85 @@ Pass these to the configure step, e.g. `cmake --preset windows -DCVVDP_CUDA=OFF`
 - **The build fails with `MSB8066` (“batch label VCEnd”).** This usually means the temporary
   folder's drive is full: the Halide generators write large temporary files. Free some space on it,
   or set `TEMP` and `TMP` to a folder on a drive with more room before building.
+
+## Building on Linux
+
+Tested on **Ubuntu 24.04**. Other distributions need the same packages, under their own names.
+
+### 1. Requirements
+
+- **GCC**, **make** and **CMake 3.28 or newer** (Ubuntu 24.04's CMake is 3.28).
+- **FFmpeg**, **libpng** and **libjpeg** development packages, found with **pkg-config**.
+- **Halide 22.1.0** (or a newer 22.x), installed with pip, so also **Python 3** and **pip**.
+- For the GPU version, an NVIDIA GPU and its driver, as on Windows. The CUDA toolkit is *not*
+  needed.
+
+### 2. Install the packages
+
+```bash
+sudo apt update
+sudo apt install -y build-essential cmake pkg-config python3-pip \
+    libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libpng-dev libjpeg-dev
+```
+
+`build-essential` is the compiler and make; the `-dev` packages are the libraries the program is
+built with: FFmpeg (to read and write videos), libpng and libjpeg (images). Packages that are
+already installed are left as they are.
+
+### 3. Install Halide 22
+
+Install the Halide pip package into a folder of its own:
+
+```bash
+python3 -m pip install --target ~/libs/halide-22 halide==22.1.0
+```
+
+This puts Halide in `~/libs/halide-22/halide`. (Ubuntu 24.04 doesn't let pip install into the
+system's Python, but installing into a folder with `--target` is allowed.)
+
+### 4. Tell CMake where it is
+
+The `linux` preset reads `HALIDE_ROOT`, as the Windows one does. Add it to `~/.bashrc`, which
+every new terminal runs, so it's set from now on (the Linux equivalent of `setx`), and run it in
+this terminal too:
+
+```bash
+echo 'export HALIDE_ROOT=$HOME/libs/halide-22/halide' >> ~/.bashrc
+source ~/.bashrc
+```
+
+### 5. Build
+
+```bash
+git clone https://github.com/gfxdisp/ColorVideoVDP-halide.git
+cd ColorVideoVDP-halide
+cmake --preset linux
+cmake --build --preset linux-release --parallel $(nproc)
+```
+
+The program is `build-linux/cvvdp_halide`. `$(nproc)` is the number of CPU cores, so that many
+build steps run at once. The [build options](#build-options) are the same as on Windows, e.g.
+`cmake --preset linux -DCVVDP_HEATMAP=OFF`.
+
+**The first build is slow**, as on Windows: each pipeline is built on a single core, so more
+cores only let more pipelines build side by side. On a 30-core cloud machine it took about 2
+hours, most of it for the last CUDA pipeline (`cvvdp_frame_heatmap_cuda`, ~1 hour more than the
+others); `-DCVVDP_HEATMAP=OFF` leaves it out.
+
+Run it as on Windows, with `/` in paths:
+
+```bash
+build-linux/cvvdp_halide -t videos/ferris-nearest-bicubic.mp4 -r videos/ferris-ref.mp4
+```
+
+Heatmap videos are encoded with libx264 on Linux: Ubuntu's FFmpeg has no OpenH264, which the
+Windows build uses.
+
+### Troubleshooting
+
+- **`Could not find a package configuration file provided by "Halide"`.** `HALIDE_ROOT` isn't set
+  in this terminal: check with `echo $HALIDE_ROOT`, and run `source ~/.bashrc` if it's empty. Then
+  delete `build-linux` (it remembers that Halide wasn't found) and run `cmake --preset linux` again.
 
 ## Usage
 
