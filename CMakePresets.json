@@ -28,8 +28,8 @@
     },
     {
       "name": "linux",
-      "displayName": "Linux (Ninja, system libraries)",
-      "generator": "Ninja",
+      "displayName": "Linux (make, system libraries)",
+      "generator": "Unix Makefiles",
       "binaryDir": "${sourceDir}/build-linux",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
