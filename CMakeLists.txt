@@ -14,8 +14,18 @@ find_package(Halide 22 REQUIRED)
 # enables formats whose CMake targets exist.
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
-# FFmpeg (libavformat/libavcodec/libavutil) for video input, from vcpkg.
-find_package(FFMPEG REQUIRED)
+# FFmpeg (libavformat, libavcodec, libavutil, libswscale), for reading and
+# writing videos:
+#   Windows: from vcpkg (its FindFFMPEG).
+#   Linux: the system's (on Ubuntu: apt install libavformat-dev
+#     libavcodec-dev libavutil-dev libswscale-dev), found with pkg-config.
+# Both set FFMPEG_INCLUDE_DIRS, FFMPEG_LIBRARY_DIRS and FFMPEG_LIBRARIES.
+if (WIN32)
+  find_package(FFMPEG REQUIRED)
+else ()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(FFMPEG REQUIRED libavformat libavcodec libavutil libswscale)
+endif ()
 
 # ---- Version parameters: data/cvvdp_versions.json -> cvvdp_versions.h -------
 include(cmake/generate_versions.cmake)
@@ -315,7 +325,13 @@ set_tests_properties(missing_ref_is_an_error PROPERTIES WILL_FAIL TRUE)
 
 # Compares JOD scores against the official PyTorch ColorVideoVDP. Needs a
 # Python with the packages in tests/requirements.txt; defaults to ./.venv.
-set(CVVDP_TEST_PYTHON "${CMAKE_SOURCE_DIR}/.venv/Scripts/python.exe"
+# (A venv keeps its Python in Scripts\ on Windows and bin/ on Linux.)
+if (WIN32)
+  set(default_test_python "${CMAKE_SOURCE_DIR}/.venv/Scripts/python.exe")
+else ()
+  set(default_test_python "${CMAKE_SOURCE_DIR}/.venv/bin/python")
+endif ()
+set(CVVDP_TEST_PYTHON "${default_test_python}"
     CACHE FILEPATH "Python interpreter used for the PyTorch reference comparison")
 # PyTorch uses a CUDA GPU when one is found, unless this is ON.
 option(CVVDP_TEST_FORCE_CPU "Run the PyTorch reference on the CPU even if a GPU is available" OFF)

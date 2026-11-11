@@ -25,6 +25,16 @@
         "CVVDP_HEATMAP": "OFF",
         "CVVDP_VULKAN": "OFF"
       }
+    },
+    {
+      "name": "linux",
+      "displayName": "Linux (Ninja, system libraries)",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-linux",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_PREFIX_PATH": "$env{HALIDE_ROOT}"
+      }
     }
   ],
   "buildPresets": [
@@ -37,6 +47,10 @@
       "name": "release-auto",
       "configurePreset": "windows-auto",
       "configuration": "Release"
+    },
+    {
+      "name": "linux-release",
+      "configurePreset": "linux"
     },
     {
       "name": "debug",
