@@ -218,7 +218,10 @@ endif ()
 if (CVVDP_VULKAN)
   target_compile_definitions(cvvdp_halide PRIVATE CVVDP_VULKAN)  # main offers --device vulkan
 endif ()
-target_include_directories(cvvdp_halide PRIVATE "${CMAKE_BINARY_DIR}/generated"
+# src: the generated headers include src/ headers (e.g. display_models.h
+# includes display_model.h). MSVC finds those through the including .cpp's
+# folder, but GCC only looks next to the generated header and in these folders.
+target_include_directories(cvvdp_halide PRIVATE src "${CMAKE_BINARY_DIR}/generated"
                            ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(cvvdp_halide PRIVATE ${FFMPEG_LIBRARY_DIRS})
 target_link_libraries(cvvdp_halide PRIVATE ${FFMPEG_LIBRARIES})
