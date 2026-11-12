@@ -135,6 +135,7 @@ Pass these to the configure step, e.g. `cmake --preset windows -DCVVDP_CUDA=OFF`
 | Option               | Default | What it does |
 |----------------------|---------|--------------|
 | `CVVDP_CUDA`         | `ON`    | Also build the CUDA versions of the video pipelines. `OFF` gives a CPU-only program and a much shorter build. |
+| `CVVDP_CUDA_CAPABILITY` | `auto` | The NVIDIA compute capability the CUDA pipelines are built for, e.g. `61` (GTX 10-series), `86` (A10, RTX 30-series), `90` (H100). `auto` uses this machine's GPU, or `61` if it has none. The program runs on GPUs of that capability or newer only. |
 | `CVVDP_VULKAN`       | `OFF`   | Also build Vulkan versions of the video pipelines (experimental), for any GPU with a Vulkan 1.3 driver, e.g. AMD or Intel. Run them with `--device vulkan`; `auto` tries CUDA first. |
 | `CVVDP_HEATMAP`      | `ON`    | Build the heatmap pipelines, for `--heatmap` (on the CPU and every GPU API that's on). `OFF` gives a shorter build, and `--heatmap` is then an error. |
 | `CVVDP_PROFILE`      | `OFF`   | Build the video pipelines with Halide's profiler, which prints where the time goes when the program exits. |
