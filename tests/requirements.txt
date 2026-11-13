@@ -1,7 +1,7 @@
-# Python packages for the reference comparison test (tests/compare_reference.py).
-# Install into ./.venv with:
-#   py -3.12 -m venv .venv
-#   .venv\Scripts\python -m pip install -r tests/requirements.txt
+# Python packages for the tests and benchmarks (compare_jod.py,
+# run_benchmarks.py, ...): the official PyTorch ColorVideoVDP and what it
+# needs. Install into the same ./.venv as the build's requirements.txt:
+#   uv pip install -r tests/requirements.txt
 #
 # The CUDA 12.6 build of PyTorch is used because it still supports older
 # NVIDIA GPUs (e.g. GTX 10-series, compute capability 6.1); the CUDA 12.8+

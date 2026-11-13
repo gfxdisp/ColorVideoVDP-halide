@@ -1,5 +1,5 @@
 """Plot processing time against frame resolution, like Fig. 8 of the
-ColorVideoVDP paper: the official PyTorch ColorVideoVDP vs cvvdp_halide on
+ColorVideoVDP paper: the official PyTorch ColorVideoVDP vs cvvdp-halide on
 50-frame videos at 720p, 1080p, 1440p and 2160p (videos/road-*-<res>.mkv).
 
 Give each program's time in seconds for the resolutions, in order from 720p
@@ -76,7 +76,7 @@ def main():
     parser.add_argument("--pytorch", type=float, nargs="+", metavar="SECONDS",
                         help="PyTorch ColorVideoVDP's times: 720p 1080p [1440p [2160p]]")
     parser.add_argument("--halide", type=float, nargs="+", metavar="SECONDS",
-                        help="cvvdp_halide's times: 720p 1080p [1440p [2160p]]")
+                        help="cvvdp-halide's times: 720p 1080p [1440p [2160p]]")
     parser.add_argument("-o", "--output", default="timing.png", help="image file (default timing.png)")
     parser.add_argument("--title", default=None, help="optional title, e.g. the GPU")
     args = parser.parse_args()

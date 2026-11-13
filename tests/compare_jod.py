@@ -1,6 +1,6 @@
 """Check JOD scores (stages 1-9) against the official PyTorch ColorVideoVDP.
 
-For each case, this runs cvvdp_halide on a test/reference pair with
+For each case, this runs cvvdp-halide on a test/reference pair with
 --frame-q, so it gets the JOD score and every frame's Q, and compares them
 with the official code. Images have one Q, before image_int. A case passes
 when its JOD is within --jod-tolerance of the official JOD; the largest
@@ -55,7 +55,7 @@ The cases:
   program doesn't support yet (the 1-frame video) are skipped while it says so.
 
 Usage:
-    python tests/compare_jod.py build/Release/cvvdp_halide.exe
+    python tests/compare_jod.py build/Release/cvvdp-halide.exe
     python tests/compare_jod.py <exe> --only "image-sdr"    # cases matching a regex
     python tests/compare_jod.py <exe> --list                # just list the cases
 """
@@ -314,14 +314,16 @@ def official(case, ffmpeg_dir, device):
 # ---- Our program ---------------------------------------------------------------
 
 def program_args(case, q_file, device):
-    """Our program's arguments for a case (without the program itself)."""
+    """Our program's arguments for a case (without the program itself).
+    --metric takes the official release the case compares with (OFFICIAL:
+    model 0.5.6 is release 0.5.7)."""
     return ["--test", str(case["test"]), "--ref", str(case["ref"]),
-            "--version", case["version"], "--display", case["display"],
+            "--metric", OFFICIAL[case["version"]][0], "--display", case["display"],
             "--frame-q", str(q_file), "--device", device, *case.get("args", [])]
 
 
 def halide(exe, case, work_dir, device):
-    """Runs cvvdp_halide: (result dict, None) or (None, error message)."""
+    """Runs cvvdp-halide: (result dict, None) or (None, error message)."""
     q_file = work_dir / "frame_q.txt"
     start = time.perf_counter()
     result = subprocess.run([exe, *program_args(case, q_file, device)], capture_output=True,
@@ -338,7 +340,7 @@ def halide(exe, case, work_dir, device):
 
 
 def halide_interactive(exe, cases, work_dir, device):
-    """Runs the cases through one `cvvdp_halide -i`, a line each. Returns
+    """Runs the cases through one `cvvdp-halide -i`, a line each. Returns
     {name: (result dict, None) or (None, error)}. Paths are written with
     forward slashes: like the official (Python's shlex), the line splitter
     treats a backslash as an escape character."""
@@ -374,7 +376,8 @@ def run_multi_pair(exe, case, expected_jods, work_dir, device, tolerance):
     csv_path = work_dir / "multi_pair.csv"
     csv_path.unlink(missing_ok=True)
     command = [exe, "-t", *[str(t) for t in case["tests"]], "-r", str(case["ref"]),
-               "--version", case["version"], "--display", case["display"], "--device", device,
+               "--metric", OFFICIAL[case["version"]][0], "--display", case["display"],
+               "--device", device,
                "-q", "--result", str(csv_path)]
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode != 0:
@@ -406,12 +409,12 @@ def run_multi_pair(exe, case, expected_jods, work_dir, device, tolerance):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("exe", type=Path, help="path to the cvvdp_halide executable")
+    parser.add_argument("exe", type=Path, help="path to the cvvdp-halide executable")
     parser.add_argument("--only", help="only run cases whose name matches this regex")
     parser.add_argument("--list", action="store_true", help="list the cases and exit")
     parser.add_argument("--work-dir", type=Path, default=REPO / "build" / "jod_cases")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "vulkan"],
-                        help="where cvvdp_halide runs (default: auto, as the program: CUDA, "
+                        help="where cvvdp-halide runs (default: auto, as the program: CUDA, "
                              "then Vulkan, if there's a GPU, else CPU)")
     parser.add_argument("--official-device", default="auto", choices=["auto", "cpu", "cuda"],
                         help="where the official code runs (default: auto)")

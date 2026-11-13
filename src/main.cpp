@@ -1,7 +1,7 @@
-// cvvdp_halide: ColorVideoVDP in Halide.
+// cvvdp-halide: ColorVideoVDP in Halide.
 //
-// Usage: cvvdp_halide -t <file>... -r <file>... [options]   (see print_usage)
-//        cvvdp_halide -i      (command lines read from the input, one per line)
+// Usage: cvvdp-halide -t <file>... -r <file>... [options]   (see print_usage)
+//        cvvdp-halide -i      (command lines read from the input, one per line)
 //
 // The options follow the official run_cvvdp.py's. Each pair is two images
 // (PNG/JPEG) or two videos. Prints "JOD: <score>" and "Time: <ms> ms" per
@@ -95,6 +95,9 @@ namespace {
 // --quiet: print nothing but each pair's JOD (and errors and warnings, which
 // go to stderr). info() prints only when it's false.
 bool g_quiet = false;
+// --verbose: also print the details (the inputs, the temporal filter, the
+// bands, ...). detail() prints only when it's true (and g_quiet is false).
+bool g_verbose = false;
 
 void info(const char *format, ...) {
     if (g_quiet) {
@@ -104,6 +107,46 @@ void info(const char *format, ...) {
     va_start(args, format);
     std::vfprintf(stdout, format, args);
     va_end(args);
+}
+
+void detail(const char *format, ...) {
+    if (g_quiet || !g_verbose) {
+        return;
+    }
+    va_list args;
+    va_start(args, format);
+    std::vfprintf(stdout, format, args);
+    va_end(args);
+}
+
+// --metric: the official ColorVideoVDP releases this computes, by their
+// release number, and the model version each one implements (its
+// VersionParams, from data/cvvdp_versions.json). 0.5.7, the release on PyPI,
+// is model 0.5.6. The first is the default.
+struct Metric {
+    const char *name;   // as --metric takes it
+    const char *model;  // VersionParams::version
+};
+constexpr Metric kMetrics[] = {{"0.5.7", "0.5.6"}, {"0.6.0", "0.6.0"}};
+
+// The model's parameters (model version, e.g. "0.5.6"), or nullptr.
+const cvvdp::VersionParams *find_version(const std::string &model) {
+    for (const cvvdp::VersionParams &v : cvvdp::kVersions) {
+        if (model == v.version) {
+            return &v;
+        }
+    }
+    return nullptr;
+}
+
+// The parameters of --metric `name` (e.g. "0.5.7"), or nullptr.
+const cvvdp::VersionParams *find_metric(const std::string &name) {
+    for (const Metric &metric : kMetrics) {
+        if (name == metric.name) {
+            return find_version(metric.model);
+        }
+    }
+    return nullptr;
 }
 
 struct Options {
@@ -116,7 +159,8 @@ struct Options {
     // The pair being compared (set for each pair before running it).
     std::string test_path;
     std::string ref_path;
-    const cvvdp::VersionParams *version = &cvvdp::kVersions[0];  // first = default
+    // --metric's model (default: the first of kMetrics, 0.5.7 = model 0.5.6).
+    const cvvdp::VersionParams *version = find_metric(kMetrics[0].name);
     std::string display = "standard_4k";
     cvvdp::DisplayParams display_params{};  // looked up from `display`
     bool list_displays = false;             // -d ?
@@ -130,6 +174,8 @@ struct Options {
     std::string result_path;   // --result: a CSV of the pairs' JODs; empty: none
     std::string frame_q_path;  // empty: don't save the per-frame Q values
     std::string device = "auto";  // auto, cpu, cuda or vulkan (videos; images use the CPU)
+    int cuda_index = 0;           // --device cuda:N: which CUDA GPU (cuda alone, auto: 0)
+    bool list_devices = false;    // --device ?
     bool verbose = false;         // print a breakdown of where the time goes
     bool interactive = false;     // -i: read further command lines from the input
     // Overrides (unset: the display's, video's or version's own value).
@@ -152,8 +198,8 @@ constexpr double kTempResampleMaxFps = 166.0;
 
 void print_usage() {
     std::fprintf(stderr,
-                 "Usage: cvvdp_halide -t <file>... -r <file>... [options]\n"
-                 "       cvvdp_halide -i      (read command lines from the input)\n"
+                 "Usage: cvvdp-halide -t <file>... -r <file>... [options]\n"
+                 "       cvvdp-halide -i      (read command lines from the input)\n"
                  "\n"
                  "Compares test images or videos against references with ColorVideoVDP.\n"
                  "Each pair is two images (.png, .jpg), or two videos: video files\n"
@@ -170,11 +216,12 @@ void print_usage() {
                  "                   for one test. A name with a * is a wildcard pattern\n"
                  "                   (* ? [...], e.g. \"videos/*.mp4\"): its files, in A-Z\n"
                  "                   order\n"
-                 "  --version V      model version:");
-    for (const cvvdp::VersionParams &v : cvvdp::kVersions) {
-        std::fprintf(stderr, " %s", v.version);
+                 "  --metric M       the official ColorVideoVDP release to compute:\n"
+                 "                  ");
+    for (const Metric &metric : kMetrics) {
+        std::fprintf(stderr, " %s (model %s)", metric.name, metric.model);
     }
-    std::fprintf(stderr, " (default %s)\n", cvvdp::kVersions[0].version);
+    std::fprintf(stderr, " (default %s)\n", kMetrics[0].name);
     std::fprintf(stderr,
                  "  -d, --display NAME  display model from data/display_models.json\n"
                  "                   (default standard_4k); '?' lists them\n"
@@ -194,10 +241,14 @@ void print_usage() {
                  "  --frame-q FILE   also save each frame's Q (before pooling over\n"
                  "                   frames) to FILE, one per line\n"
                  "  --device D       where to run videos: auto (a GPU if there is one:\n"
-                 "                   CUDA, then Vulkan; else the CPU), cpu, cuda or vulkan\n"
-                 "                   (default auto)\n"
-                 "  --verbose        print where the time goes (videos): set-up, padding,\n"
-                 "                   and per frame decoding, pipeline call and GPU wait\n"
+                 "                   CUDA, then Vulkan; else the CPU), cpu, cuda (= cuda:0),\n"
+                 "                   cuda:N (CUDA GPU N, numbered from 0 as nvidia-smi\n"
+                 "                   does) or vulkan (the first GPU) (default auto); '?'\n"
+                 "                   lists them. Images always run on the CPU\n"
+                 "  -v, --verbose    also print details (the inputs, temporal filter and\n"
+                 "                   bands) and, for videos, where the time goes: set-up,\n"
+                 "                   padding, and per frame decoding, pipeline call and\n"
+                 "                   GPU wait\n"
                  "  -i, --interactive  read command lines (these options) from the input,\n"
                  "                   one per line, until it ends: saves start-up time\n"
                  "Videos only:\n"
@@ -312,20 +363,12 @@ std::optional<FrameRange> parse_frame_range(const std::string &text) {
     return range;
 }
 
-const cvvdp::VersionParams *find_version(const std::string &name) {
-    for (const cvvdp::VersionParams &v : cvvdp::kVersions) {
-        if (name == v.version) {
-            return &v;
-        }
-    }
-    return nullptr;
-}
-
 // Returns nullopt (after printing why) if the arguments are invalid. args:
 // the arguments without the program name.
 std::optional<Options> parse_args(const std::vector<std::string> &args) {
     Options options;
     g_quiet = false;  // (each interactive line sets its own)
+    g_verbose = false;
     bool frames_single_number = false;  // --frames N (no colon): see the note below
     const int count = static_cast<int>(args.size());
     for (int i = 0; i < count; i++) {
@@ -337,6 +380,7 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
         }
         if (arg == "--verbose" || arg == "-v") {
             options.verbose = true;
+            g_verbose = true;
             continue;
         }
         if (arg == "-q" || arg == "--quiet") {
@@ -400,10 +444,10 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
                 return std::nullopt;
             }
         }
-        if (arg == "--version") {
-            options.version = find_version(value);
+        if (arg == "--metric") {
+            options.version = find_metric(value);
             if (options.version == nullptr) {
-                std::fprintf(stderr, "error: unknown version '%s'\n\n", value.c_str());
+                std::fprintf(stderr, "error: unknown metric '%s'\n\n", value.c_str());
                 print_usage();
                 return std::nullopt;
             }
@@ -480,13 +524,31 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
         } else if (arg == "--frame-q") {
             options.frame_q_path = value;
         } else if (arg == "--device") {
-            if (value != "auto" && value != "cpu" && value != "cuda" && value != "vulkan") {
-                std::fprintf(stderr, "error: unknown device '%s' (auto, cpu, cuda or vulkan)\n\n",
-                             value.c_str());
+            // cuda:N picks a CUDA GPU by number (from 0, as nvidia-smi
+            // numbers them); plain cuda is cuda:0.
+            const std::string number = value.rfind("cuda:", 0) == 0 ? value.substr(5) : "";
+            if (value == "?") {
+                options.list_devices = true;
+            } else if (!number.empty() && number.size() <= 3 &&
+                       std::all_of(number.begin(), number.end(), [](char c) {
+                           return std::isdigit(static_cast<unsigned char>(c)) != 0;
+                       })) {
+                options.device = "cuda";
+                options.cuda_index = std::stoi(number);
+            } else if (value.rfind("vulkan:", 0) == 0) {
+                // Halide's Vulkan runtime always uses the first suitable GPU.
+                std::fprintf(stderr, "error: Vulkan can't choose a GPU by number (it uses the "
+                             "first one); use --device vulkan\n");
+                return std::nullopt;
+            } else if (value == "auto" || value == "cpu" || value == "cuda" || value == "vulkan") {
+                options.device = value;
+                options.cuda_index = 0;
+            } else {
+                std::fprintf(stderr, "error: unknown device '%s' (auto, cpu, cuda, cuda:N or "
+                             "vulkan; '?' lists them)\n\n", value.c_str());
                 print_usage();
                 return std::nullopt;
             }
-            options.device = value;
         } else {
             std::fprintf(stderr, "error: unknown option '%s'\n\n", arg.c_str());
             print_usage();
@@ -500,8 +562,8 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
              "for those)\n", options.frames->first, options.frames->first, options.frames->first,
              options.frames->first - 1);
     }
-    // -d ? and -i need nothing else (main handles them).
-    if (options.list_displays || options.interactive) {
+    // -d ?, --device ? and -i need nothing else (run_command and main handle them).
+    if (options.list_displays || options.list_devices || options.interactive) {
         return options;
     }
     if (options.test_paths.empty() || options.ref_paths.empty()) {
@@ -553,13 +615,25 @@ std::optional<std::vector<double>> choose_bands(int width, int height, double pp
         std::fprintf(stderr, "error: %dx%d is too small to compare\n", width, height);
         return std::nullopt;
     }
-    info("Spatial bands: %zu at %.4g pixels/degree; peaks (cycles/degree):",
+    detail("Spatial bands: %zu at %.4g pixels/degree; peaks (cycles/degree):",
                 frequencies.size(), ppd);
     for (double frequency : frequencies) {
-        info(" %.4g", frequency);
+        detail(" %.4g", frequency);
     }
-    info("\n");
+    detail("\n");
     return frequencies;
+}
+
+// Prints where the pair runs and the metric's set-up, in the official's
+// format (with its black level and reflected light added up as Lblack), e.g.
+//   Device: cuda:0
+//   ColorVideoVDP v0.6.0, 75.4 [pix/deg], Lpeak=200, Lblack=0.5979 [cd/m^2], (standard_4k)
+void print_header(const Options &options, const std::string &device) {
+    const cvvdp::DisplayParams &display = options.display_params;
+    info("Device: %s\n", device.c_str());
+    info("ColorVideoVDP v%s, %.4g [pix/deg], Lpeak=%.5g, Lblack=%.4g [cd/m^2], (%s)\n",
+         options.version->version, display.ppd, display.y_peak,
+         display.y_black + display.y_refl, options.display.c_str());
 }
 
 // ---- Heatmap ---------------------------------------------------------------------
@@ -795,6 +869,7 @@ std::optional<PairResult> score_images(const Options &options,
 // the CPU, like the image metric pipelines), then score_images. nullopt on
 // error.
 std::optional<PairResult> run_images(const Options &options) {
+    print_header(options, "cpu");  // images always run on the CPU
     if (options.resize) {
         std::fprintf(stderr, "error: --full-screen-resize is only for videos (the official "
                      "doesn't support it for images either)\n");
@@ -816,9 +891,9 @@ std::optional<PairResult> run_images(const Options &options) {
     const int test_bits = test->type() == halide_type_of<uint16_t>() ? 16 : 8;
     const int ref_bits = ref->type() == halide_type_of<uint16_t>() ? 16 : 8;
     if (test_bits == ref_bits) {
-        info("Images: %dx%d, %d-bit\n", test->width(), test->height(), test_bits);
+        detail("Images: %dx%d, %d-bit\n", test->width(), test->height(), test_bits);
     } else {
-        info("Images: %dx%d, test %d-bit, reference %d-bit\n", test->width(), test->height(),
+        detail("Images: %dx%d, test %d-bit, reference %d-bit\n", test->width(), test->height(),
              test_bits, ref_bits);
     }
 
@@ -1028,25 +1103,69 @@ std::vector<GpuApi> built_gpu_apis() {
     return apis;
 }
 
+#ifdef CVVDP_CUDA
+// Makes Halide's CUDA pipelines run on CUDA GPU number `index` (from 0, as
+// nvidia-smi numbers them; without this, Halide uses the last GPU). Halide's
+// CUDA runtime keeps one context, for the GPU it was first used on, so a
+// different GPU (interactive mode: another line's cuda:N) needs that context
+// released first.
+void select_cuda_device(int index) {
+    static int current = -1;  // the GPU the context is for; -1: none yet
+    if (index == current) {
+        return;
+    }
+    if (current != -1) {
+        halide_device_release(nullptr, halide_cuda_device_interface());
+    }
+    halide_set_gpu_device(index);
+    current = index;
+}
+#endif
+
+// The name a GPU is shown by: cuda:N, or vulkan (which can't choose a GPU).
+std::string gpu_label(const GpuApi &api, int cuda_index) {
+    return std::string(api.name) == "cuda" ? "cuda:" + std::to_string(cuda_index) : api.name;
+}
+
+// Checks whether `api` can be used: for CUDA, GPU number cuda_index.
+bool api_available(const GpuApi &api, int cuda_index) {
+#ifdef CVVDP_CUDA
+    if (api.gpu == halide_cuda_device_interface()) {
+        select_cuda_device(cuda_index);
+    }
+#endif
+    (void)cuda_index;
+    return gpu_available(api.gpu);
+}
+
 // Picks where videos run from --device, as pycvvdp does: "auto" uses a GPU
-// if there is one (CUDA, then Vulkan), else the CPU; "cuda" or "vulkan" that
-// API only. Returns the GPU's Halide device interface, nullptr for the CPU,
-// or nullopt (after printing why) if the requested device can't be used.
-// Prints the choice.
-std::optional<const halide_device_interface_t *> choose_device(const std::string &name) {
+// if there is one (CUDA GPU 0, then Vulkan), else the CPU; "cuda" (GPU
+// options.cuda_index) or "vulkan" that API only. Returns the GPU's Halide
+// device interface, nullptr for the CPU, or nullopt (after printing why) if
+// the requested device can't be used. Prints the choice (print_header).
+std::optional<const halide_device_interface_t *> choose_device(const Options &options) {
+    const std::string &name = options.device;
     if (name == "cpu") {
-        info("Device: cpu\n");
+        print_header(options, "cpu");
         return nullptr;
     }
     const std::vector<GpuApi> apis = built_gpu_apis();
     if (name != "auto") {
         for (const GpuApi &api : apis) {
             if (name == api.name) {
-                if (!gpu_available(api.gpu)) {
-                    std::fprintf(stderr, "error: --device %s, but %s\n", api.name, api.missing);
+                const std::string label = gpu_label(api, options.cuda_index);
+                if (!api_available(api, options.cuda_index)) {
+                    if (name == "cuda" && options.cuda_index > 0) {
+                        std::fprintf(stderr, "error: --device %s, but there is no CUDA GPU %d "
+                                     "('--device ?' lists them)\n", label.c_str(),
+                                     options.cuda_index);
+                    } else {
+                        std::fprintf(stderr, "error: --device %s, but %s\n", label.c_str(),
+                                     api.missing);
+                    }
                     return std::nullopt;
                 }
-                info("Device: %s\n", api.name);
+                print_header(options, label);
                 return api.gpu;
             }
         }
@@ -1056,13 +1175,30 @@ std::optional<const halide_device_interface_t *> choose_device(const std::string
         return std::nullopt;
     }
     for (const GpuApi &api : apis) {
-        if (gpu_available(api.gpu)) {
-            info("Device: %s\n", api.name);
+        if (api_available(api, 0)) {
+            print_header(options, gpu_label(api, 0));
             return api.gpu;
         }
     }
-    info(apis.empty() ? "Device: cpu\n" : "Device: cpu (no GPU found)\n");
+    print_header(options, apis.empty() ? "cpu" : "cpu (no GPU found)");
     return nullptr;
+}
+
+// --device ?: prints the devices this build can use on this machine, e.g.
+// "Devices: cpu cuda:0 cuda:1 vulkan". CUDA GPUs are found by trying each
+// number in turn until one fails.
+void list_devices() {
+    std::printf("Devices: cpu");
+    for (const GpuApi &api : built_gpu_apis()) {
+        if (std::string(api.name) == "cuda") {
+            for (int index = 0; index < 64 && api_available(api, index); index++) {
+                std::printf(" cuda:%d", index);
+            }
+        } else if (api_available(api, 0)) {
+            std::printf(" %s", api.name);
+        }
+    }
+    std::printf("\n");
 }
 
 struct VideoPipelines {
@@ -1391,9 +1527,9 @@ std::optional<PairResult> run_videos(const Options &options) {
     }
     const std::string test_description = describe_source(*test);
     const std::string ref_description = describe_source(*ref);
-    info("Video: %s\n", test_description.c_str());
+    detail("Video: %s\n", test_description.c_str());
     if (ref_description != test_description) {
-        info("Reference: %s\n", ref_description.c_str());
+        detail("Reference: %s\n", ref_description.c_str());
     }
     // The rates: the videos' own, or --fps for both; with --temp-resample,
     // frames are compared at a common rate.
@@ -1458,7 +1594,8 @@ std::optional<PairResult> run_videos(const Options &options) {
     // --full-screen-resize, as the official's video reader does), then the
     // image metric.
     if (ended_early && known_frame_count == 1) {
-        info("One frame: scored as an image, as the official does\n");
+        print_header(options, "cpu");  // scored as an image, on the CPU
+        detail("One frame: scored as an image, as the official does\n");
         Halide::Runtime::Buffer<float, 2> rgb2dkl = cvvdp::rgb2dkl_buffer(display);
         Halide::Runtime::Buffer<float, 3> test_dkl(width, height, 3);
         Halide::Runtime::Buffer<float, 3> ref_dkl(width, height, 3);
@@ -1474,7 +1611,7 @@ std::optional<PairResult> run_videos(const Options &options) {
 
     SetupTiming setup;
     Clock::time_point start = Clock::now();
-    const std::optional<const halide_device_interface_t *> gpu = choose_device(options.device);
+    const std::optional<const halide_device_interface_t *> gpu = choose_device(options);
     setup.device_ms = ms_since(start);
     if (!gpu) {
         return std::nullopt;
@@ -1506,15 +1643,15 @@ std::optional<PairResult> run_videos(const Options &options) {
         halide_reuse_device_allocations(nullptr, true);
     }
     if (resize_mode != cvvdp::ResizeMode::None) {
-        info("Resized to the display's %dx%d\n", width, height);
+        detail("Resized to the display's %dx%d\n", width, height);
     }
     if (resample_fps) {
-        info("Resampled: test %g fps, reference %g fps, compared at %g fps\n", test_fps, ref_fps,
+        detail("Resampled: test %g fps, reference %g fps, compared at %g fps\n", test_fps, ref_fps,
              *resample_fps);
     } else if (options.fps) {
-        info("Frame rate: %g fps (--fps)\n", fps);
+        detail("Frame rate: %g fps (--fps)\n", fps);
     }
-    info("Temporal filter: %d frames, %s padding; ring buffers %.1f MB\n", fl,
+    detail("Temporal filter: %d frames, %s padding; ring buffers %.1f MB\n", fl,
          padding == cvvdp::TemporalPadding::Symmetric ? "symmetric" : "replicate",
          rings.megabytes());
     const std::optional<std::vector<double>> bands =
@@ -1621,7 +1758,7 @@ std::optional<PairResult> run_videos(const Options &options) {
         }
         info("Heatmap: %s\n", heatmap_file.c_str());
     }
-    info("Frames: %zu\n", result.q_per_frame.size());
+    detail("Frames: %zu\n", result.q_per_frame.size());
     if (options.verbose) {
         print_timing(setup, timings);
     }
@@ -1757,8 +1894,9 @@ std::optional<float> run_pair(const Options &options) {
         is_image_path(options.test_path) && !is_image_sequence_path(options.test_path);
     const bool ref_is_image =
         is_image_path(options.ref_path) && !is_image_sequence_path(options.ref_path);
-    info("ColorVideoVDP %s, display %s: %s vs %s\n", options.version->version,
-         options.display.c_str(), options.test_path.c_str(), options.ref_path.c_str());
+    // (The device and the ColorVideoVDP line come from print_header, once the
+    // device is chosen.)
+    detail("%s vs %s\n", options.test_path.c_str(), options.ref_path.c_str());
 
     const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
     const std::optional<PairResult> result =
@@ -1803,6 +1941,10 @@ int run_command(Options options) {
         std::fflush(stdout);
         cvvdp::print_display_names();
         std::fprintf(stderr, "\n");
+        return 0;
+    }
+    if (options.list_devices) {
+        list_devices();
         return 0;
     }
     std::ofstream csv;

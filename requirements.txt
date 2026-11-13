@@ -1,0 +1,8 @@
+# Python packages for building cvvdp-halide, installed into .venv in this
+# folder (CMakeLists.txt finds Halide there). See README.md:
+#   uv venv --seed --python 3.13 .venv
+#   uv pip install -r requirements.txt
+#
+# The tests and benchmarks need more (PyTorch etc.): tests/requirements.txt.
+halide==22.1.0  # the compiler for the pipelines, with its CMake files
+cmake==4.4.4    # 4.2 or newer knows Visual Studio 2026

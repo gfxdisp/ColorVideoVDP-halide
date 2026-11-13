@@ -57,7 +57,8 @@ compile_commands.json
 *.bak
 *.swp
 
-# vcpkg
+# vcpkg (cloned into .vcpkg; see README.md)
+.vcpkg/
 vcpkg_installed/
 
 # debug information files

@@ -1,4 +1,4 @@
-"""Benchmark the official PyTorch ColorVideoVDP and cvvdp_halide on the
+"""Benchmark the official PyTorch ColorVideoVDP and cvvdp-halide on the
 50-frame road videos at 720p, 1080p, 1440p and 2160p, and plot the times
 (Fig. 8 of the ColorVideoVDP paper).
 
@@ -7,7 +7,7 @@ costs. Each program does one warm-up run per resolution, which is left out,
 then --runs timed runs, which are averaged:
   - PyTorch: tests/benchmark_pytorch.py decodes the videos once, then times
     predict_video_source (GPU synchronised) runs + 1 times in one process.
-  - Halide: cvvdp_halide -i, the same comparison on runs + 1 lines in one
+  - Halide: cvvdp-halide -i, the same comparison on runs + 1 lines in one
     process (so later runs have the pipelines loaded and the GPU memory pool
     warm), each with --verbose; the time is its "metric only" line
     (padding + every frame's pipeline call + GPU wait).
@@ -65,11 +65,12 @@ def time_pytorch(args, resolution):
 
 
 def time_halide(args, resolution):
-    """cvvdp_halide's metric-only times in seconds (warm-up left out)."""
+    """cvvdp-halide's metric-only times in seconds (warm-up left out)."""
     test, ref = video_pair(resolution)
     # Forward slashes: in -i, a backslash is an escape character (as in the
     # official's shlex).
-    words = ["-t", test.as_posix(), "-r", ref.as_posix(), "--version", args.version,
+    # --metric takes the official release (model 0.5.6 is release 0.5.7).
+    words = ["-t", test.as_posix(), "-r", ref.as_posix(), "--metric", OFFICIAL[args.version],
              "--display", args.display, "--device", args.device, "--verbose"]
     line = " ".join(f'"{w}"' for w in words)
     result = subprocess.run([str(args.exe), "-i"], input="\n".join([line] * (args.runs + 1)) + "\n",
@@ -79,7 +80,7 @@ def time_halide(args, resolution):
     jods = [float(m) for m in re.findall(r"^JOD: (\S+)", result.stdout, re.MULTILINE)]
     if result.returncode != 0 or len(times) != args.runs + 1:
         error = (result.stderr.strip().splitlines() or ["?"])[-1]
-        raise RuntimeError(f"cvvdp_halide gave {len(times)} of {args.runs + 1} timings: {error}")
+        raise RuntimeError(f"cvvdp-halide gave {len(times)} of {args.runs + 1} timings: {error}")
     return times[1:], jods[-1]
 
 
@@ -95,8 +96,8 @@ def gpu_name():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("exe", type=Path, nargs="?", default=REPO / "build" / "Release" / "cvvdp_halide.exe",
-                        help="cvvdp_halide (default build/Release/cvvdp_halide.exe)")
+    parser.add_argument("exe", type=Path, nargs="?", default=REPO / "build" / "Release" / "cvvdp-halide.exe",
+                        help="cvvdp-halide (default build/Release/cvvdp-halide.exe)")
     parser.add_argument("--runs", type=int, default=5, help="timed runs per resolution (default 5)")
     parser.add_argument("--no-2160p", action="store_true", help="leave out 2160p (4K)")
     parser.add_argument("--only", choices=["pytorch", "halide"], help="benchmark only one program")

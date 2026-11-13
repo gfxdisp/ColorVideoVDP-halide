@@ -1,5 +1,5 @@
 """Time the official PyTorch ColorVideoVDP on a pair of videos, to compare
-with cvvdp_halide.
+with cvvdp-halide.
 
 Decodes both videos with PyAV first (as the other tests do; the official
 command line needs an ffmpeg executable) and keeps the frames as YUV, as
@@ -7,7 +7,7 @@ decoded. Then it times the official metric's predict_video_source on them,
 with each frame converted to RGB on the device with the official reader's own
 YUV -> RGB conversion (video_reader_yuv_pytorch.unpack) when the metric asks
 for it, as the official video_source_file does. So the timed part starts from
-YUV frames, as cvvdp_halide's does (its stage 1 is that conversion), and RAM
+YUV frames, as cvvdp-halide's does (its stage 1 is that conversion), and RAM
 stays low: a 4K 4:2:0 frame is 12 MB as YUV, 100 MB as float RGB (keeping 50
 4K frames of both videos as float RGB ran a 16 GB PC out of memory). A short
 warm-up run comes first, so one-off start-up costs (CUDA initialisation,

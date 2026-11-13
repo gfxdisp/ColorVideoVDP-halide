@@ -5,7 +5,7 @@ score with the official `cvvdp` package and with the Halide app, and fails if
 they differ by more than --tolerance.
 
 Usage:
-    python tests/compare_reference.py build/Release/cvvdp_halide.exe
+    python tests/compare_reference.py build/Release/cvvdp-halide.exe
     python tests/compare_reference.py <exe> --case parrot      # only matching cases
     python tests/compare_reference.py <exe> --pair test.png ref.png
 
@@ -130,7 +130,7 @@ def fmt(value, width, spec):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("exe", type=Path, help="path to the cvvdp_halide executable")
+    parser.add_argument("exe", type=Path, help="path to the cvvdp-halide executable")
     parser.add_argument("--work-dir", type=Path, default=REPO / "build" / "test_cases",
                         help="where the test case PNGs are written")
     parser.add_argument("--display", default="standard_4k",

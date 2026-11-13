@@ -1,10 +1,51 @@
 cmake_minimum_required(VERSION 3.28)
-project(cvvdp_halide LANGUAGES CXX)
+# The Windows preset uses vcpkg from .vcpkg in this folder (see README.md);
+# say how to get it if it's missing (before project(), which loads it).
+if (CMAKE_TOOLCHAIN_FILE AND NOT EXISTS "${CMAKE_TOOLCHAIN_FILE}")
+  message(FATAL_ERROR "No vcpkg at ${CMAKE_TOOLCHAIN_FILE}: in this folder, run\n"
+                      "  git clone https://github.com/microsoft/vcpkg .vcpkg")
+endif ()
+project(cvvdp-halide LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Halide, from the halide pip package in .venv in this folder (see
+# requirements.txt): the venv's Python says where the package is
+# (halide.install_dir()), and its CMake files are in lib/cmake there (lib64
+# on Linux). -DHalide_DIR=<folder with HalideConfig.cmake> uses another Halide.
+if (NOT Halide_DIR)
+  if (WIN32)
+    set(venv_python "${CMAKE_SOURCE_DIR}/.venv/Scripts/python.exe")
+  else ()
+    set(venv_python "${CMAKE_SOURCE_DIR}/.venv/bin/python")
+  endif ()
+  if (NOT EXISTS "${venv_python}")
+    message(FATAL_ERROR "No Python venv at ${CMAKE_SOURCE_DIR}/.venv: make it and install the "
+                        "requirements (see README.md):\n"
+                        "  uv venv --seed --python 3.13 .venv\n"
+                        "  uv pip install -r requirements.txt")
+  endif ()
+  execute_process(COMMAND "${venv_python}" -c "import halide; print(halide.install_dir())"
+                  OUTPUT_VARIABLE halide_package OUTPUT_STRIP_TRAILING_WHITESPACE
+                  RESULT_VARIABLE halide_found ERROR_QUIET)
+  if (NOT halide_found EQUAL 0)
+    message(FATAL_ERROR "The venv (${CMAKE_SOURCE_DIR}/.venv) has no halide package: run\n"
+                        "  uv pip install -r requirements.txt")
+  endif ()
+  file(TO_CMAKE_PATH "${halide_package}" halide_package)
+  foreach (libdir IN ITEMS lib lib64)
+    if (EXISTS "${halide_package}/${libdir}/cmake/Halide/HalideConfig.cmake")
+      # (FORCE: replaces a "not found" left by an earlier failed configure.)
+      set(Halide_DIR "${halide_package}/${libdir}/cmake/Halide" CACHE PATH "Halide's CMake files"
+          FORCE)
+      set(HalideAutoschedulers_DIR "${halide_package}/${libdir}/cmake/HalideAutoschedulers"
+          CACHE PATH "Halide's autoscheduler CMake files" FORCE)
+    endif ()
+  endforeach ()
+  message(STATUS "Halide: ${Halide_DIR}")
+endif ()
 # Halide 22 or newer: Halide 21's Vulkan backend passes bool kernel arguments
 # (including comparisons it hoists out of kernels) in an invalid layout, so
 # Vulkan pipelines read wrong values and give wrong JODs (Halide issue #9471,
@@ -14,18 +55,11 @@ find_package(Halide 22 REQUIRED)
 # enables formats whose CMake targets exist.
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
-# FFmpeg (libavformat, libavcodec, libavutil, libswscale), for reading and
-# writing videos:
-#   Windows: from vcpkg (its FindFFMPEG).
-#   Linux: the system's (on Ubuntu: apt install libavformat-dev
-#     libavcodec-dev libavutil-dev libswscale-dev), found with pkg-config.
-# Both set FFMPEG_INCLUDE_DIRS, FFMPEG_LIBRARY_DIRS and FFMPEG_LIBRARIES.
-if (WIN32)
-  find_package(FFMPEG REQUIRED)
-else ()
-  find_package(PkgConfig REQUIRED)
-  pkg_check_modules(FFMPEG REQUIRED libavformat libavcodec libavutil libswscale)
-endif ()
+# FFmpeg (libavformat, libavcodec, libavutil, libswscale, with libx264), for
+# reading and writing videos; like PNG and JPEG, from vcpkg (vcpkg.json; the
+# presets use it from .vcpkg), on Windows and Linux. vcpkg's FindFFMPEG sets
+# FFMPEG_INCLUDE_DIRS, FFMPEG_LIBRARY_DIRS and FFMPEG_LIBRARIES.
+find_package(FFMPEG REQUIRED)
 
 # ---- Version parameters: data/cvvdp_versions.json -> cvvdp_versions.h -------
 include(cmake/generate_versions.cmake)
@@ -243,36 +277,36 @@ endforeach ()
 # ---- Run-time: the application ---------------------------------------------
 # No Halide::Halide here: the app only needs the generated pipeline and its
 # runtime, not the large LLVM-based Halide.dll.
-add_executable(cvvdp_halide src/main.cpp src/video_reader.cpp src/image_sequence.cpp
+add_executable(cvvdp-halide src/main.cpp src/video_reader.cpp src/image_sequence.cpp
                src/wildcards.cpp
                src/video_writer.cpp src/display_model.cpp src/temporal.cpp src/bands.cpp
                src/csf.cpp src/masking.cpp)
-target_link_libraries(cvvdp_halide PRIVATE ${cvvdp_pipelines} cvvdp_runtime
+target_link_libraries(cvvdp-halide PRIVATE ${cvvdp_pipelines} cvvdp_runtime
                       Halide::ImageIO Halide::Tools)
 if (CVVDP_PROFILE)
-  target_compile_definitions(cvvdp_halide PRIVATE CVVDP_PROFILE)  # main prints the report
+  target_compile_definitions(cvvdp-halide PRIVATE CVVDP_PROFILE)  # main prints the report
 endif ()
 if (CVVDP_HEATMAP)
-  target_compile_definitions(cvvdp_halide PRIVATE CVVDP_HEATMAP)  # main offers --heatmap
+  target_compile_definitions(cvvdp-halide PRIVATE CVVDP_HEATMAP)  # main offers --heatmap
 endif ()
 if (CVVDP_CUDA)
-  target_compile_definitions(cvvdp_halide PRIVATE CVVDP_CUDA)  # main offers --device cuda
+  target_compile_definitions(cvvdp-halide PRIVATE CVVDP_CUDA)  # main offers --device cuda
 endif ()
 if (CVVDP_VULKAN)
-  target_compile_definitions(cvvdp_halide PRIVATE CVVDP_VULKAN)  # main offers --device vulkan
+  target_compile_definitions(cvvdp-halide PRIVATE CVVDP_VULKAN)  # main offers --device vulkan
 endif ()
 # src: the generated headers include src/ headers (e.g. display_models.h
 # includes display_model.h). MSVC finds those through the including .cpp's
 # folder, but GCC only looks next to the generated header and in these folders.
-target_include_directories(cvvdp_halide PRIVATE src "${CMAKE_BINARY_DIR}/generated"
+target_include_directories(cvvdp-halide PRIVATE src "${CMAKE_BINARY_DIR}/generated"
                            ${FFMPEG_INCLUDE_DIRS})
-target_link_directories(cvvdp_halide PRIVATE ${FFMPEG_LIBRARY_DIRS})
-target_link_libraries(cvvdp_halide PRIVATE ${FFMPEG_LIBRARIES})
+target_link_directories(cvvdp-halide PRIVATE ${FFMPEG_LIBRARY_DIRS})
+target_link_libraries(cvvdp-halide PRIVATE ${FFMPEG_LIBRARIES})
 
 if (MSVC)
-  target_compile_options(cvvdp_halide PRIVATE /W4 /permissive-)
+  target_compile_options(cvvdp-halide PRIVATE /W4 /permissive-)
 else ()
-  target_compile_options(cvvdp_halide PRIVATE -Wall -Wextra)
+  target_compile_options(cvvdp-halide PRIVATE -Wall -Wextra)
 endif ()
 
 # ---- Tests (run with: ctest --preset release) --------------------------------
@@ -365,7 +399,7 @@ if (CVVDP_VULKAN)
                         ${FFMPEG_LIBRARIES})
 endif ()
 
-add_test(NAME missing_ref_is_an_error COMMAND cvvdp_halide --test images/parrot.jpg
+add_test(NAME missing_ref_is_an_error COMMAND cvvdp-halide --test images/parrot.jpg
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 set_tests_properties(missing_ref_is_an_error PROPERTIES WILL_FAIL TRUE)
 
@@ -388,7 +422,7 @@ endif ()
 if (EXISTS "${CVVDP_TEST_PYTHON}")
   add_test(NAME matches_pytorch_reference
            COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_reference.py
-                   $<TARGET_FILE:cvvdp_halide>
+                   $<TARGET_FILE:cvvdp-halide>
                    --work-dir "${CMAKE_BINARY_DIR}/test_cases"
                    ${force_cpu_arg}
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
@@ -429,7 +463,7 @@ if (EXISTS "${CVVDP_TEST_PYTHON}")
   # Whole videos (stages 1-9, frame pooling, JOD) against the official metric.
   # Runs the official metric on CPU, so it takes a couple of minutes.
   add_test(NAME video_jod_matches_pytorch
-           COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_jod.py $<TARGET_FILE:cvvdp_halide>
+           COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_jod.py $<TARGET_FILE:cvvdp-halide>
                    --work-dir "${CMAKE_BINARY_DIR}/jod_cases"
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   set_tests_properties(video_jod_matches_pytorch PROPERTIES TIMEOUT 1800)

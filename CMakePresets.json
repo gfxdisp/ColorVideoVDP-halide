@@ -7,10 +7,8 @@
       "generator": "Visual Studio 18 2026",
       "architecture": "x64",
       "binaryDir": "${sourceDir}/build",
-      "toolchainFile": "$env{CVVDP_VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+      "toolchainFile": "${sourceDir}/.vcpkg/scripts/buildsystems/vcpkg.cmake",
       "cacheVariables": {
-        "Halide_DIR": "$env{HALIDE_ROOT}/lib/cmake/Halide",
-        "HalideHelpers_DIR": "$env{HALIDE_ROOT}/lib/cmake/HalideHelpers",
         "VCPKG_TARGET_TRIPLET": "x64-windows"
       }
     },
@@ -20,7 +18,6 @@
       "inherits": "windows",
       "binaryDir": "${sourceDir}/build-auto",
       "cacheVariables": {
-        "HalideAutoschedulers_DIR": "$env{HALIDE_ROOT}/lib/cmake/HalideAutoschedulers",
         "CVVDP_AUTOSCHEDULE": "ON",
         "CVVDP_HEATMAP": "OFF",
         "CVVDP_VULKAN": "OFF"
@@ -28,12 +25,13 @@
     },
     {
       "name": "linux",
-      "displayName": "Linux (make, system libraries)",
+      "displayName": "Linux (make, vcpkg)",
       "generator": "Unix Makefiles",
       "binaryDir": "${sourceDir}/build-linux",
+      "toolchainFile": "${sourceDir}/.vcpkg/scripts/buildsystems/vcpkg.cmake",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
-        "Halide_DIR": "$env{HALIDE_ROOT}/lib64/cmake/Halide"
+        "VCPKG_TARGET_TRIPLET": "x64-linux"
       }
     }
   ],

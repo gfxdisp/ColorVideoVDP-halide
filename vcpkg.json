@@ -1,0 +1,14 @@
+{
+  "$comment": "The C libraries the program uses, installed by vcpkg (cloned into .vcpkg) on the first 'cmake --preset windows' or 'cmake --preset linux'. builtin-baseline is the vcpkg commit whose library versions are used, on both systems.",
+  "name": "cvvdp-halide",
+  "builtin-baseline": "664933b8d385dfc01f4e0cdff4c7c74e71f6a740",
+  "dependencies": [
+    {
+      "name": "ffmpeg",
+      "default-features": false,
+      "features": ["avcodec", "avformat", "swscale", "x264"]
+    },
+    "libpng",
+    "libjpeg-turbo"
+  ]
+}
