@@ -1833,9 +1833,26 @@ int run_command(Options options) {
     return exit_code;
 }
 
+#ifdef CVVDP_VULKAN
+// Releases Halide's Vulkan device and instance when main returns (by any
+// return). Otherwise Halide's runtime releases them itself, in a destructor
+// that runs while the program exits, and on Linux with the NVIDIA driver that
+// crashes (segfault, after the results are printed): by then the driver's
+// Vulkan library has been shut down. Does nothing if Vulkan wasn't used.
+struct VulkanRelease {
+    VulkanRelease() = default;
+    VulkanRelease(const VulkanRelease &) = delete;
+    VulkanRelease &operator=(const VulkanRelease &) = delete;
+    ~VulkanRelease() { halide_device_release(nullptr, halide_vulkan_device_interface()); }
+};
+#endif
+
 }  // namespace
 
 int main(int argc, char **argv) {
+#ifdef CVVDP_VULKAN
+    const VulkanRelease vulkan_release;
+#endif
     const std::vector<std::string> args(argv + 1, argv + argc);
     const std::optional<Options> options = parse_args(args);
     if (!options) {

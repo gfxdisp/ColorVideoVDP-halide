@@ -9,43 +9,20 @@ the CPU or on an NVIDIA GPU.
 
 ## Performance
 
+![Processing time against frame resolution](timingH100.png)
+
 *Time to compute ColorVideoVDP 0.6.0 on a 50-frame video pair (the road video, 25 fps) at 720p,
-1080p, 1440p and 2160p, on two NVIDIA GPUs: a GTX 1070 (Windows) and an A10 (Linux, a Lambda
-cloud machine). Each point is the mean of 5 runs, after a warm-up run. Only the metric is timed:
-both programs start from decoded YUV frames in memory. Measured with `tests/run_benchmarks.py`.*
-
-<table>
-<tr>
-<th>NVIDIA GTX 1070</th>
-<th>NVIDIA A10</th>
-</tr>
-<tr>
-<td>
-
-<img src="timing1070.png" alt="Processing time against frame resolution, GTX 1070" width="100%">
+1080p, 1440p and 2160p, on an NVIDIA H100 PCIe (Linux, a Lambda cloud machine; cvvdp_halide built
+for its compute capability, 9.0). Each point is the mean of 5 runs, after a warm-up run. Only the
+metric is timed: both programs start from decoded YUV frames in memory. Measured with
+`tests/run_benchmarks.py`.*
 
 | Resolution | PyTorch | Halide | Speed-up |
 |------------|--------:|-------:|---------:|
-| 720p       | 2.85 s  | 0.96 s | 3.0×     |
-| 1080p      | 6.21 s  | 1.66 s | 3.7×     |
-| 1440p      | 11.29 s | 2.66 s | 4.2×     |
-| 2160p      | 25.30 s | 5.37 s | 4.7×     |
-
-</td>
-<td>
-
-<img src="timingA10.png" alt="Processing time against frame resolution, A10" width="100%">
-
-| Resolution | PyTorch | Halide | Speed-up |
-|------------|--------:|-------:|---------:|
-| 720p       | 0.75 s  | 0.45 s | 1.7×     |
-| 1080p      | 1.59 s  | 0.86 s | 1.8×     |
-| 1440p      | 2.81 s  | 1.44 s | 2.0×     |
-| 2160p      | 6.26 s  | 3.01 s | 2.1×     |
-
-</td>
-</tr>
-</table>
+| 720p       | 0.60 s  | 0.35 s | 1.7×     |
+| 1080p      | 1.08 s  | 0.45 s | 2.4×     |
+| 1440p      | 1.65 s  | 0.55 s | 3.0×     |
+| 2160p      | 3.94 s  | 0.87 s | 4.5×     |
 
 ## Building on Windows
 
@@ -224,6 +201,13 @@ Windows build uses.
 - **`Could not find a package configuration file provided by "Halide"`.** `HALIDE_ROOT` isn't set
   in this terminal: check with `echo $HALIDE_ROOT`, and run `source ~/.bashrc` if it's empty. Then
   delete `build-linux` (it remembers that Halide wasn't found) and run `cmake --preset linux` again.
+- **`--device vulkan` is very slow (slower than the CPU).** Vulkan isn't using the NVIDIA GPU but
+  lavapipe, Mesa's Vulkan on the CPU, because the NVIDIA driver is installed without its Vulkan
+  part. That's common on servers and cloud machines, whose drivers are often set up for CUDA only.
+  Check with `ls /usr/share/vulkan/icd.d/`: there should be an `nvidia_icd.json`. If there isn't,
+  install the driver's graphics library, in the same version as the driver (`nvidia-smi` shows
+  it), e.g. for 580: `sudo apt install libnvidia-gl-580-server` (or `libnvidia-gl-580` for the
+  desktop driver).
 
 ## Usage
 
