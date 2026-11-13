@@ -72,10 +72,7 @@ Testing/
 .venv/
 __pycache__/
 
-# High frame-rate test videos: too big for git (hundreds of MB to GB each)
-test_media/*_120fps/
-test_media/*_240fps/
-# Other test videos over GitHub's 100 MB file limit
-test_media/command_line/temp_resample/ref.mkv
-test_media/hdr_3840x2160_30fps/ref.mkv
-test_media/hdr_3840x2160_30fps/test.mkv
+# The test videos (for tests/ and the benchmarks): too big for git, so not in
+# the repository; put them here by hand.
+videos/
+test_media/

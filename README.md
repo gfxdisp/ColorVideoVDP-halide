@@ -15,7 +15,7 @@ the CPU or on an NVIDIA GPU.
 1080p, 1440p and 2160p, on an NVIDIA H100 PCIe (Linux, a Lambda cloud machine; cvvdp-halide built
 for its compute capability, 9.0). Each point is the mean of 5 runs, after a warm-up run. Only the
 metric is timed: both programs start from decoded YUV frames in memory. Measured with
-`tests/run_benchmarks.py`.*
+`tests/run_benchmarks.py` (its test videos aren't in this repository).*
 
 | Resolution | PyTorch | Halide | Speed-up |
 |------------|--------:|-------:|---------:|
@@ -187,7 +187,7 @@ others); `-DCVVDP_HEATMAP=OFF` leaves it out.
 Run it as on Windows, with `/` in paths:
 
 ```bash
-build-linux/cvvdp-halide -t videos/ferris-nearest-bicubic.mp4 -r videos/ferris-ref.mp4
+build-linux/cvvdp-halide -t images/blurry_parrot.png -r images/parrot.jpg
 ```
 
 ### Troubleshooting
@@ -215,29 +215,32 @@ official does. `cvvdp-halide --help` lists every option; they're all described
 [below](#all-options).
 
 For each pair it prints where it ran, the metric's set-up (in the official's format), the result
-and the time taken; e.g. for the 1080p road videos with `--metric 0.6.0 --device vulkan`:
+and the time taken; e.g. for the example images in `images/`:
 
 ```
-Device: vulkan
-ColorVideoVDP v0.6.0, 75.4 [pix/deg], Lpeak=200, Lblack=0.5979 [cd/m^2], (standard_4k)
-JOD: 8.336294
-Time: 1493.513 ms
+Device: cpu
+ColorVideoVDP v0.5.6, 75.4 [pix/deg], Lpeak=200, Lblack=0.5979 [cd/m^2], (standard_4k)
+JOD: 9.799397
+Time: 22.342 ms
 ```
 
 `Lblack` is the display's black level plus the ambient light it reflects. `--verbose` also prints
 the details (the inputs, the temporal filter, the spatial bands) and, for videos, where the time
 goes; `-q` prints only the JOD.
 
-Compare two images:
+Compare two images (the example images in `images/`):
 
 ```bat
 cvvdp-halide -t images/blurry_parrot.png -r images/parrot.jpg
 ```
 
-Compare two videos with model version 0.6.0, on the GPU:
+The other examples use placeholder names (`test.mp4`, `ref.mp4`, …) for your own files; the
+repository has no example videos.
+
+Compare two videos with ColorVideoVDP 0.6.0, on the GPU:
 
 ```bat
-cvvdp-halide -t videos/road-test-1080p.mkv -r videos/road-ref-1080p.mkv --metric 0.6.0 --device cuda
+cvvdp-halide -t test.mp4 -r ref.mp4 --metric 0.6.0 --device cuda
 ```
 
 Choose the display model (`-d ?` lists them):
@@ -250,7 +253,7 @@ Save a heatmap of where the differences are (`raw`, `threshold` or `supra-thresh
 `.png` for images and an `.mp4` for videos, saved in the `-o` folder:
 
 ```bat
-cvvdp-halide -t test.mp4 -r ref.mp4 --heatmap threshold -o results
+cvvdp-halide -t images/blurry_parrot.png -r images/parrot.jpg --heatmap threshold -o results
 ```
 
 Compare several pairs at once, and write the JODs to a CSV file:
@@ -285,7 +288,7 @@ Videos run on the CPU or a GPU, chosen with `--device`. Images always run on the
 | Option | What it does |
 |--------|--------------|
 | `-t`, `--test FILE...` | The test images or videos. |
-| `-r`, `--ref FILE...` | The references: as many as tests (pair *k* is test *k* with reference *k*), or one for all the tests, or several for one test. A name with a `*` is a wildcard pattern (`*`, `?`, `[...]`, e.g. `"videos/*.mp4"`), standing for its files in A–Z order; quote it so the shell doesn't expand it. |
+| `-r`, `--ref FILE...` | The references: as many as tests (pair *k* is test *k* with reference *k*), or one for all the tests, or several for one test. A name with a `*` is a wildcard pattern (`*`, `?`, `[...]`, e.g. `"clips/*.mp4"`), standing for its files in A–Z order; quote it so the shell doesn't expand it. |
 
 **The model**
 
