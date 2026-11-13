@@ -144,12 +144,12 @@ vcpkg, which builds the C libraries the program uses (FFmpeg, libpng, libjpeg-tu
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential pkg-config nasm git curl zip unzip tar
+sudo apt install -y build-essential nasm
 ```
 
-`build-essential` is the compiler and make; `nasm` assembles FFmpeg's and x264's fast code; the
-rest are what vcpkg needs to download and unpack things. Packages that are already installed are
-left as they are. (If vcpkg needs another tool on your system, it stops and names it.)
+`build-essential` is the compiler and make; `nasm` assembles FFmpeg's and x264's fast code. vcpkg
+also uses `pkg-config`, `git`, `curl`, `zip`, `unzip` and `tar`, which most Ubuntu installs
+already have; if one is missing, vcpkg stops and names it (install it with `sudo apt install`).
 
 ### 3. Install uv
 

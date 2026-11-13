@@ -1010,8 +1010,8 @@ private:
     struct Stream {
         FrameSource *reader;
         double fps;
-        int decoded = -1;    // the index of `current`
-        VideoFrame current;  // the last frame decoded
+        int decoded = -1;      // the index of `current`
+        VideoFrame current{};  // the last frame decoded (none yet)
     };
 
     PairStatus next_in_step(FramePair &pair) {
