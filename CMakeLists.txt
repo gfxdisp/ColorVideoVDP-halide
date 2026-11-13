@@ -18,21 +18,25 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if (NOT Halide_DIR)
   if (WIN32)
     set(venv_python "${CMAKE_SOURCE_DIR}/.venv/Scripts/python.exe")
+    set(make_venv "uv venv --seed --python 3.12 .venv")
+    set(install_requirements "uv pip install -r requirements.txt")
   else ()
     set(venv_python "${CMAKE_SOURCE_DIR}/.venv/bin/python")
+    set(make_venv "python3 -m venv .venv")
+    set(install_requirements ".venv/bin/pip install -r requirements.txt")
   endif ()
   if (NOT EXISTS "${venv_python}")
     message(FATAL_ERROR "No Python venv at ${CMAKE_SOURCE_DIR}/.venv: make it and install the "
                         "requirements (see README.md):\n"
-                        "  uv venv --seed --python 3.13 .venv\n"
-                        "  uv pip install -r requirements.txt")
+                        "  ${make_venv}\n"
+                        "  ${install_requirements}")
   endif ()
   execute_process(COMMAND "${venv_python}" -c "import halide; print(halide.install_dir())"
                   OUTPUT_VARIABLE halide_package OUTPUT_STRIP_TRAILING_WHITESPACE
                   RESULT_VARIABLE halide_found ERROR_QUIET)
   if (NOT halide_found EQUAL 0)
     message(FATAL_ERROR "The venv (${CMAKE_SOURCE_DIR}/.venv) has no halide package: run\n"
-                        "  uv pip install -r requirements.txt")
+                        "  ${install_requirements}")
   endif ()
   file(TO_CMAKE_PATH "${halide_package}" halide_package)
   foreach (libdir IN ITEMS lib lib64)
@@ -56,10 +60,18 @@ find_package(Halide 22 REQUIRED)
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
 # FFmpeg (libavformat, libavcodec, libavutil, libswscale, with libx264), for
-# reading and writing videos; like PNG and JPEG, from vcpkg (vcpkg.json; the
-# presets use it from .vcpkg), on Windows and Linux. vcpkg's FindFFMPEG sets
-# FFMPEG_INCLUDE_DIRS, FFMPEG_LIBRARY_DIRS and FFMPEG_LIBRARIES.
-find_package(FFMPEG REQUIRED)
+# reading and writing videos. Like PNG and JPEG:
+#   Windows: from vcpkg (vcpkg.json; the preset uses it from .vcpkg), with
+#     its FindFFMPEG.
+#   Linux: the distribution's packages (Ubuntu: apt install libavformat-dev
+#     libavcodec-dev libavutil-dev libswscale-dev), found with pkg-config.
+# Both set FFMPEG_INCLUDE_DIRS, FFMPEG_LIBRARY_DIRS and FFMPEG_LIBRARIES.
+if (WIN32)
+  find_package(FFMPEG REQUIRED)
+else ()
+  find_package(PkgConfig REQUIRED)
+  pkg_check_modules(FFMPEG REQUIRED libavformat libavcodec libavutil libswscale)
+endif ()
 
 # ---- Version parameters: data/cvvdp_versions.json -> cvvdp_versions.h -------
 include(cmake/generate_versions.cmake)

@@ -1,5 +1,5 @@
 {
-  "$comment": "The C libraries the program uses, installed by vcpkg (cloned into .vcpkg) on the first 'cmake --preset windows' or 'cmake --preset linux'. builtin-baseline is the vcpkg commit whose library versions are used, on both systems.",
+  "$comment": "The C libraries the Windows build uses, installed by vcpkg (cloned into .vcpkg) on the first 'cmake --preset windows'. builtin-baseline is the vcpkg commit whose library versions are used. Linux uses the distribution's packages instead (see README.md).",
   "name": "cvvdp-halide",
   "builtin-baseline": "664933b8d385dfc01f4e0cdff4c7c74e71f6a740",
   "dependencies": [

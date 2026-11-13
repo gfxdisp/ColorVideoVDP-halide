@@ -30,7 +30,7 @@ metric is timed: both programs start from decoded YUV frames in memory. Measured
 
 - **Visual Studio 2026** with the *Desktop development with C++* workload.
 - **Git**.
-- **uv**, which sets up the project's Python venv: Python 3.13, with Halide 22.1.0 and CMake
+- **uv**, which sets up the project's Python venv: Python 3.12, with Halide 22.1.0 and CMake
   installed in it (see `requirements.txt`).
 
 Everything else is set up inside the repository folder: the venv in `.venv`, and
@@ -44,7 +44,7 @@ Run all the commands below in the **x64 Native Tools Command Prompt for VS 2026*
 ### 2. Install uv
 
 [uv](https://docs.astral.sh/uv/) makes Python venvs, and downloads the Python version a venv
-needs if it isn't installed, so you don't need to install Python 3.13 yourself:
+needs if it isn't installed, so you don't need to install Python 3.12 yourself:
 
 ```bat
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
@@ -58,7 +58,7 @@ Open a new command prompt afterwards, so it finds `uv`.
 git clone https://github.com/gfxdisp/ColorVideoVDP-halide.git
 cd ColorVideoVDP-halide
 git clone https://github.com/microsoft/vcpkg .vcpkg
-uv venv --seed --python 3.13 .venv
+uv venv --seed --python 3.12 .venv
 uv pip install -r requirements.txt
 .venv\Scripts\activate
 ```
@@ -66,7 +66,7 @@ uv pip install -r requirements.txt
 - **vcpkg** goes into `.vcpkg` in the repository folder. The build uses it to install the C
   libraries listed in `vcpkg.json`, at the versions fixed there (and downloads the vcpkg program
   itself the first time); you don't install them yourself.
-- **The venv** goes into `.venv` (with Python 3.13, which uv downloads if needed), with Halide and
+- **The venv** goes into `.venv` (with Python 3.12, which uv downloads if needed), with Halide and
   CMake installed into it. The build finds Halide there by itself.
 - **Activating the venv** makes `cmake` mean the venv's CMake. Do it again (the last line) in each
   new command prompt you build in.
@@ -127,58 +127,48 @@ Pass these to the configure step, e.g. `cmake --preset windows -DCVVDP_CUDA=OFF`
 
 Tested on **Ubuntu 24.04**. Other distributions need the same packages, under their own names.
 
+On Linux the build uses the distribution's own packages wherever they're recent enough: the
+compiler, CMake, Python, FFmpeg, libpng and libjpeg all come from `apt`. Only Halide 22, which
+Ubuntu doesn't have, comes from pip, into a venv in the repository folder.
+
 ### 1. Requirements
 
-- **GCC**, **make**, and the tools vcpkg builds the C libraries with.
-- **uv**, which sets up the project's Python venv: Python 3.13, with Halide 22.1.0 and CMake
-  installed in it (see `requirements.txt`). Ubuntu 24.04's own Python is 3.12; uv downloads 3.13
-  for the venv, without changing the system's.
+- **GCC**, **make** and **CMake 3.28 or newer** (Ubuntu 24.04's CMake is 3.28).
+- **FFmpeg** 6 or newer (with libx264, as Ubuntu's has), **libpng** and **libjpeg** development
+  packages, found with **pkg-config**.
+- **Python 3.12 or newer** with `venv` (Ubuntu 24.04's Python is 3.12), for Halide 22.1.0.
 - For the GPU version, an NVIDIA GPU and its driver, as on Windows. The CUDA toolkit is *not*
   needed.
 
-As on Windows, everything else is set up inside the repository folder: the venv in `.venv`, and
-vcpkg, which builds the C libraries the program uses (FFmpeg, libpng, libjpeg-turbo; see
-`vcpkg.json`), in `.vcpkg`. Both systems get the same library versions.
-
-### 2. Install the build tools
+### 2. Install the packages
 
 ```bash
 sudo apt update
-sudo apt install -y build-essential nasm
+sudo apt install -y build-essential cmake pkg-config python3-venv \
+    libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libpng-dev libjpeg-dev
 ```
 
-`build-essential` is the compiler and make; `nasm` assembles FFmpeg's and x264's fast code. vcpkg
-also uses `pkg-config`, `git`, `curl`, `zip`, `unzip` and `tar`, which most Ubuntu installs
-already have; if one is missing, vcpkg stops and names it (install it with `sudo apt install`).
+`build-essential` is the compiler and make; `python3-venv` lets Python make venvs; the `-dev`
+packages are the libraries the program is built with: FFmpeg (to read videos, and write video
+heatmaps with its libx264 encoder), libpng and libjpeg (images). Packages that are already
+installed are left as they are.
 
-### 3. Install uv
-
-```bash
-curl -LsSf https://astral.sh/uv/install.sh | sh
-source $HOME/.local/bin/env
-```
-
-The second line lets this terminal find `uv` (new terminals find it by themselves).
-
-### 4. Get the code, vcpkg and the venv
+### 3. Get the code and make the venv
 
 ```bash
 git clone https://github.com/gfxdisp/ColorVideoVDP-halide.git
 cd ColorVideoVDP-halide
-git clone https://github.com/microsoft/vcpkg .vcpkg
-uv venv --seed --python 3.13 .venv
-uv pip install -r requirements.txt
-source .venv/bin/activate
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
 ```
 
-As on Windows: vcpkg goes into `.vcpkg`, and the build uses it to install the C libraries; the
-venv goes into `.venv` (with Python 3.13, which uv downloads if needed), with Halide and CMake.
-Activating the venv makes `cmake` mean the venv's CMake; do it again (the last line) in each new
-terminal you build in.
+This makes a venv in `.venv` in the repository folder, with Ubuntu's Python, and installs Halide
+into it (on Linux, `requirements.txt` installs only Halide; CMake is the system's). The build
+finds Halide there by itself, so the venv doesn't need to be activated.
 
-### 5. Build
+### 4. Build
 
-From the repository folder, with the venv active:
+From the repository folder:
 
 ```bash
 cmake --preset linux
@@ -188,10 +178,6 @@ cmake --build --preset linux-release --parallel $(nproc)
 The program is `build-linux/cvvdp-halide`. `$(nproc)` is the number of CPU cores, so that many
 build steps run at once. The [build options](#build-options) are the same as on Windows, e.g.
 `cmake --preset linux -DCVVDP_HEATMAP=OFF`.
-
-**The first configure (`cmake --preset linux`) is slow**, as on Windows: vcpkg builds FFmpeg
-(with libx264), libpng and libjpeg-turbo, once; its cache (in `~/.cache/vcpkg`) saves later build
-folders from building them again. The licence note in the Windows section applies here too.
 
 **The first build is slow**, as on Windows: each pipeline is built on a single core, so more
 cores only let more pipelines build side by side. On a 30-core cloud machine it took about 2
@@ -206,11 +192,8 @@ build-linux/cvvdp-halide -t videos/ferris-nearest-bicubic.mp4 -r videos/ferris-r
 
 ### Troubleshooting
 
-- **`cmake: command not found`.** The venv isn't active in this terminal: run
-  `source .venv/bin/activate` in the repository folder.
 - **`No Python venv at …` or `The venv … has no halide package`.** Make the venv and install the
-  requirements, as in step 4.
-- **`No vcpkg at …`.** Clone vcpkg into `.vcpkg`, as in step 4.
+  requirements, as in step 3.
 - **`--device vulkan` is very slow (slower than the CPU).** Vulkan isn't using the NVIDIA GPU but
   lavapipe, Mesa's Vulkan on the CPU, because the NVIDIA driver is installed without its Vulkan
   part. That's common on servers and cloud machines, whose drivers are often set up for CUDA only.
