@@ -35,18 +35,23 @@ int symmetric_frame_index(int frame_index, int frame_count);
 std::vector<int> padding_frame_sources(int filter_length, int frames_decoded,
                                        TemporalPadding padding);
 
+// The ring buffers' sample type (and images' A, RG, YV): 16-bit float (half
+// the memory of 32-bit; the metric pipelines convert each sample back to
+// 32-bit before using it).
+inline const halide_type_t kRingType(halide_type_float, 16);
+
 // The last fl colour-transformed frames of test and reference, as
-// (x, y, channel, slot) with 3 channels (A, RG, YV). Slots are used
-// round-robin: each new frame overwrites the oldest.
+// (x, y, channel, slot) with 3 channels (A, RG, YV), of kRingType. Slots are
+// used round-robin: each new frame overwrites the oldest.
 struct RingBuffers {
-    Halide::Runtime::Buffer<float, 4> test;
-    Halide::Runtime::Buffer<float, 4> ref;
+    Halide::Runtime::Buffer<void, 4> test;
+    Halide::Runtime::Buffer<void, 4> ref;
     int length = 0;     // fl
     int next_slot = 0;  // where the next frame goes
 
     RingBuffers(int width, int height, int filter_length)
-        : test(width, height, 3, filter_length),
-          ref(width, height, 3, filter_length),
+        : test(kRingType, width, height, 3, filter_length),
+          ref(kRingType, width, height, 3, filter_length),
           length(filter_length) {}
 
     // Returns the slot for the next frame and moves on to the one after.

@@ -486,8 +486,11 @@ public:
     Halide::GeneratorInput<Buffer<float, 2>> rgb2dkl{"rgb2dkl"};
 
     // A, RG, YV, (x, y, channel) with 3 channels: a ring slot
-    // (ring.sliced(3, slot)) or, for a one-frame video, an image buffer.
-    Halide::GeneratorOutput<Buffer<float, 3>> dkl{"dkl"};
+    // (ring.sliced(3, slot)) or, for a one-frame video, an image buffer. Its
+    // type is set by the build (the generator parameter dkl.type, see
+    // CMakeLists.txt): float32 for images, float16 for ring slots; the colour
+    // maths is float32 either way.
+    Halide::GeneratorOutput<Buffer<void, 3>> dkl{"dkl"};
 
     void generate() {
         const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma};
@@ -496,7 +499,7 @@ public:
         frame_rgb = resized_rgb(unclamped, y_plane.dim(0).extent(), y_plane.dim(1).extent(),
                                 resize_mode, dkl.dim(0).extent(), dkl.dim(1).extent(), "frame");
         Func colour = rgb_to_dkl(display_model(frame_rgb.rgb, dm, "frame"), rgb2dkl, "frame");
-        dkl(x, y, c) = colour(x, y, c);
+        dkl(x, y, c) = cast(dkl.type(), colour(x, y, c));
     }
 
     void schedule() {
@@ -539,8 +542,9 @@ public:
     Halide::GeneratorInput<float> gamma{"gamma"};
     Halide::GeneratorInput<Buffer<float, 2>> rgb2dkl{"rgb2dkl"};
 
-    // As cvvdp_colour_yuv: a ring slot, or an image buffer.
-    Halide::GeneratorOutput<Buffer<float, 3>> dkl{"dkl"};
+    // As cvvdp_colour_yuv: a ring slot, or an image buffer; float32 or
+    // float16 (dkl.type).
+    Halide::GeneratorOutput<Buffer<void, 3>> dkl{"dkl"};
 
     void generate() {
         const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma};
@@ -549,7 +553,7 @@ public:
         frame_rgb = resized_rgb(unclamped, rgb.dim(0).extent(), rgb.dim(1).extent(), resize_mode,
                                 dkl.dim(0).extent(), dkl.dim(1).extent(), "frame");
         Func colour = rgb_to_dkl(display_model(frame_rgb.rgb, dm, "frame"), rgb2dkl, "frame");
-        dkl(x, y, c) = colour(x, y, c);
+        dkl(x, y, c) = cast(dkl.type(), colour(x, y, c));
     }
 
     void schedule() {

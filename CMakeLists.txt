@@ -170,7 +170,8 @@ else ()
                       "${capability_list}")
 endif ()
 set(cuda_features cuda cuda_capability_${cuda_capability})
-set(vulkan_features vulkan vk_int8 vk_int16 vk_v13)
+# vk_float16: the ring buffers are float16 (see the colour pipelines below).
+set(vulkan_features vulkan vk_int8 vk_int16 vk_float16 vk_v13)
 set(gpu_apis "")
 if (CVVDP_CUDA)
   list(APPEND gpu_apis cuda)
@@ -199,15 +200,20 @@ option(CVVDP_HEATMAP "Build the heatmap pipelines (--heatmap)" ON)
 # Only the pipelines the benchmark uses are set up for it, so heatmaps and
 # Vulkan must be off.
 option(CVVDP_AUTOSCHEDULE "Schedule the pipelines with Halide's autoschedulers" OFF)
-set(cpu_autoschedule "")
-set(cuda_autoschedule "")
+# Each is the AUTOSCHEDULER argument and its parameters (added to the
+# libraries' PARAMS below); empty without CVVDP_AUTOSCHEDULE.
+set(cpu_autoscheduler "")
+set(cpu_autoschedule_params "")
+set(cuda_autoscheduler "")
+set(cuda_autoschedule_params "")
 if (CVVDP_AUTOSCHEDULE)
   if (CVVDP_HEATMAP OR CVVDP_VULKAN)
     message(FATAL_ERROR "CVVDP_AUTOSCHEDULE needs CVVDP_HEATMAP=OFF and CVVDP_VULKAN=OFF")
   endif ()
-  set(cpu_autoschedule AUTOSCHEDULER Halide::Adams2019 PARAMS autoscheduler.parallelism=16
-      autoscheduler.beam_size=1)
-  set(cuda_autoschedule AUTOSCHEDULER Halide::Mullapudi2016 PARAMS autoscheduler.parallelism=15
+  set(cpu_autoscheduler AUTOSCHEDULER Halide::Adams2019)
+  set(cpu_autoschedule_params autoscheduler.parallelism=16 autoscheduler.beam_size=1)
+  set(cuda_autoscheduler AUTOSCHEDULER Halide::Mullapudi2016)
+  set(cuda_autoschedule_params autoscheduler.parallelism=15
       autoscheduler.experimental_gpu_schedule=1)
 endif ()
 
@@ -232,19 +238,26 @@ add_halide_runtime(cvvdp_runtime TARGETS ${runtime_target})
 # for each GPU API, cvvdp_colour_yuv_<api>_* and cvvdp_colour_rgb_<api>_*
 # (images use the CPU ones). Each generator's schedule() picks the GPU
 # schedule when the target has a GPU.
+# Output type (dkl.type): float16. The temporal filter's stored frames (the
+# ring buffers, fl frames each of test and reference) and images' A, RG, YV
+# are float16, which halves their memory (e.g. 1080p at 60 fps: ~850 MB ->
+# ~425 MB) and changes the per-frame Q by under 0.04%. The metric pipelines
+# read float16 and do all their maths in float32.
 set(cvvdp_pipelines "")
 foreach (format IN ITEMS yuv rgb)
   foreach (bits IN ITEMS u8 u16)
     add_halide_library(cvvdp_colour_${format}_${bits} FROM cvvdp_colour.generator
                        GENERATOR cvvdp_colour_${format}_${bits}
-                       ${cpu_autoschedule}
+                       ${cpu_autoscheduler}
+                       PARAMS dkl.type=float16 ${cpu_autoschedule_params}
                        USE_RUNTIME cvvdp_runtime)
     list(APPEND cvvdp_pipelines cvvdp_colour_${format}_${bits})
     foreach (api IN LISTS gpu_apis)
       add_halide_library(cvvdp_colour_${format}_${api}_${bits} FROM cvvdp_colour.generator
                          GENERATOR cvvdp_colour_${format}_${bits}
                          FEATURES ${${api}_features}
-                         ${${api}_autoschedule}
+                         ${${api}_autoscheduler}
+                         PARAMS dkl.type=float16 ${${api}_autoschedule_params}
                          USE_RUNTIME cvvdp_runtime)
       list(APPEND cvvdp_pipelines cvvdp_colour_${format}_${api}_${bits})
     endforeach ()
@@ -262,8 +275,12 @@ if (CVVDP_HEATMAP)
 endif ()
 foreach (pipeline IN LISTS metric_pipelines)
   set(features "")
+  # The frame pipelines read the float16 ring buffers (test_ring.type,
+  # ref_ring.type).
+  set(ring_params "")
   if (pipeline MATCHES "^frame")
     set(features ${frame_features})
+    set(ring_params test_ring.type=float16 ref_ring.type=float16)
   endif ()
   if (features)
     set(features FEATURES ${features})
@@ -271,7 +288,8 @@ foreach (pipeline IN LISTS metric_pipelines)
   add_halide_library(cvvdp_${pipeline} FROM cvvdp_metric.generator
                      GENERATOR cvvdp_${pipeline}
                      ${features}
-                     ${cpu_autoschedule}
+                     ${cpu_autoscheduler}
+                     PARAMS ${ring_params} ${cpu_autoschedule_params}
                      USE_RUNTIME cvvdp_runtime)
   list(APPEND cvvdp_pipelines cvvdp_${pipeline})
   if (pipeline MATCHES "^frame")
@@ -279,7 +297,8 @@ foreach (pipeline IN LISTS metric_pipelines)
       add_halide_library(cvvdp_${pipeline}_${api} FROM cvvdp_metric.generator
                          GENERATOR cvvdp_${pipeline}
                          FEATURES ${${api}_features} ${frame_features}
-                         ${${api}_autoschedule}
+                         ${${api}_autoscheduler}
+                         PARAMS ${ring_params} ${${api}_autoschedule_params}
                          USE_RUNTIME cvvdp_runtime)
       list(APPEND cvvdp_pipelines cvvdp_${pipeline}_${api})
     endforeach ()

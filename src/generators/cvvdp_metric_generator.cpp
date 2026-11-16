@@ -66,14 +66,26 @@ Func temporal_channels(const Ring &ring, const Expr &write_ring_index, const Fil
     Expr source = select(ch == 3, 0, min(ch, 2));
 
     Func temporal(name + "_temporal");
+    // The ring's samples are float16 (set by the build, see test_ring): they're
+    // read as float32, and the filtering is float32.
     // The newest frame's term first, then the older frames' (the same order
     // of additions as before the colour stages moved to their own pipeline).
-    temporal(x, y, ch) = filters(0, ch) * ring(x, y, source, write_ring_index);
+    temporal(x, y, ch) = filters(0, ch) * cast<float>(ring(x, y, source, write_ring_index));
     // Halide's % never returns a negative result (unlike C++'s), so slots
     // before 0 wrap round to the end of the ring.
     RDom j(1, fl - 1, name + "_j");
-    temporal(x, y, ch) += filters(j, ch) * ring(x, y, source, (write_ring_index - j) % fl);
+    temporal(x, y, ch) +=
+        filters(j, ch) * cast<float>(ring(x, y, source, (write_ring_index - j) % fl));
     return temporal;
+}
+
+// An image's float16 A, RG, YV (x, y, c), as float32: images skip stage 4,
+// so the pyramid reads the colour pipeline's float16 output through this.
+Func as_float32(const Func &in, const std::string &name) {
+    Var x("x"), y("y"), c("c");
+    Func out(name + "_float32");
+    out(x, y, c) = cast<float>(in(x, y, c));
+    return out;
 }
 
 // ---- Stage 5: spatial decomposition (Laplacian pyramid, weber_g1 contrast) ---------
@@ -1134,8 +1146,10 @@ public:
     // The whole ring buffers of A, RG, YV (x, y, channel, slot), read-only.
     // The colour pipelines have written the newest frames into slot
     // write_ring_index; the other fl-1 slots hold the frames before them.
-    Input<Buffer<float, 4>> test_ring{"test_ring"};
-    Input<Buffer<float, 4>> ref_ring{"ref_ring"};
+    // float16: set by the build (the generator parameters test_ring.type and
+    // ref_ring.type, see CMakeLists.txt).
+    Input<Buffer<void, 4>> test_ring{"test_ring"};
+    Input<Buffer<void, 4>> ref_ring{"ref_ring"};
     Input<int> write_ring_index{"write_ring_index"};  // the newest frame's slot
     // The 4 temporal filters, (fl, 4): see temporal_channels().
     Input<Buffer<float, 2>> temporal_filters{"temporal_filters"};
@@ -1256,8 +1270,8 @@ private:
 class CvvdpFrameHeatmap : public Generator<CvvdpFrameHeatmap> {
 public:
     // As cvvdp_frame.
-    Input<Buffer<float, 4>> test_ring{"test_ring"};
-    Input<Buffer<float, 4>> ref_ring{"ref_ring"};
+    Input<Buffer<void, 4>> test_ring{"test_ring"};
+    Input<Buffer<void, 4>> ref_ring{"ref_ring"};
     Input<int> write_ring_index{"write_ring_index"};
     Input<Buffer<float, 2>> temporal_filters{"temporal_filters"};
     Input<int> band_count{"band_count", 1, 1, cvvdp::kMaxBands};
@@ -1349,9 +1363,9 @@ class CvvdpImage : public Generator<CvvdpImage> {
 public:
     // Test and reference A, RG, YV (x, y, channel), 3 channels, from the
     // colour pipelines (cvvdp_colour_rgb for an image, cvvdp_colour_yuv for a
-    // one-frame video).
-    Input<Buffer<float, 3>> test{"test"};
-    Input<Buffer<float, 3>> ref{"ref"};
+    // one-frame video); float16, read as float32 (as_float32).
+    Input<Buffer<float16_t, 3>> test{"test"};
+    Input<Buffer<float16_t, 3>> ref{"ref"};
     // Stages 5-9: the same model inputs as cvvdp_frame (see there), minus the
     // ring buffers, temporal filters and ch_trans_w (no transient channel).
     Input<int> band_count{"band_count", 1, 1, cvvdp::kMaxBands};
@@ -1381,8 +1395,8 @@ public:
         const int channels = 3;
         Expr width = test.dim(0).extent();
         Expr height = test.dim(1).extent();
-        test_pyr = spatial_decomposition(test, width, height, band_count, "test");
-        ref_pyr = spatial_decomposition(ref, width, height, band_count, "ref");
+        test_pyr = spatial_decomposition(as_float32(test, "test"), width, height, band_count, "test");
+        ref_pyr = spatial_decomposition(as_float32(ref, "ref"), width, height, band_count, "ref");
         const Sensitivities sensitivities = contrast_sensitivity(
             test_pyr, ref_pyr, csf_curves, lum_adapt_reference, csf_extrapolate);
         differences = masked_differences(test_pyr, ref_pyr, sensitivities, band_count,
@@ -1427,8 +1441,8 @@ private:
 class CvvdpImageHeatmap : public Generator<CvvdpImageHeatmap> {
 public:
     // As cvvdp_image.
-    Input<Buffer<float, 3>> test{"test"};
-    Input<Buffer<float, 3>> ref{"ref"};
+    Input<Buffer<float16_t, 3>> test{"test"};
+    Input<Buffer<float16_t, 3>> ref{"ref"};
     Input<int> band_count{"band_count", 1, 1, cvvdp::kMaxBands};
     Input<Buffer<float, 3>> csf_curves{"csf_curves"};
     Input<bool> lum_adapt_reference{"lum_adapt_reference"};
@@ -1459,8 +1473,8 @@ public:
         const int channels = 3;
         Expr width = test.dim(0).extent();
         Expr height = test.dim(1).extent();
-        test_pyr = spatial_decomposition(test, width, height, band_count, "test");
-        ref_pyr = spatial_decomposition(ref, width, height, band_count, "ref");
+        test_pyr = spatial_decomposition(as_float32(test, "test"), width, height, band_count, "test");
+        ref_pyr = spatial_decomposition(as_float32(ref, "ref"), width, height, band_count, "ref");
         const Sensitivities sensitivities = contrast_sensitivity(
             test_pyr, ref_pyr, csf_curves, lum_adapt_reference, csf_extrapolate);
         differences = masked_differences(test_pyr, ref_pyr, sensitivities, band_count,
@@ -1476,7 +1490,7 @@ public:
         map = heatmap_map(differences, test_pyr, band_count, Expr(0.0f), baseband_weight, image_int,
                           jod_a, jod_exp, channels);
         Func test_luminance("test_luminance");
-        test_luminance(x, y) = test(x, y, 0);
+        test_luminance(x, y) = cast<float>(test(x, y, 0));
         tone = tone_map(test_luminance, width, height);
         heatmap(x, y, c) = colour_heatmap(map.loss, tone.result, heatmap_type, raw_scale)(x, y, c);
     }

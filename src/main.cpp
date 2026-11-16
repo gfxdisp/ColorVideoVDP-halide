@@ -706,7 +706,8 @@ struct ColourPipeline {
 };
 
 // The colour pipeline for frames that are R'G'B' (rgb) or Y'CbCr, with
-// samples of bit_depth bits; on the CPU (gpu nullptr) or the GPU.
+// samples of bit_depth bits; on the CPU (gpu nullptr) or the GPU. They all
+// output float16 (cvvdp::kRingType): ring slots, or image buffers.
 ColourPipeline colour_pipeline(bool rgb, int bit_depth, const halide_device_interface_t *gpu) {
     const bool is_16_bit = bit_depth > 8;
     ColourPipeline c;
@@ -751,11 +752,12 @@ ColourPipeline colour_pipeline(const FrameSource &source, const halide_device_in
 // Stages 1-3 for one frame: its A, RG, YV into `out`, (x, y, channel) with 3
 // channels, at out's size (with resize_mode, a cvvdp::ResizeMode value, the
 // frame is scaled to it; with None it must be the frame's size). `out` is a
-// ring slot (videos) or an image buffer. Returns false (after printing why)
-// on error. (rgb2dkl isn't const: the pipelines take halide_buffer_t *.)
+// ring slot (videos) or an image buffer, both float16 (cvvdp::kRingType). Returns
+// false (after printing why) on error. (rgb2dkl isn't const: the pipelines
+// take halide_buffer_t *.)
 bool run_colour_pipeline(const ColourPipeline &c, VideoFrame &frame, int resize_mode,
                          const cvvdp::DisplayParams &dm, Halide::Runtime::Buffer<float, 2> &rgb2dkl,
-                         Halide::Runtime::Buffer<float, 3> &out) {
+                         halide_buffer_t *out) {
     const int eotf = static_cast<int>(dm.eotf);
     int err = 0;
     if (c.rgb) {
@@ -776,12 +778,12 @@ bool run_colour_pipeline(const ColourPipeline &c, VideoFrame &frame, int resize_
 // ---- Images ----------------------------------------------------------------------
 
 // Stages 4-9 (and 10, the heatmap) for an image pair, from their A, RG, YV
-// (x, y, channel; 3 channels, the same size): the image Q (one "frame") and,
+// (x, y, channel; 3 channels, the same size, float16): the image Q (one "frame") and,
 // with --distogram, its band Q; or nullopt on error. Also used for one-frame
 // videos, which the official scores as images.
 std::optional<PairResult> score_images(const Options &options,
-                                       Halide::Runtime::Buffer<float, 3> &test_dkl,
-                                       Halide::Runtime::Buffer<float, 3> &ref_dkl) {
+                                       Halide::Runtime::Buffer<void, 3> &test_dkl,
+                                       Halide::Runtime::Buffer<void, 3> &ref_dkl) {
     const int width = test_dkl.width();
     const int height = test_dkl.height();
     const std::optional<std::vector<double>> bands =
@@ -902,8 +904,8 @@ std::optional<PairResult> run_images(const Options &options) {
     //      doesn't either). ----
     Halide::Runtime::Buffer<float, 2> rgb2dkl = cvvdp::rgb2dkl_buffer(options.display_params);
     const int no_resize = static_cast<int>(cvvdp::ResizeMode::None);
-    Halide::Runtime::Buffer<float, 3> test_dkl(test->width(), test->height(), 3);
-    Halide::Runtime::Buffer<float, 3> ref_dkl(ref->width(), ref->height(), 3);
+    Halide::Runtime::Buffer<void, 3> test_dkl(cvvdp::kRingType, test->width(), test->height(), 3);
+    Halide::Runtime::Buffer<void, 3> ref_dkl(cvvdp::kRingType, ref->width(), ref->height(), 3);
     VideoFrame test_frame;
     test_frame.is_rgb = true;
     test_frame.rgb = interleaved_copy(*test);
@@ -1309,8 +1311,8 @@ void keep_on_gpu(BufferType &buffer) {
 // (one slot, as a 3D view with no copy), so Halide writes straight into it.
 // Returns false on error.
 bool run_colour(VideoPipelines &p, const ColourPipeline &colour, VideoFrame &frame,
-                Halide::Runtime::Buffer<float, 4> &ring, int slot) {
-    Halide::Runtime::Buffer<float, 3> ring_write_slot = ring.sliced(3, slot);
+                Halide::Runtime::Buffer<void, 4> &ring, int slot) {
+    Halide::Runtime::Buffer<void, 3> ring_write_slot = ring.sliced(3, slot);
     if (!run_colour_pipeline(colour, frame, p.resize_mode, p.display, p.rgb2dkl, ring_write_slot)) {
         return false;
     }
@@ -1597,8 +1599,8 @@ std::optional<PairResult> run_videos(const Options &options) {
         print_header(options, "cpu");  // scored as an image, on the CPU
         detail("One frame: scored as an image, as the official does\n");
         Halide::Runtime::Buffer<float, 2> rgb2dkl = cvvdp::rgb2dkl_buffer(display);
-        Halide::Runtime::Buffer<float, 3> test_dkl(width, height, 3);
-        Halide::Runtime::Buffer<float, 3> ref_dkl(width, height, 3);
+        Halide::Runtime::Buffer<void, 3> test_dkl(cvvdp::kRingType, width, height, 3);
+        Halide::Runtime::Buffer<void, 3> ref_dkl(cvvdp::kRingType, width, height, 3);
         const int resize = static_cast<int>(resize_mode);
         if (!run_colour_pipeline(colour_pipeline(*test, nullptr), lookahead[0].test, resize, display,
                                  rgb2dkl, test_dkl) ||
