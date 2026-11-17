@@ -692,32 +692,75 @@ void schedule_masking_gpu(const std::vector<MaskingLevel> &levels) {
     }
 }
 
-// The GPU version of schedule_pooling, the same two splits:
-//   1. each level's sum into one sum per row, rows(row, c);
-//   2. each row's sum into kGpuLanes partial sums, lanes(lane, row, c):
-//      pixel x goes to lane x % kGpuLanes.
-// lanes is one kernel with a thread per (lane, row), in 32 x 8 blocks, each
-// summing every kGpuLanes-th pixel of its row (this is where D and everything
-// inline before it is evaluated); rows adds the lanes, a thread per row; a
-// single thread adds the rows. q, the frame's value from all the sums, is
-// computed by a single thread too, so nothing is copied back to the CPU but
-// that one float.
+// The GPU band sums' tiles: a GPU block of kSumThreadsX x kSumThreadsY
+// threads sums a tile of kSumThreadsX columns x kSumThreadsY *
+// kSumRowsPerThread rows, each thread one column at kSumRowsPerThread rows.
+constexpr int kSumThreadsX = 32;
+constexpr int kSumThreadsY = 8;
+constexpr int kSumRowsPerThread = 8;
+
+// The GPU version of schedule_pooling: each level's sum in two kernels, in
+// three splits (Halide's rfactor), so every addition happens in a fixed order
+// and Q is the same on every run:
+//   Kernel 1, a GPU block per tile (32 columns x 64 rows):
+//     threads(c, block_x, block_y, thread_x, thread_y): each thread's sum of
+//       its column of the tile at rows thread_y, thread_y + 8, ..., all
+//       channels, in shared memory. This is where D and everything inline
+//       before it is evaluated; neighbouring threads read neighbouring
+//       columns, which GPU memory reads fastest.
+//     blocks(c, block_x, block_y): the tile's sum, its 256 thread sums added
+//       by a thread per channel. Stored: one value per tile and channel.
+//   Kernel 2, a GPU block per channel:
+//     columns(c, column): each column of tiles' sum, a thread per column, in
+//       shared memory; then one thread adds the columns into the level's sum.
+// (Each stored Func's first definition, setting it to 0, is a small kernel of
+// its own.) q, the frame's value from all the sums, is computed by a single
+// thread, so nothing is copied back to the CPU but that one float.
 void schedule_pooling_gpu(const PoolingFuncs &pooling) {
     for (int b = 0; b < cvvdp::kMaxBands; b++) {
         Func sum = pooling.band_sum[b];
         const RDom &pixels = pooling.pixels[b];
-        // In gpu_tile, the original variables number the blocks and the
-        // *_thread ones the threads in each block.
-        Var row("row"), lane("lane"), row_thread("row_thread"), lane_thread("lane_thread");
-        RVar x_group("x_group"), x_lane("x_lane");
-        Func rows = sum.update().rfactor(pixels.y, row);
-        Func lanes = rows.update().split(pixels.x, x_group, x_lane, kGpuLanes).rfactor(x_lane, lane);
+        const std::string name = sum.name();
+        Var c = sum.args()[0];
+        RVar rx_block(name + "_rx_block"), rx_thread(name + "_rx_thread");
+        RVar ry_block(name + "_ry_block"), ry_in_block(name + "_ry_in_block");
+        RVar ry_step(name + "_ry_step"), ry_thread(name + "_ry_thread");
+        Var block_x(name + "_block_x"), block_y(name + "_block_y");
+        Var thread_x(name + "_thread_x"), thread_y(name + "_thread_y");
+        Var column(name + "_column");
+
+        // The splits. Pixel x is column rx_thread of tile rx_block; pixel y is
+        // row ry_in_block of tile ry_block, and ry_in_block is row ry_thread
+        // of the thread's step ry_step.
+        Func blocks = sum.update()
+                          .split(pixels.x, rx_block, rx_thread, kSumThreadsX, kTail)
+                          .split(pixels.y, ry_block, ry_in_block, kSumThreadsY * kSumRowsPerThread,
+                                 kTail)
+                          .rfactor({{rx_block, block_x}, {ry_block, block_y}});
+        Func threads = blocks.update()
+                           .split(ry_in_block, ry_step, ry_thread, kSumThreadsY, kTail)
+                           .rfactor({{rx_thread, thread_x}, {ry_thread, thread_y}});
+        Func columns = sum.update().rfactor(rx_block, column);
+
+        // Kernel 1. (The reorders put the channel loop inside the tile loops:
+        // rfactor's new variables come before c, so c would be outermost.)
+        blocks.compute_root().reorder(c, block_x, block_y).gpu_blocks(block_x, block_y);
+        blocks.update()
+            .reorder(rx_thread, ry_thread, c, block_x, block_y)
+            .gpu_blocks(block_x, block_y)
+            .gpu_threads(c);
+        threads.compute_at(blocks, block_x)
+            .store_in(MemoryType::GPUShared)
+            .gpu_threads(thread_x, thread_y);
+        threads.update()
+            .reorder(c, ry_step, block_x, block_y, thread_x, thread_y)
+            .gpu_threads(thread_x, thread_y);
+
+        // Kernel 2.
         sum.compute_root().gpu_single_thread();
-        sum.update().gpu_single_thread();
-        rows.compute_root().gpu_tile(row, row_thread, kGpuThreads1d, kTail);
-        rows.update().gpu_tile(row, row_thread, kGpuThreads1d, kTail);
-        lanes.compute_root().gpu_tile(lane, row, lane_thread, row_thread, kGpuLanes, 8, kTail);
-        lanes.update().gpu_tile(lane, row, lane_thread, row_thread, kGpuLanes, 8, kTail);
+        sum.update().gpu_blocks(c);
+        columns.compute_at(sum, c).store_in(MemoryType::GPUShared).gpu_threads(column);
+        columns.update().gpu_threads(column);
     }
 }
 
