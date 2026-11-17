@@ -32,6 +32,20 @@ inline void store_vectorized(Halide::Func f, int vector_size) {
     f.compute_root().vectorize(x, vector_size, kTail).parallel(y, kRowsPerTask, kTail);
 }
 
+// A separable filter's result and its first (vertical) pass on the CPU. The
+// result is stored as store_vectorized. The first pass isn't stored over the
+// whole level: each strip of kRowsPerTask rows of the result computes just
+// the part of the first pass that strip reads, uses it, and throws it away.
+// That part is small enough to stay in the CPU cache, and there's no
+// full-size buffer to allocate and free for it.
+inline void store_vectorized_with_first_pass(Halide::Func result, Halide::Func first_pass,
+                                             int vector_size) {
+    store_vectorized(result, vector_size);
+    // After store_vectorized's parallel(y, ...), y numbers the strips.
+    Halide::Var strip = result.args()[1];
+    first_pass.compute_at(result, strip).vectorize(first_pass.args()[0], vector_size, kTail);
+}
+
 // ---- GPU (CUDA, Vulkan) -----------------------------------------------------------------
 //
 // On a GPU every stored (compute_root) Func, or each stage of one, becomes
@@ -56,6 +70,30 @@ inline void gpu_store(Halide::Func f) {
         f.reorder(f.args()[2], x, y);
     }
     f.gpu_tile(x, y, xi, yi, kGpuTile, kGpuTile, kTail);
+}
+
+// A separable filter's result and its first (vertical) pass on the GPU, as
+// one kernel. The result is a kernel as gpu_store makes it. The first pass
+// isn't a kernel of its own with a full-size buffer: each block first
+// computes the part of it that its tile reads (the tile's 16 rows, and the
+// columns the horizontal taps reach, a few more than 16) into the block's
+// shared memory (fast on-chip memory each block has), then computes its tile
+// of the result from there.
+// The block's 16 x 16 threads compute the first pass too: a thread per
+// (column, row), in steps of 16 columns, every channel inside the thread.
+// (The first pass's 16 rows are the tile's: every result here reads its first
+// pass on its own row.)
+inline void gpu_store_with_first_pass(Halide::Func result, Halide::Func first_pass) {
+    gpu_store(result);
+    // After gpu_store's gpu_tile, the result's x numbers the blocks along x.
+    Halide::Var block_x = result.args()[0];
+    Halide::Var x = first_pass.args()[0], y = first_pass.args()[1], c = first_pass.args()[2];
+    Halide::Var xo(first_pass.name() + "_xo"), xi(first_pass.name() + "_xi");
+    first_pass.compute_at(result, block_x)
+        .store_in(Halide::MemoryType::GPUShared)
+        .split(x, xo, xi, kGpuTile, kTail)
+        .reorder(c, xi, y, xo)
+        .gpu_threads(xi, y);
 }
 
 }  // namespace cvvdp::schedule

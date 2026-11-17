@@ -295,32 +295,26 @@ SpatialPyramid spatial_decomposition(const Func &channels, const Expr &width, co
     return pyr;
 }
 
-// A simple CPU schedule for a pyramid: every Gaussian level, every expanded
-// level and the first pass of each are computed once over their whole level
-// and stored, x in vectors and rows in parallel (store_vectorized). (Left
-// inline, Halide would recompute each level inside every read of the next,
-// which grows exponentially with the number of levels.) contrast and
-// log_background stay inline: they are computed where they're read. The
-// baseband mean (a single value) is summed on one thread.
+// A simple CPU schedule for a pyramid: every Gaussian level and every
+// expanded level is computed once over its whole level and stored, x in
+// vectors and rows in parallel (store_vectorized). (Left inline, Halide would
+// recompute each level inside every read of the next, which grows
+// exponentially with the number of levels.) The first (vertical) pass of each
+// is computed inside each strip of rows of it, not stored
+// (store_vectorized_with_first_pass). contrast and log_background stay
+// inline: they are computed where they're read. The baseband mean (a single
+// value) is summed on one thread.
 void schedule_pyramid(const SpatialPyramid &pyr, int vector_size) {
     for (int b = 0; b < cvvdp::kMaxBands; b++) {
         // g[0] is the input: its producer schedules it.
-        std::vector<Func> funcs = {pyr.baseband_mean[b]};
         if (b > 0) {
-            funcs.push_back(pyr.gaussian[b]);
-            funcs.push_back(pyr.reduce_vertical[b]);
+            store_vectorized_with_first_pass(pyr.gaussian[b], pyr.reduce_vertical[b], vector_size);
         }
         if (pyr.expanded[b].defined()) {
-            funcs.push_back(pyr.expanded[b]);
-            funcs.push_back(pyr.expand_vertical[b]);
+            store_vectorized_with_first_pass(pyr.expanded[b], pyr.expand_vertical[b], vector_size);
         }
-        for (Func f : funcs) {
-            if (f.dimensions() >= 2) {
-                store_vectorized(f, vector_size);
-            } else {
-                f.compute_root();
-            }
-        }
+        Func mean = pyr.baseband_mean[b];
+        mean.compute_root();
     }
 }
 
@@ -339,18 +333,18 @@ void schedule_level_sum_gpu(Func sum, const RDom &pixels) {
     sum.update().gpu_single_thread();
 }
 
-// The GPU version of schedule_pyramid: the same Funcs stored, each as a GPU
-// kernel (gpu_store). The baseband mean's sum is split by rows; the mean
-// itself (the sum divided by the pixel count) stays inline.
+// The GPU version of schedule_pyramid: every Gaussian level and every
+// expanded level is a GPU kernel, with its first (vertical) pass computed
+// inside it in shared memory (gpu_store_with_first_pass). The baseband mean's
+// sum is split by rows; the mean itself (the sum divided by the pixel count)
+// stays inline.
 void schedule_pyramid_gpu(const SpatialPyramid &pyr) {
     for (int b = 0; b < cvvdp::kMaxBands; b++) {
         if (b > 0) {
-            gpu_store(pyr.gaussian[b]);
-            gpu_store(pyr.reduce_vertical[b]);
+            gpu_store_with_first_pass(pyr.gaussian[b], pyr.reduce_vertical[b]);
         }
         if (pyr.expanded[b].defined()) {
-            gpu_store(pyr.expanded[b]);
-            gpu_store(pyr.expand_vertical[b]);
+            gpu_store_with_first_pass(pyr.expanded[b], pyr.expand_vertical[b]);
         }
         schedule_level_sum_gpu(pyr.baseband_sum[b], pyr.baseband_pixels[b]);
     }
@@ -671,27 +665,29 @@ void schedule_pooling(const PoolingFuncs &pooling, int vector_size) {
 }
 
 // A simple CPU schedule for stage 7: the masker (read by every tap of the
-// blur), the blur's first pass and the masker powers (read by every channel's
-// cross-channel sum) are each computed once over their level and stored, x
-// in vectors and rows in parallel (store_vectorized).
+// blur) and the masker powers (read by every channel's cross-channel sum) are
+// each computed once over their level and stored, x in vectors and rows in
+// parallel (store_vectorized). The blur's first (vertical) pass is computed
+// inside each strip of rows of the masker powers, not stored
+// (store_vectorized_with_first_pass). The last level has no masking (it can
+// only be the baseband), so its Funcs are undefined.
 void schedule_masking(const std::vector<MaskingLevel> &levels, int vector_size) {
     for (const MaskingLevel &level : levels) {
-        for (Func f : {level.masker, level.blur_vertical, level.masker_power}) {
-            if (f.defined()) {
-                store_vectorized(f, vector_size);
-            }
+        if (level.masker.defined()) {
+            store_vectorized(level.masker, vector_size);
+            store_vectorized_with_first_pass(level.masker_power, level.blur_vertical, vector_size);
         }
     }
 }
 
-// The GPU version of schedule_masking: the same three Funcs stored, each as
-// a GPU kernel.
+// The GPU version of schedule_masking: the masker and the masker powers are
+// each a GPU kernel, the blur's first pass computed inside the masker powers'
+// kernel in shared memory (gpu_store_with_first_pass).
 void schedule_masking_gpu(const std::vector<MaskingLevel> &levels) {
     for (const MaskingLevel &level : levels) {
-        for (Func f : {level.masker, level.blur_vertical, level.masker_power}) {
-            if (f.defined()) {
-                gpu_store(f);
-            }
+        if (level.masker.defined()) {
+            gpu_store(level.masker);
+            gpu_store_with_first_pass(level.masker_power, level.blur_vertical);
         }
     }
 }
