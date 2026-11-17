@@ -1,0 +1,127 @@
+"""Draw a distogram from cvvdp_halide's distogram data.
+
+A distogram shows where in time, and in which spatial frequency band and
+channel, the test differs visibly from the reference: one strip per channel
+(A-sust, RG, YV and, for video, A-trans), frames left to right, bands bottom
+(baseband, "BB") to top (highest frequency), coloured by the JODs lost.
+
+    cvvdp_halide -t test.mp4 -r ref.mp4 -g -o results
+    python scripts/plot_distogram.py results/test_distogram.json
+
+This saves results/test_distogram.png (or the --output file). Needs numpy and
+matplotlib; cvvdp_halide itself doesn't.
+
+The drawing code is the official ColorVideoVDP's export_distogram
+(pycvvdp/cvvdp_metric.py, https://github.com/gfxdisp/ColorVideoVDP), changed
+only to read the JSON and to use numpy instead of PyTorch, so it draws the
+same figure as the official's -g:
+
+    ColorVideoVDP: Copyright (c) 2024 Graphics and Displays group.
+    MIT License (see the official repository's LICENSE).
+"""
+
+import argparse
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+
+
+def met2jod(Q, jod_a, jod_exp):
+    """The official met2jod: Q to JODs, a straight line below Q_t = 0.1 (so it
+    differentiates well near 0), 10 - jod_a * Q^jod_exp above it."""
+    Q_t = 0.1
+    jod_a_p = jod_a * (Q_t ** (jod_exp - 1.))
+    return np.where(Q <= Q_t, 10. - jod_a_p * Q, 10. - jod_a * np.power(Q, jod_exp))
+
+
+def export_distogram(data, fname, jod_max=None, base_size=6):
+    """The official export_distogram, from the JSON's data."""
+    try:
+        import matplotlib.pyplot as plt
+        import matplotlib.ticker as ticker
+        from matplotlib.colors import Normalize
+    except ImportError:
+        raise RuntimeError('matplotlib is missing. Please install it before exporting distograms.')
+
+    # Q_per_ch[channel, frame, sp_band] (the official's [batch, channel, frame,
+    # sp_band] without the batch; the JSON's is [frame][channel][band]).
+    Q_per_ch = np.array(data["q_per_ch"], dtype=np.float64).transpose(1, 0, 2)
+    ch_no = Q_per_ch.shape[0]
+
+    is_image = (Q_per_ch.shape[1] == 1)
+
+    # The baseband and channel weights (the official's get_ch_weights:
+    # 1, ch_chrom_w, ch_chrom_w, ch_trans_w), times the channel count.
+    baseband_weight = np.array(data["baseband_weight"][0:ch_no])
+    ch_weights = np.array([1., data["ch_chrom_w"], data["ch_chrom_w"], data["ch_trans_w"]])[0:ch_no]
+    Q_per_ch[:, :, -1] *= baseband_weight.reshape(-1, 1)
+    Q_per_ch *= ch_weights.reshape(-1, 1, 1) * ch_no
+    dmap = 10. - met2jod(Q_per_ch, data["jod_a"], data["jod_exp"])
+
+    if jod_max is None:
+        jod_max = math.ceil(dmap.max())
+
+    dmap /= jod_max
+
+    fps = data["fps"]
+    frame_no = Q_per_ch.shape[1]
+    rho_band = np.array(data["band_frequencies"])
+    band_labels = [f"{val:.2f}" for val in np.flip(rho_band)[::2]]
+    band_labels[0] = "BB"
+
+    fig, axs = plt.subplots(nrows=ch_no, figsize=(base_size * frame_no / 60 + 1, base_size))
+
+    ch_labels = ["A-sust", "RG", "YV", "A-trans"]
+    cmap = plt.colormaps["plasma"]
+
+    for kk in range(ch_no):
+        dmap_ch = np.flip(np.transpose(dmap[kk, :, :].clip(0., 1.)), axis=0)
+        axs[kk].imshow(dmap_ch, cmap=cmap, aspect="auto")
+        axs[kk].set_ylabel(ch_labels[kk])
+        axs[kk].yaxis.set_major_locator(ticker.FixedLocator(range(0, len(band_labels) * 2, 2)))
+        axs[kk].yaxis.set_minor_locator(ticker.MultipleLocator(1.0))
+        axs[kk].set_yticklabels(band_labels)
+        if kk == (ch_no - 1) and not is_image:
+            axs[kk].xaxis.set_major_formatter(lambda x, pos: str(int(x / fps * 1000)))
+            axs[kk].set_xlabel('Time [ms]')
+            axs[kk].xaxis.set_minor_locator(ticker.MultipleLocator(1.0))
+        else:
+            axs[kk].set_xticks([])
+
+    if is_image:
+        plt.subplots_adjust(bottom=0.1, right=0.5, top=0.9)
+        cax = plt.axes([0.725, 0.1, 0.125, 0.8])
+    else:
+        plt.subplots_adjust(bottom=0.1, right=0.9, top=0.9)
+        cax = plt.axes([0.925, 0.1, 0.025, 0.8])
+
+    plt.colorbar(plt.cm.ScalarMappable(norm=Normalize(0, jod_max), cmap=cmap), cax=cax, cmap=cmap)
+
+    plt.savefig(fname, bbox_inches='tight')
+    plt.close(fig)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Draw a distogram from cvvdp_halide's -g output (<test name>_distogram.json).")
+    parser.add_argument("json", type=Path, help="the _distogram.json file cvvdp_halide -g wrote")
+    parser.add_argument("-o", "--output", type=Path, default=None,
+                        help="the image to save (default: the JSON's name with .png)")
+    # As the official's -g JOD_MAX: 10 when -g is given without a value.
+    parser.add_argument("--jod-max", type=float, default=10.,
+                        help="the JODs lost at the top of the colour scale (default 10)")
+    args = parser.parse_args()
+
+    with open(args.json, encoding="utf-8") as f:
+        data = json.load(f)
+    output = args.output if args.output is not None else args.json.with_suffix(".png")
+    export_distogram(data, output, jod_max=args.jod_max)
+    print(f"Distogram: {output}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -76,3 +76,4 @@ __pycache__/
 # the repository; put them here by hand.
 videos/
 test_media/
+distograms/

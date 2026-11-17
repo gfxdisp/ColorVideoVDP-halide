@@ -233,7 +233,8 @@ void print_usage() {
                  "                   or .mp4 (videos)\n"
                  "  -g, --distogram  also save each frame's Q per band and channel, the\n"
                  "                   data of the official's distogram, as\n"
-                 "                   <test name>_distogram.json\n"
+                 "                   <test name>_distogram.json (draw it with\n"
+                 "                   scripts/plot_distogram.py)\n"
                  "  -o, --output-dir DIR  where to save heatmaps and distograms (default:\n"
                  "                   the current folder; created if missing)\n"
                  "  --result FILE    write the JODs to a CSV file\n"
@@ -1849,7 +1850,10 @@ std::string json_string(const std::string &text) {
 //     baseband last,
 //   channels: the channel names (A-sust, RG, YV, A-trans; images have 3),
 //   q_per_ch[frame][channel][band]: Q of each band and channel (the
-//     official's stats["Q_per_ch"], before the channel and baseband weights).
+//     official's stats["Q_per_ch"], before the channel and baseband weights),
+//   jod_a, jod_exp, ch_chrom_w, ch_trans_w, baseband_weight (4 values): the
+//     version's numbers that scripts/plot_distogram.py needs to turn Q into
+//     JODs, as the official's export_distogram does.
 // Returns false (after printing why) if it can't be written.
 bool write_distogram(const std::string &path, const Options &options, const PairResult &result) {
     std::ofstream file(path);
@@ -1882,7 +1886,15 @@ bool write_distogram(const std::string &path, const Options &options, const Pair
         }
         file << "]";
     }
-    file << "\n  ]\n}\n";
+    const cvvdp::VersionParams &version = *options.version;
+    file << "\n  ],\n  \"jod_a\": " << version.jod_a << ",\n"
+         << "  \"jod_exp\": " << version.jod_exp << ",\n"
+         << "  \"ch_chrom_w\": " << cvvdp::kChChromW << ",\n"
+         << "  \"ch_trans_w\": " << version.ch_trans_w << ",\n  \"baseband_weight\": [";
+    for (int c = 0; c < 4; c++) {
+        file << (c ? ", " : "") << version.baseband_weight[c];
+    }
+    file << "]\n}\n";
     return static_cast<bool>(file);
 }
 

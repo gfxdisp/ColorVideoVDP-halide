@@ -312,7 +312,7 @@ Videos run on the CPU or a GPU, chosen with `--device`. Images always run on the
 | `-v`, `--verbose` | Also print the details (the inputs, the temporal filter, the spatial bands) and, for videos, where the time goes: set-up, padding, and each frame's decoding, pipeline call and GPU wait. |
 | `--result FILE` | Also write the JODs to a CSV file, as the official: a row per pair (`test, reference, cvvdp`). |
 | `--heatmap TYPE` | Also save a per-pixel heatmap of the differences: `raw`, `threshold` (0–1 JOD) or `supra-threshold` (0–3 JOD); `none` (default) saves none. A `.png` for images, an `.mp4` for videos, named `<test name>_heatmap`. Needs a build with `CVVDP_HEATMAP` on (the default). |
-| `-g`, `--distogram` | Also save each frame's quality per band and channel (the data the official draws its distogram from) as `<test name>_distogram.json`. |
+| `-g`, `--distogram` | Also save each frame's quality per band and channel (the data the official draws its distogram from) as `<test name>_distogram.json`. Draw it with `python scripts/plot_distogram.py <test name>_distogram.json` (needs numpy and matplotlib; `--jod-max` sets the colour scale's top, default 10). |
 | `-o`, `--output-dir DIR` | Where heatmaps and distograms are saved (default: the current folder; created if missing). |
 | `--frame-q FILE` | Also save each frame's quality (before pooling over frames) to FILE, one value per line. |
 
