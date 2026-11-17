@@ -19,10 +19,10 @@ metric is timed: both programs start from decoded YUV frames in memory. Measured
 
 | Resolution | PyTorch | Halide | Speed-up |
 |------------|--------:|-------:|---------:|
-| 720p       | 0.60 s  | 0.35 s | 1.7×     |
-| 1080p      | 1.08 s  | 0.45 s | 2.4×     |
-| 1440p      | 1.65 s  | 0.55 s | 3.0×     |
-| 2160p      | 3.94 s  | 0.87 s | 4.5×     |
+| 720p       | 0.54 s  | 0.29 s | 1.9×     |
+| 1080p      | 1.05 s  | 0.39 s | 2.7×     |
+| 1440p      | 1.54 s  | 0.47 s | 3.3×     |
+| 2160p      | 3.87 s  | 0.78 s | 5.0×     |
 
 ## Building on Windows
 
