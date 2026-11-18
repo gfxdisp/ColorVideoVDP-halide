@@ -86,9 +86,12 @@ struct Pool {
     std::map<std::pair<CUcontext, size_t>, std::vector<CUdeviceptr>> free_blocks;
 };
 
+// Never destroyed: on Linux, Halide's runtime frees its buffers and destroys
+// its context when the program exits, through our functions, after static
+// objects like a `static Pool` would already have been destroyed.
 Pool &pool() {
-    static Pool p;
-    return p;
+    static Pool *p = new Pool;
+    return *p;
 }
 
 // The context Halide is using right now (it makes its context current around
