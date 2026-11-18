@@ -1,0 +1,217 @@
+// A memory pool under Halide's CUDA runtime.
+//
+// Why: every frame, the frame pipeline allocates and frees each of its stored
+// stages on the GPU (dozens of buffers). Halide's own pool
+// (halide_reuse_device_allocations) keeps at most 32 freed blocks; the rest
+// really go back to the driver (cuMemFree), and are allocated again
+// (cuMemAlloc) on the next frame. cuMemFree also makes the CPU wait for the
+// GPU to finish. The limit is a fixed number in Halide's runtime, with no way
+// to change it.
+//
+// How: Halide's runtime doesn't link to the CUDA driver. When CUDA is first
+// used it loads the driver's library (nvcuda.dll, libcuda.so) and looks up
+// each function it needs by name, through halide_get_library_symbol, which a
+// program may replace (halide_set_custom_get_library_symbol). Ours hands
+// Halide the real functions, except for three:
+//   cuMemAlloc_v2:   pooled_alloc: if a freed block of exactly the size asked
+//                    for (in the current context) is in the pool, it's handed
+//                    back; otherwise the real cuMemAlloc.
+//   cuMemFree_v2:    pooled_free: the block goes into the pool for its size,
+//                    nothing is freed (and nothing waits).
+//   cuCtxDestroy_v2: pooled_context_destroy: destroying a context frees all
+//                    its memory, so its blocks are forgotten first (Halide
+//                    releases its context when interactive mode switches to
+//                    another GPU).
+// Every frame asks for the same sizes, so after the first frame every
+// allocation comes from the pool. If the real cuMemAlloc runs out of memory,
+// the pool's free blocks in that context really are freed, and it's tried
+// again. The rest is freed by the driver when the program exits.
+//
+// Reusing a block without waiting is safe here because Halide runs all its
+// CUDA work on one stream: the kernels that use a reused block are queued
+// after the kernels that used it before (Halide's own pool relies on this
+// too).
+//
+// The CUDA types and constants are defined here (they're plain integers and
+// pointers), so this needs no CUDA toolkit, like the rest of the build.
+
+#include "cuda_memory_pool.h"
+
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "HalideRuntime.h"
+
+namespace cvvdp {
+
+namespace {
+
+// From the CUDA driver API (cuda.h).
+using CUresult = int;
+using CUdeviceptr = unsigned long long;
+using CUcontext = void *;
+constexpr CUresult kCudaSuccess = 0;
+constexpr CUresult kCudaErrorOutOfMemory = 2;
+#if defined(_WIN32) && !defined(_WIN64)
+#define CVVDP_CUDAAPI __stdcall
+#else
+#define CVVDP_CUDAAPI
+#endif
+using MemAllocFn = CUresult(CVVDP_CUDAAPI *)(CUdeviceptr *, size_t);
+using MemFreeFn = CUresult(CVVDP_CUDAAPI *)(CUdeviceptr);
+using CtxDestroyFn = CUresult(CVVDP_CUDAAPI *)(CUcontext);
+using CtxGetCurrentFn = CUresult(CVVDP_CUDAAPI *)(CUcontext *);
+
+// The pool's state. One CUDA context at a time in practice, but blocks are
+// kept per context to be safe.
+struct Pool {
+    // The driver's real functions, found when Halide first asks for them.
+    MemAllocFn real_alloc = nullptr;
+    MemFreeFn real_free = nullptr;
+    CtxDestroyFn real_context_destroy = nullptr;
+    CtxGetCurrentFn real_context_get_current = nullptr;
+
+    std::mutex mutex;
+    // Every block the pool has allocated (in use or free): its context and size.
+    struct Block {
+        CUcontext context;
+        size_t size;
+    };
+    std::unordered_map<CUdeviceptr, Block> blocks;
+    // The free blocks, by context and size.
+    std::map<std::pair<CUcontext, size_t>, std::vector<CUdeviceptr>> free_blocks;
+};
+
+Pool &pool() {
+    static Pool p;
+    return p;
+}
+
+// The context Halide is using right now (it makes its context current around
+// every driver call); nullptr if that can't be found.
+CUcontext current_context() {
+    CUcontext context = nullptr;
+    if (pool().real_context_get_current != nullptr) {
+        pool().real_context_get_current(&context);
+    }
+    return context;
+}
+
+// Really frees the pool's free blocks in `context` (when the GPU is out of
+// memory).
+void release_free_blocks(CUcontext context) {
+    Pool &p = pool();
+    std::vector<CUdeviceptr> to_free;
+    {
+        const std::lock_guard<std::mutex> lock(p.mutex);
+        for (auto it = p.free_blocks.begin(); it != p.free_blocks.end();) {
+            if (it->first.first == context) {
+                for (const CUdeviceptr block : it->second) {
+                    to_free.push_back(block);
+                    p.blocks.erase(block);
+                }
+                it = p.free_blocks.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    for (const CUdeviceptr block : to_free) {
+        p.real_free(block);
+    }
+}
+
+CUresult CVVDP_CUDAAPI pooled_alloc(CUdeviceptr *block, size_t size) {
+    Pool &p = pool();
+    const CUcontext context = current_context();
+    {
+        const std::lock_guard<std::mutex> lock(p.mutex);
+        auto it = p.free_blocks.find({context, size});
+        if (it != p.free_blocks.end() && !it->second.empty()) {
+            *block = it->second.back();
+            it->second.pop_back();
+            return kCudaSuccess;
+        }
+    }
+    CUresult result = p.real_alloc(block, size);
+    if (result == kCudaErrorOutOfMemory) {
+        release_free_blocks(context);
+        result = p.real_alloc(block, size);
+    }
+    if (result == kCudaSuccess) {
+        const std::lock_guard<std::mutex> lock(p.mutex);
+        p.blocks[*block] = {context, size};
+    }
+    return result;
+}
+
+CUresult CVVDP_CUDAAPI pooled_free(CUdeviceptr block) {
+    Pool &p = pool();
+    {
+        const std::lock_guard<std::mutex> lock(p.mutex);
+        auto it = p.blocks.find(block);
+        if (it != p.blocks.end()) {
+            p.free_blocks[{it->second.context, it->second.size}].push_back(block);
+            return kCudaSuccess;
+        }
+    }
+    // Not one of the pool's blocks: free it for real.
+    return p.real_free(block);
+}
+
+CUresult CVVDP_CUDAAPI pooled_context_destroy(CUcontext context) {
+    Pool &p = pool();
+    {
+        const std::lock_guard<std::mutex> lock(p.mutex);
+        for (auto it = p.blocks.begin(); it != p.blocks.end();) {
+            it = (it->second.context == context) ? p.blocks.erase(it) : std::next(it);
+        }
+        for (auto it = p.free_blocks.begin(); it != p.free_blocks.end();) {
+            it = (it->first.first == context) ? p.free_blocks.erase(it) : std::next(it);
+        }
+    }
+    return p.real_context_destroy(context);
+}
+
+// Halide's lookup of the driver's functions, by name. A null result (no
+// driver) is passed on as it is, so Halide reports it as usual.
+void *pooled_get_library_symbol(void *lib, const char *name) {
+    void *real = halide_default_get_library_symbol(lib, name);
+    if (real == nullptr) {
+        return nullptr;
+    }
+    Pool &p = pool();
+    const bool is_alloc = std::strcmp(name, "cuMemAlloc_v2") == 0;
+    const bool is_free = std::strcmp(name, "cuMemFree_v2") == 0;
+    const bool is_destroy = std::strcmp(name, "cuCtxDestroy_v2") == 0;
+    if ((is_alloc || is_free || is_destroy) && p.real_context_get_current == nullptr) {
+        // Halide doesn't use it, so it's looked up here, from the same library.
+        p.real_context_get_current = reinterpret_cast<CtxGetCurrentFn>(
+            halide_default_get_library_symbol(lib, "cuCtxGetCurrent"));
+    }
+    if (is_alloc) {
+        p.real_alloc = reinterpret_cast<MemAllocFn>(real);
+        return reinterpret_cast<void *>(&pooled_alloc);
+    }
+    if (is_free) {
+        p.real_free = reinterpret_cast<MemFreeFn>(real);
+        return reinterpret_cast<void *>(&pooled_free);
+    }
+    if (is_destroy) {
+        p.real_context_destroy = reinterpret_cast<CtxDestroyFn>(real);
+        return reinterpret_cast<void *>(&pooled_context_destroy);
+    }
+    return real;
+}
+
+}  // namespace
+
+void install_cuda_memory_pool() {
+    halide_set_custom_get_library_symbol(pooled_get_library_symbol);
+}
+
+}  // namespace cvvdp

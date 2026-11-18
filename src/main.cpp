@@ -58,6 +58,7 @@
 #endif
 #ifdef CVVDP_CUDA
 #include "HalideRuntimeCuda.h"
+#include "cuda_memory_pool.h"
 #include "cvvdp_colour_rgb_cuda_u16.h"
 #include "cvvdp_colour_rgb_cuda_u8.h"
 #include "cvvdp_colour_yuv_cuda_u16.h"
@@ -2006,6 +2007,10 @@ struct VulkanRelease {
 }  // namespace
 
 int main(int argc, char **argv) {
+#ifdef CVVDP_CUDA
+    // First, before anything uses CUDA: see cuda_memory_pool.cpp.
+    cvvdp::install_cuda_memory_pool();
+#endif
 #ifdef CVVDP_VULKAN
     const VulkanRelease vulkan_release;
 #endif
