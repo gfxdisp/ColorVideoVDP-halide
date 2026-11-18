@@ -1,5 +1,5 @@
 # Python packages for the tests and benchmarks (compare_jod.py,
-# run_benchmarks.py, ...): the official PyTorch ColorVideoVDP and what it
+# timing/run_benchmarks.py, ...): the official PyTorch ColorVideoVDP and what it
 # needs. Install into the same ./.venv as the build's requirements.txt:
 #   uv pip install -r tests/requirements.txt
 #

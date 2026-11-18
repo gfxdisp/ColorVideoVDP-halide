@@ -1441,7 +1441,7 @@ void print_timing(const SetupTiming &setup, const std::vector<FrameTiming> &fram
                 "  wait: copying Q back (on a GPU, waiting for the frame to finish)\n");
 
     // The metric alone, without decoding, as metric benchmarks usually time
-    // it (tests/benchmark_pytorch.py times the official this way): padding +
+    // it (timing/benchmark_pytorch.py times the official this way): padding +
     // every frame's call + wait. Also without frame 0, which pays one-off
     // costs (e.g. the GPU driver loading the kernels), as a warm-up would.
     const double metric_ms = setup.padding_ms + total.call_ms + total.wait_ms;

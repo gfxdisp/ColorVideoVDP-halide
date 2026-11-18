@@ -5,7 +5,7 @@
 Only the metric is timed: not decoding the videos, and not one-off start-up
 costs. Each program does one warm-up run per resolution, which is left out,
 then --runs timed runs, which are averaged:
-  - PyTorch: tests/benchmark_pytorch.py decodes the videos once, then times
+  - PyTorch: timing/benchmark_pytorch.py decodes the videos once, then times
     predict_video_source (GPU synchronised) runs + 1 times in one process.
   - Halide: cvvdp-halide -i, the same comparison on runs + 1 lines in one
     process (so later runs have the pipelines loaded and the GPU memory pool
@@ -15,12 +15,14 @@ Both compare the same version (--version; the PyTorch one is the official
 code in build/official/, as the tests use) on the same display.
 
 Writes <output dir>/results.json (every run's time), results.csv (the
-averages) and timing.png (the plot), and opens the plot (--no-show: don't).
+averages) and timing.svg (the plot), and opens the plot (--no-show: don't).
+To redraw the plot later from results.json (e.g. another title, or .png):
+    python timing/plot_timing.py --json <output dir>/results.json -o timing.svg
 
 Usage:
-    python tests/run_benchmarks.py                      # everything, 5 runs each
-    python tests/run_benchmarks.py --no-2160p           # e.g. a GPU with little memory
-    python tests/run_benchmarks.py --runs 3 --only halide --device cpu
+    python timing/run_benchmarks.py                      # everything, 5 runs each
+    python timing/run_benchmarks.py --no-2160p           # e.g. a GPU with little memory
+    python timing/run_benchmarks.py --runs 3 --only halide --device cpu
 """
 
 import argparse
@@ -34,14 +36,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from plot_timing import RESOLUTIONS, plot_times  # noqa: E402
+from plot_timing import RESOLUTIONS, plot_results  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 VIDEOS = REPO / "videos"
 OFFICIAL_DIR = REPO / "build" / "official"
 # Our version -> the official one it's compared with (as compare_jod.py).
 OFFICIAL = {"0.5.6": "0.5.7", "0.6.0": "0.6.0"}
-LABELS = {"pytorch": "ColorVideoVDP (PyTorch)", "halide": "ColorVideoVDP (Halide)"}
 
 
 def video_pair(resolution):
@@ -54,7 +55,7 @@ def time_pytorch(args, resolution):
     test, ref = video_pair(resolution)
     env = dict(os.environ)
     env["PYTHONPATH"] = str(OFFICIAL_DIR / OFFICIAL[args.version])
-    command = [sys.executable, str(REPO / "tests" / "benchmark_pytorch.py"), str(test), str(ref),
+    command = [sys.executable, str(REPO / "timing" / "benchmark_pytorch.py"), str(test), str(ref),
                "--device", args.device, "--display", args.display, "--runs", str(args.runs + 1),
                "--json"]
     result = subprocess.run(command, capture_output=True, text=True, env=env)
@@ -127,9 +128,11 @@ def main():
     output_dir.mkdir(parents=True, exist_ok=True)
 
     device_name = gpu_name() if args.device == "cuda" else "CPU"
+    # "title": --title, if given (None: the plot's default, from the device
+    # name and version), so a replot (timing/plot_timing.py --json) keeps it.
     results = {"version": args.version, "device": args.device, "device_name": device_name,
-               "display": args.display, "runs": args.runs, "times": {p: {} for p in programs},
-               "jod": {p: {} for p in programs}}
+               "display": args.display, "runs": args.runs, "title": args.title,
+               "times": {p: {} for p in programs}, "jod": {p: {} for p in programs}}
     for label, width, height in resolutions:
         for program in programs:
             print(f"{label} {program}: ", end="", flush=True)
@@ -154,13 +157,14 @@ def main():
                           f"{statistics.stdev(times) if len(times) > 1 else 0.0:.4f}"]
             csv.write(",".join(cells) + "\n")
 
-    series = {LABELS[p]: [statistics.mean(results["times"][p][label]) for label, _, _ in resolutions]
-              for p in programs}
-    title = args.title or f"{device_name or args.device} (ColorVideoVDP {args.version})"
-    plot_path = output_dir / "timing.png"
-    plot_times(series, plot_path, title, resolutions)
-    print(f"\nSaved {output_dir / 'results.json'}, results.csv and timing.png")
-    # Open the plot in the system's image viewer (Windows; elsewhere, xdg-open/open).
+    # The plot, drawn from results.json's data as timing/plot_timing.py --json
+    # would draw it (each point the mean of the runs).
+    plot_path = output_dir / "timing.svg"
+    plot_results(results, plot_path)
+    print(f"\nSaved {output_dir / 'results.json'}, results.csv and timing.svg "
+          f"(replot: python timing/plot_timing.py --json {output_dir / 'results.json'})")
+    # Open the plot in the system's default viewer for .svg files, usually a
+    # web browser (Windows; elsewhere, xdg-open/open).
     if not args.no_show:
         try:
             if hasattr(os, "startfile"):

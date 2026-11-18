@@ -18,7 +18,7 @@ metric uses the imported pycvvdp's own parameters (the venv's 0.5.7, or the
 version on PYTHONPATH); parameter values don't change the amount of work.
 
 Usage:
-    python tests/benchmark_pytorch.py <test video> <ref video> [--device cuda|cpu]
+    python timing/benchmark_pytorch.py <test video> <ref video> [--device cuda|cpu]
                                       [--display standard_4k] [--frames N] [--runs N] [--json]
 """
 
@@ -35,7 +35,9 @@ import torch
 import pycvvdp
 from pycvvdp.video_source import video_source_dm
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# official_yuv is in tests/compare_colour.py (the colour test's way of
+# reading the official's frames).
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tests"))
 from compare_colour import official_yuv  # noqa: E402
 
 

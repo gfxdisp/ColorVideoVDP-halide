@@ -9,13 +9,13 @@ the CPU or on an NVIDIA GPU.
 
 ## Performance
 
-![Processing time against frame resolution](timingH100.png)
+![Processing time against frame resolution](timingH100.svg)
 
 *Time to compute ColorVideoVDP 0.6.0 on a 50-frame video pair (the road video, 25 fps) at 720p,
 1080p, 1440p and 2160p, on an NVIDIA H100 80GB HBM3 (SXM; Linux, a Lambda cloud machine;
 cvvdp-halide built for its compute capability, 9.0). Each point is the mean of 5 runs, after a
 warm-up run. Only the metric is timed: both programs start from decoded YUV frames in memory.
-Measured with `tests/run_benchmarks.py` (its test videos aren't in this repository).*
+Measured with `timing/run_benchmarks.py` (its test videos aren't in this repository).*
 
 | Resolution | PyTorch | Halide | Speed-up |
 |------------|--------:|-------:|---------:|
