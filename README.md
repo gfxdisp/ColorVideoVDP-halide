@@ -9,13 +9,17 @@ the CPU or on an NVIDIA GPU.
 
 ## Performance
 
-![Processing time against frame resolution](timingH100.svg)
-
-*Time to compute ColorVideoVDP 0.6.0 on a 50-frame video pair (the road video, 25 fps) at 720p,
-1080p, 1440p and 2160p, on an NVIDIA H100 PCIe (Linux, a Lambda cloud machine;
-cvvdp-halide built for its compute capability, 9.0). Each point is the mean of 5 runs, after a
-warm-up run. Only the metric is timed: both programs start from decoded YUV frames in memory.
-Measured with `timing/run_benchmarks.py` (its test videos aren't in this repository).*
+<table>
+<tr>
+<th>NVIDIA H100 PCIe</th>
+<th>NVIDIA GeForce GTX 1070</th>
+</tr>
+<tr>
+<td><img src="timingH100.svg" alt="Processing time against frame resolution on an H100"></td>
+<td><img src="timing1070.svg" alt="Processing time against frame resolution on a GTX 1070"></td>
+</tr>
+<tr>
+<td>
 
 | Resolution | PyTorch | Halide | Speed-up |
 |------------|--------:|-------:|---------:|
@@ -23,6 +27,27 @@ Measured with `timing/run_benchmarks.py` (its test videos aren't in this reposit
 | 1080p      | 1.04 s  | 0.16 s | 6.5×     |
 | 1440p      | 1.53 s  | 0.25 s | 6.1×     |
 | 2160p      | 3.88 s  | 0.49 s | 7.9×     |
+
+</td>
+<td>
+
+| Resolution | PyTorch | Halide | Speed-up |
+|------------|--------:|-------:|---------:|
+| 720p       | 2.93 s  | 0.37 s | 7.9×     |
+| 1080p      | 6.50 s  | 0.78 s | 8.3×     |
+| 1440p      | 11.58 s | 1.33 s | 8.7×     |
+| 2160p      | 26.60 s | 3.02 s | 8.8×     |
+
+</td>
+</tr>
+</table>
+
+*Time to compute ColorVideoVDP 0.6.0 on a 50-frame video pair (the road video, 25 fps) at 720p,
+1080p, 1440p and 2160p. Left: an NVIDIA H100 PCIe (Linux, a Lambda cloud machine; cvvdp-halide
+built for its compute capability, 9.0). Right: an NVIDIA GeForce GTX 1070 (Windows 10; built for
+compute capability 6.1). Each point is the mean of 5 runs, after a warm-up run. Only the metric is
+timed: both programs start from decoded YUV frames in memory. Measured with
+`timing/run_benchmarks.py` (its test videos aren't in this repository).*
 
 ## Building on Windows
 
