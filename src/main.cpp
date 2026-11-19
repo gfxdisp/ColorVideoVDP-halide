@@ -655,8 +655,11 @@ void print_header(const Options &options, const std::string &device) {
 
 // The grey level of the "raw" heatmap per unit of the pipeline's JOD loss / 10.
 // 0.1 is the official's (its writer divides the map by 10 again), so 1 JOD of
-// loss is grey 0.01, nearly black; 1.0 would show 1 JOD as grey 0.1.
+// loss is grey 0.01, nearly black; 1.0 would show 1 JOD as grey 0.1. (Only
+// used by the heatmap pipelines, so only in builds that have them.)
+#ifdef CVVDP_HEATMAP
 constexpr float kRawScale = 0.1f;
+#endif
 
 // Where a heatmap or distogram goes, as the official names them:
 // <output_dir>/<test file name without extension><suffix>, e.g. suffix

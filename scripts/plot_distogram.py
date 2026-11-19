@@ -13,8 +13,14 @@ matplotlib; cvvdp_halide itself doesn't.
 
 The drawing code is the official ColorVideoVDP's export_distogram
 (pycvvdp/cvvdp_metric.py, https://github.com/gfxdisp/ColorVideoVDP), changed
-only to read the JSON and to use numpy instead of PyTorch, so it draws the
-same figure as the official's -g:
+to read the JSON, to use numpy instead of PyTorch, and in its colour scale:
+  - every channel's strip uses the colour bar's scale (0 to jod_max). The
+    official lets each strip's colours run from that channel's own smallest
+    to largest value, so the same colour means different JODs in each strip
+    and none of them matches the colour bar.
+  - jod_max defaults to the largest difference in any channel (the official's
+    -g uses 10), so the scale fits the video. --jod-max 10 gives the
+    official's scale.
 
     ColorVideoVDP: Copyright (c) 2024 Graphics and Displays group.
     MIT License (see the official repository's LICENSE).
@@ -22,7 +28,6 @@ same figure as the official's -g:
 
 import argparse
 import json
-import math
 import sys
 from pathlib import Path
 
@@ -61,8 +66,11 @@ def export_distogram(data, fname, jod_max=None, base_size=6):
     Q_per_ch *= ch_weights.reshape(-1, 1, 1) * ch_no
     dmap = 10. - met2jod(Q_per_ch, data["jod_a"], data["jod_exp"])
 
+    # Default: the top of the scale is the largest difference in any channel,
+    # band and frame (so that one is yellow). 1 if there's none (identical
+    # videos), to avoid dividing by 0.
     if jod_max is None:
-        jod_max = math.ceil(dmap.max())
+        jod_max = float(dmap.max()) if dmap.max() > 0. else 1.
 
     dmap /= jod_max
 
@@ -79,7 +87,10 @@ def export_distogram(data, fname, jod_max=None, base_size=6):
 
     for kk in range(ch_no):
         dmap_ch = np.flip(np.transpose(dmap[kk, :, :].clip(0., 1.)), axis=0)
-        axs[kk].imshow(dmap_ch, cmap=cmap, aspect="auto")
+        # vmin/vmax: every channel's colours cover the same 0-1 (0 to jod_max
+        # JODs, as the colour bar), not that channel's own smallest and
+        # largest value (imshow's default).
+        axs[kk].imshow(dmap_ch, cmap=cmap, aspect="auto", vmin=0., vmax=1.)
         axs[kk].set_ylabel(ch_labels[kk])
         axs[kk].yaxis.set_major_locator(ticker.FixedLocator(range(0, len(band_labels) * 2, 2)))
         axs[kk].yaxis.set_minor_locator(ticker.MultipleLocator(1.0))
@@ -110,9 +121,9 @@ def main():
     parser.add_argument("json", type=Path, help="the _distogram.json file cvvdp_halide -g wrote")
     parser.add_argument("-o", "--output", type=Path, default=None,
                         help="the image to save (default: the JSON's name with .png)")
-    # As the official's -g JOD_MAX: 10 when -g is given without a value.
-    parser.add_argument("--jod-max", type=float, default=10.,
-                        help="the JODs lost at the top of the colour scale (default 10)")
+    parser.add_argument("--jod-max", type=float, default=None,
+                        help="the JODs lost at the top of the colour scale (default: the largest "
+                             "difference in any channel; the official's -g uses 10)")
     args = parser.parse_args()
 
     with open(args.json, encoding="utf-8") as f:
