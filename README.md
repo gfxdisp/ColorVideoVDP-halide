@@ -106,7 +106,8 @@ Pass these to the configure step, e.g. `cmake --preset windows -DCVVDP_CUDA=OFF`
 
 | Option               | Default | What it does |
 |----------------------|---------|--------------|
-| `CVVDP_CUDA`         | `ON`    | Also build the CUDA versions of the video pipelines. `OFF` gives a CPU-only program and a much shorter build. |
+| `CVVDP_CUDA`         | `ON` (`OFF` on macOS) | Also build the CUDA versions of the video pipelines. `OFF` gives a CPU-only program and a much shorter build. |
+| `CVVDP_METAL`        | `ON` on macOS, else `OFF` | Also build the Metal versions of the video pipelines, for the Mac's GPU (macOS only). Run them with `--device metal`. |
 | `CVVDP_CUDA_CAPABILITY` | `auto` | The NVIDIA compute capability the CUDA pipelines are built for, e.g. `61` (GTX 10-series), `86` (A10, RTX 30-series), `90` (H100). `auto` uses this machine's GPU, or `61` if it has none. The program runs on GPUs of that capability or newer only. |
 | `CVVDP_VULKAN`       | `OFF`   | Also build Vulkan versions of the video pipelines (experimental), for any GPU with a Vulkan 1.3 driver, e.g. AMD or Intel. Run them with `--device vulkan`; `auto` tries CUDA first. |
 | `CVVDP_HEATMAP`      | `ON`    | Build the heatmap pipelines, for `--heatmap` (on the CPU and every GPU API that's on). `OFF` gives a shorter build, and `--heatmap` is then an error. |
@@ -202,6 +203,42 @@ build-linux/cvvdp-halide -t images/blurry_parrot.png -r images/parrot.jpg
   it), e.g. for 580: `sudo apt install libnvidia-gl-580-server` (or `libnvidia-gl-580` for the
   desktop driver).
 
+## Building on macOS
+
+The packages come from [Homebrew](https://brew.sh/), and Halide 22 from pip, into a venv in the
+repository folder, as on Linux. A macOS build has the CPU and **Metal** (the Mac's GPU)
+versions of the pipelines; CUDA is off by default.
+
+### 1. Install the tools and packages
+
+```bash
+xcode-select --install
+brew install cmake pkg-config ffmpeg libpng jpeg-turbo python@3.12
+```
+
+`xcode-select --install` installs Apple's compiler (skip it if it says it's already installed).
+Homebrew itself is installed as [brew.sh](https://brew.sh/) says.
+
+### 2. Get the code and make the venv
+
+```bash
+git clone https://github.com/gfxdisp/ColorVideoVDP-halide.git
+cd ColorVideoVDP-halide
+python3.12 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+```
+
+### 3. Build
+
+```bash
+cmake --preset macos
+cmake --build --preset macos-release --parallel $(sysctl -n hw.ncpu)
+```
+
+The program is `build-macos/cvvdp-halide`. The [build options](#build-options) are the same as on
+the other systems, e.g. `cmake --preset macos -DCVVDP_HEATMAP=OFF`. Videos run on the GPU
+through Metal by default (`--device metal`); `--device cpu` runs them on the CPU.
+
 ## Usage
 
 ```
@@ -274,10 +311,11 @@ Videos run on the CPU or a GPU, chosen with `--device`. Images always run on the
 
 | `--device` | Runs on |
 |------------|---------|
-| `auto` (default) | The first CUDA GPU if there is one, else a Vulkan GPU, else the CPU. |
+| `auto` (default) | The first CUDA GPU if there is one, else the Mac's GPU through Metal, else a Vulkan GPU, else the CPU. |
 | `cpu` | The CPU. |
 | `cuda` | The first NVIDIA GPU (the same as `cuda:0`). |
 | `cuda:N` | NVIDIA GPU number `N`, counted from 0 as `nvidia-smi` numbers them, e.g. `cuda:1` for the second. |
+| `metal` | The Mac's GPU, through Metal (macOS builds). |
 | `vulkan` | The first GPU with a Vulkan 1.3 driver (needs a build with `-DCVVDP_VULKAN=ON`). Vulkan can't choose between several GPUs: Halide always uses the first one. |
 | `?` | Lists the devices this build can use on this machine, e.g. `Devices: cpu cuda:0 cuda:1 vulkan`. |
 

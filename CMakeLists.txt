@@ -119,14 +119,28 @@ option(CVVDP_PROFILE "Build the frame pipelines with Halide's profiler" OFF)
 # GPU when it runs (--device). Halide generates the GPU code itself, so
 # building needs no CUDA toolkit or Vulkan SDK; running needs only the GPU
 # driver.
-#   CVVDP_CUDA (on by default): NVIDIA GPUs, built for one compute
-#     capability (CVVDP_CUDA_CAPABILITY, below). The program then runs on
-#     GPUs of that capability or newer, not older ones.
+#   CVVDP_CUDA (on by default, except on macOS, which has no NVIDIA driver):
+#     NVIDIA GPUs, built for one compute capability (CVVDP_CUDA_CAPABILITY,
+#     below). The program then runs on GPUs of that capability or newer, not
+#     older ones.
+#   CVVDP_METAL (on by default on macOS; macOS only): Apple's GPU API, for
+#     the Mac's own GPU.
 #   CVVDP_VULKAN (off by default; experimental): any GPU with a Vulkan 1.3
 #     driver (NVIDIA, AMD, Intel), with 8- and 16-bit storage (for the
 #     input samples).
-option(CVVDP_CUDA "Also build CUDA versions of the video pipelines" ON)
+if (APPLE)
+  set(cuda_default OFF)
+  set(metal_default ON)
+else ()
+  set(cuda_default ON)
+  set(metal_default OFF)
+endif ()
+option(CVVDP_CUDA "Also build CUDA versions of the video pipelines" ${cuda_default})
+option(CVVDP_METAL "Also build Metal versions of the video pipelines (macOS only)" ${metal_default})
 option(CVVDP_VULKAN "Also build Vulkan versions of the video pipelines (experimental)" OFF)
+if (CVVDP_METAL AND NOT APPLE)
+  message(FATAL_ERROR "CVVDP_METAL is only for macOS: configure with -DCVVDP_METAL=OFF")
+endif ()
 
 # The CUDA compute capability to build for, as Halide names it: 61 is 6.1
 # (Pascal, GTX 10xx), 86 is 8.6 (e.g. A10, RTX 30xx), 90 is 9.0 (H100).
@@ -170,11 +184,16 @@ else ()
                       "${capability_list}")
 endif ()
 set(cuda_features cuda cuda_capability_${cuda_capability})
+# (Metal has float16 and 8/16-bit types built in: no extra features.)
+set(metal_features metal)
 # vk_float16: the ring buffers are float16 (see the colour pipelines below).
 set(vulkan_features vulkan vk_int8 vk_int16 vk_float16 vk_v13)
 set(gpu_apis "")
 if (CVVDP_CUDA)
   list(APPEND gpu_apis cuda)
+endif ()
+if (CVVDP_METAL)
+  list(APPEND gpu_apis metal)
 endif ()
 if (CVVDP_VULKAN)
   list(APPEND gpu_apis vulkan)
@@ -197,8 +216,8 @@ option(CVVDP_HEATMAP "Build the heatmap pipelines (--heatmap)" ON)
 #     here in Halide 22.1.0: this one fails on every CUDA pipeline (an
 #     internal error, "iter != m.end()"), and Anderson2021 crashes on
 #     cvvdp_frame_cuda. So for now build-auto is built with CVVDP_CUDA=OFF.
-# Only the pipelines the benchmark uses are set up for it, so heatmaps and
-# Vulkan must be off.
+# Only the pipelines the benchmark uses are set up for it, so heatmaps,
+# Metal and Vulkan must be off.
 option(CVVDP_AUTOSCHEDULE "Schedule the pipelines with Halide's autoschedulers" OFF)
 # Each is the AUTOSCHEDULER argument and its parameters (added to the
 # libraries' PARAMS below); empty without CVVDP_AUTOSCHEDULE.
@@ -207,8 +226,9 @@ set(cpu_autoschedule_params "")
 set(cuda_autoscheduler "")
 set(cuda_autoschedule_params "")
 if (CVVDP_AUTOSCHEDULE)
-  if (CVVDP_HEATMAP OR CVVDP_VULKAN)
-    message(FATAL_ERROR "CVVDP_AUTOSCHEDULE needs CVVDP_HEATMAP=OFF and CVVDP_VULKAN=OFF")
+  if (CVVDP_HEATMAP OR CVVDP_METAL OR CVVDP_VULKAN)
+    message(FATAL_ERROR "CVVDP_AUTOSCHEDULE needs CVVDP_HEATMAP=OFF, CVVDP_METAL=OFF and "
+                        "CVVDP_VULKAN=OFF")
   endif ()
   set(cpu_autoscheduler AUTOSCHEDULER Halide::Adams2019)
   set(cpu_autoschedule_params autoscheduler.parallelism=16 autoscheduler.beam_size=1)
@@ -322,6 +342,9 @@ if (CVVDP_HEATMAP)
 endif ()
 if (CVVDP_CUDA)
   target_compile_definitions(cvvdp-halide PRIVATE CVVDP_CUDA)  # main offers --device cuda
+endif ()
+if (CVVDP_METAL)
+  target_compile_definitions(cvvdp-halide PRIVATE CVVDP_METAL)  # main offers --device metal
 endif ()
 if (CVVDP_VULKAN)
   target_compile_definitions(cvvdp-halide PRIVATE CVVDP_VULKAN)  # main offers --device vulkan

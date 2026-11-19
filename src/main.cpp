@@ -68,6 +68,17 @@
 #include "cvvdp_frame_heatmap_cuda.h"
 #endif
 #endif
+#ifdef CVVDP_METAL
+#include "HalideRuntimeMetal.h"
+#include "cvvdp_colour_rgb_metal_u16.h"
+#include "cvvdp_colour_rgb_metal_u8.h"
+#include "cvvdp_colour_yuv_metal_u16.h"
+#include "cvvdp_colour_yuv_metal_u8.h"
+#include "cvvdp_frame_metal.h"
+#ifdef CVVDP_HEATMAP
+#include "cvvdp_frame_heatmap_metal.h"
+#endif
+#endif
 #ifdef CVVDP_VULKAN
 #include "HalideRuntimeVulkan.h"
 #include "cvvdp_colour_rgb_vulkan_u16.h"
@@ -174,7 +185,7 @@ struct Options {
     std::string output_dir = ".";
     std::string result_path;   // --result: a CSV of the pairs' JODs; empty: none
     std::string frame_q_path;  // empty: don't save the per-frame Q values
-    std::string device = "auto";  // auto, cpu, cuda or vulkan (videos; images use the CPU)
+    std::string device = "auto";  // auto, cpu, cuda, metal or vulkan (videos; images use the CPU)
     int cuda_index = 0;           // --device cuda:N: which CUDA GPU (cuda alone, auto: 0)
     bool list_devices = false;    // --device ?
     bool verbose = false;         // print a breakdown of where the time goes
@@ -243,9 +254,10 @@ void print_usage() {
                  "  --frame-q FILE   also save each frame's Q (before pooling over\n"
                  "                   frames) to FILE, one per line\n"
                  "  --device D       where to run videos: auto (a GPU if there is one:\n"
-                 "                   CUDA, then Vulkan; else the CPU), cpu, cuda (= cuda:0),\n"
-                 "                   cuda:N (CUDA GPU N, numbered from 0 as nvidia-smi\n"
-                 "                   does) or vulkan (the first GPU) (default auto); '?'\n"
+                 "                   CUDA, then Metal, then Vulkan; else the CPU), cpu, cuda\n"
+                 "                   (= cuda:0), cuda:N (CUDA GPU N, numbered from 0 as\n"
+                 "                   nvidia-smi does), metal (the Mac's GPU) or vulkan\n"
+                 "                   (the first GPU) (default auto); '?'\n"
                  "                   lists them. Images always run on the CPU\n"
                  "  -v, --verbose    also print details (the inputs, temporal filter and\n"
                  "                   bands) and, for videos, where the time goes: set-up,\n"
@@ -542,12 +554,13 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
                 std::fprintf(stderr, "error: Vulkan can't choose a GPU by number (it uses the "
                              "first one); use --device vulkan\n");
                 return std::nullopt;
-            } else if (value == "auto" || value == "cpu" || value == "cuda" || value == "vulkan") {
+            } else if (value == "auto" || value == "cpu" || value == "cuda" || value == "metal" ||
+                       value == "vulkan") {
                 options.device = value;
                 options.cuda_index = 0;
             } else {
-                std::fprintf(stderr, "error: unknown device '%s' (auto, cpu, cuda, cuda:N or "
-                             "vulkan; '?' lists them)\n\n", value.c_str());
+                std::fprintf(stderr, "error: unknown device '%s' (auto, cpu, cuda, cuda:N, "
+                             "metal or vulkan; '?' lists them)\n\n", value.c_str());
                 print_usage();
                 return std::nullopt;
             }
@@ -726,6 +739,15 @@ ColourPipeline colour_pipeline(bool rgb, int bit_depth, const halide_device_inte
             c.rgb_pipeline = is_16_bit ? cvvdp_colour_rgb_cuda_u16 : cvvdp_colour_rgb_cuda_u8;
         } else {
             c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_cuda_u16 : cvvdp_colour_yuv_cuda_u8;
+        }
+    }
+#endif
+#ifdef CVVDP_METAL
+    if (gpu == halide_metal_device_interface()) {
+        if (rgb) {
+            c.rgb_pipeline = is_16_bit ? cvvdp_colour_rgb_metal_u16 : cvvdp_colour_rgb_metal_u8;
+        } else {
+            c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_metal_u16 : cvvdp_colour_yuv_metal_u8;
         }
     }
 #endif
@@ -1094,11 +1116,15 @@ struct GpuApi {
 };
 
 // The GPU APIs this build has, in the order --device auto tries them: CUDA
-// first (the tested and, on NVIDIA, faster one), then Vulkan.
+// first (the tested and, on NVIDIA, faster one), then Metal (native on a
+// Mac, where Vulkan only runs on top of it, through MoltenVK), then Vulkan.
 std::vector<GpuApi> built_gpu_apis() {
     std::vector<GpuApi> apis;
 #ifdef CVVDP_CUDA
     apis.push_back({"cuda", halide_cuda_device_interface(), "no CUDA GPU (or NVIDIA driver) was found"});
+#endif
+#ifdef CVVDP_METAL
+    apis.push_back({"metal", halide_metal_device_interface(), "no Metal GPU was found"});
 #endif
 #ifdef CVVDP_VULKAN
     apis.push_back({"vulkan", halide_vulkan_device_interface(),
@@ -1126,7 +1152,8 @@ void select_cuda_device(int index) {
 }
 #endif
 
-// The name a GPU is shown by: cuda:N, or vulkan (which can't choose a GPU).
+// The name a GPU is shown by: cuda:N, or metal or vulkan (which can't choose
+// a GPU).
 std::string gpu_label(const GpuApi &api, int cuda_index) {
     return std::string(api.name) == "cuda" ? "cuda:" + std::to_string(cuda_index) : api.name;
 }
@@ -1143,8 +1170,8 @@ bool api_available(const GpuApi &api, int cuda_index) {
 }
 
 // Picks where videos run from --device, as pycvvdp does: "auto" uses a GPU
-// if there is one (CUDA GPU 0, then Vulkan), else the CPU; "cuda" (GPU
-// options.cuda_index) or "vulkan" that API only. Returns the GPU's Halide
+// if there is one (CUDA GPU 0, then Metal, then Vulkan), else the CPU;
+// "cuda" (GPU options.cuda_index), "metal" or "vulkan" that API only. Returns the GPU's Halide
 // device interface, nullptr for the CPU, or nullopt (after printing why) if
 // the requested device can't be used. Prints the choice (print_header).
 std::optional<const halide_device_interface_t *> choose_device(const Options &options) {
@@ -1173,9 +1200,12 @@ std::optional<const halide_device_interface_t *> choose_device(const Options &op
                 return api.gpu;
             }
         }
+        std::string option = name;  // the CMake option's name: CUDA, METAL or VULKAN
+        std::transform(option.begin(), option.end(), option.begin(), [](char c) {
+            return static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        });
         std::fprintf(stderr, "error: --device %s, but this build has no %s support (configure "
-                     "with -DCVVDP_%s=ON)\n", name.c_str(), name.c_str(),
-                     name == "cuda" ? "CUDA" : "VULKAN");
+                     "with -DCVVDP_%s=ON)\n", name.c_str(), name.c_str(), option.c_str());
         return std::nullopt;
     }
     for (const GpuApi &api : apis) {
@@ -1257,6 +1287,14 @@ VideoPipelines make_video_pipelines(const FrameSource &test, const FrameSource &
         p.frame = cvvdp_frame_cuda;
 #ifdef CVVDP_HEATMAP
         p.frame_heatmap = cvvdp_frame_heatmap_cuda;
+#endif
+    }
+#endif
+#ifdef CVVDP_METAL
+    if (gpu == halide_metal_device_interface()) {
+        p.frame = cvvdp_frame_metal;
+#ifdef CVVDP_HEATMAP
+        p.frame_heatmap = cvvdp_frame_heatmap_metal;
 #endif
     }
 #endif
