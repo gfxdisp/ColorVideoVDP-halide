@@ -1055,14 +1055,32 @@ void schedule_heatmap(const HeatmapMap &map, const ToneMap &tm, const std::vecto
     }
 }
 
+// The tone map's histogram on a GPU, without atomic adds (Halide's Metal
+// backend has none), in two kernels:
+//   1. one thread per row of the frame counts that row's pixels into its own
+//      1024 bins, one pixel after another: rows(bin, row). No two threads
+//      write the same counts, so none are lost.
+//   2. one thread per bin adds up that bin's counts over all the rows.
+// The counts are whole numbers, so the result is exactly what one loop over
+// the frame gives. The rows' counts take 1024 x height ints (1080p: 4.4 MB).
+void schedule_histogram_gpu(Func histogram, const RDom &pixels) {
+    Var bin = histogram.args()[0];
+    Var row("tone_map_histogram_row");
+    Var bin_thread("tone_map_bin_thread"), row_thread("tone_map_row_thread");
+    Func rows = histogram.update().rfactor(pixels.y, row);
+    Var rows_bin = rows.args()[0];
+    rows.compute_root().gpu_tile(rows_bin, row, bin_thread, row_thread, kGpuTile, kGpuTile, kTail);
+    rows.update().gpu_tile(row, row_thread, kGpuThreads1d, kTail);
+    histogram.compute_root().gpu_tile(bin, bin_thread, kGpuThreads1d, kTail);
+    histogram.update().gpu_tile(bin, bin_thread, kGpuThreads1d, kTail);
+}
+
 // The GPU version of schedule_heatmap:
 //   - D, each level's reconstruction and expand passes, and the log
 //     luminance: a kernel each (gpu_store);
 //   - the frame's smallest and largest luminance: split by rows, as the
 //     baseband sums (schedule_level_sum_gpu);
-//   - the histogram: a thread per pixel in 16x16 blocks, each adding 1 to its
-//     bin with an atomic add (threads hitting the same bin at once would
-//     otherwise lose counts);
+//   - the histogram: counted per row, then added up (schedule_histogram_gpu);
 //   - the 1024-entry curve: single GPU threads (small);
 //   - loss and the background inline in the output's kernel.
 void schedule_heatmap_gpu(const HeatmapMap &map, const ToneMap &tm,
@@ -1081,13 +1099,7 @@ void schedule_heatmap_gpu(const HeatmapMap &map, const ToneMap &tm,
     schedule_level_sum_gpu(tm.smallest_positive, tm.pixels);
     schedule_level_sum_gpu(tm.largest, tm.pixels);
 
-    Func histogram = tm.histogram;  // (a handle to the same Func, so it can be scheduled)
-    Var bin = histogram.args()[0];
-    Var bin_thread("tone_map_bin_thread");
-    RVar px("tone_map_px"), py("tone_map_py"), pxi("tone_map_pxi"), pyi("tone_map_pyi");
-    histogram.compute_root().gpu_tile(bin, bin_thread, kGpuThreads1d, kTail);
-    histogram.update().atomic().gpu_tile(tm.pixels.x, tm.pixels.y, px, py, pxi, pyi, kGpuTile,
-                                         kGpuTile, kTail);
+    schedule_histogram_gpu(tm.histogram, tm.pixels);
     for (Func f : {tm.root, tm.root_sum, tm.cumulative}) {
         f.compute_root().gpu_single_thread();
         if (f.has_update_definition()) {
@@ -1567,7 +1579,7 @@ private:
 
 // Stage 10's background and colouring alone, from a given luminance and loss,
 // with the GPU schedule when built for a GPU. For checking that the GPU
-// heatmap schedule compiles (the histogram's atomic adds) without building a
+// heatmap schedule compiles (e.g. the histogram's) without building a
 // whole frame pipeline. Not built by CMake; run the generator by hand.
 class CvvdpHeatmapGpuCheck : public Halide::Generator<CvvdpHeatmapGpuCheck> {
 public:
@@ -1594,12 +1606,7 @@ public:
             gpu_store(tone.log_luminance);
             schedule_level_sum_gpu(tone.smallest_positive, tone.pixels);
             schedule_level_sum_gpu(tone.largest, tone.pixels);
-            Var bin = tone.histogram.args()[0];
-            Var bin_thread("bin_thread");
-            RVar px("px"), py("py"), pxi("pxi"), pyi("pyi");
-            tone.histogram.compute_root().gpu_tile(bin, bin_thread, kGpuThreads1d, kTail);
-            tone.histogram.update().atomic().gpu_tile(tone.pixels.x, tone.pixels.y, px, py, pxi,
-                                                      pyi, kGpuTile, kGpuTile, kTail);
+            schedule_histogram_gpu(tone.histogram, tone.pixels);
             for (Func f : {tone.root, tone.root_sum, tone.cumulative}) {
                 f.compute_root().gpu_single_thread();
                 if (f.has_update_definition()) {
