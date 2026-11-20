@@ -36,21 +36,24 @@ from pycvvdp.video_source import video_source_array
 from compare_temporal import PADDING, decode_rgb
 
 REPO = Path(__file__).resolve().parent.parent
+TEST_MEDIA = REPO / "test_media"
 CHANNELS = ["sus A", "sus RG", "sus YV", "trans A"]
 
-# (test video, reference video, version, display, number of frames). All
-# 0.5.6: the installed pycvvdp is 0.5.7, whose pyramid and band count are
-# 0.5.6's. (0.6.0's pyramid is the same, but it uses fewer bands.)
+# (test video, reference video, version, display, number of frames); the
+# videos are in test_media/. All 0.5.6: the installed pycvvdp is 0.5.7, whose
+# pyramid and band count are 0.5.6's. (0.6.0's pyramid is the same, but it
+# uses fewer bands.)
 CASES = [
     # 720p: 9 bands, levels down to 5x3; 80x45 -> 40x23 hits the official edge bug.
-    ("ferris-nearest-bicubic.mp4", "ferris-ref.mp4", "0.5.6", "standard_4k", 3),
+    ("chroma_upsampling/test.mp4", "chroma_upsampling/ref.mp4", "0.5.6", "standard_4k", 3),
     # A low-ppd display: 7 bands, so the baseband is a bigger level (20x12).
-    ("ferris-nearest-bicubic.mp4", "ferris-ref.mp4", "0.5.6", "standard_hmd", 3),
-    # Odd sizes (made by tests/make_test_videos.py): 7 bands, limited by the
-    # resolution, and mixed odd/even level sizes.
-    ("ferris-nearest-bicubic-333x197.mkv", "ferris-ref-333x197.mkv", "0.5.6", "standard_4k", 12),
-    # Tiny: 4 bands, baseband 5x3.
-    ("ferris-nearest-bicubic-37x21.mkv", "ferris-ref-37x21.mkv", "0.5.6", "standard_4k", 12),
+    ("chroma_upsampling/test.mp4", "chroma_upsampling/ref.mp4", "0.5.6", "standard_hmd", 3),
+    # Portrait 720x1280: the levels turn odd (45x80 -> 23x40), so mixed
+    # odd/even level sizes.
+    ("sdr_720x1280_30fps/test.mkv", "sdr_720x1280_30fps/ref.mkv", "0.5.6", "standard_4k", 12),
+    # A 5-pixel side: few bands, limited by the resolution, in each direction.
+    ("edge_cases/thin_video/test.mkv", "edge_cases/thin_video/ref.mkv", "0.5.6", "standard_4k", 12),
+    ("edge_cases/tall_video/test.mkv", "edge_cases/tall_video/ref.mkv", "0.5.6", "standard_4k", 12),
 ]
 
 
@@ -128,8 +131,8 @@ def main():
 
     failures = 0
     for test_name, ref_name, version, display, frame_count in CASES:
-        name = f"{Path(test_name).stem}, {display}, {version}, frame {frame_count - 1}"
-        test_path, ref_path = REPO / "videos" / test_name, REPO / "videos" / ref_name
+        name = f"{Path(test_name).parent.name}, {display}, {version}, frame {frame_count - 1}"
+        test_path, ref_path = TEST_MEDIA / test_name, TEST_MEDIA / ref_name
         raw = args.work_dir / "pyramid.raw"
         result = subprocess.run([exe, "5", str(test_path), str(ref_path), version, display,
                                  str(frame_count), str(raw)], capture_output=True, text=True)

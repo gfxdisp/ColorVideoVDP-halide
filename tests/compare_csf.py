@@ -13,7 +13,8 @@ compute_CSF does it:
 times 10^(sensitivity_correction / 20) from data/cvvdp_versions.json.
 
 The installed 0.5.7 pyramid uses 0.5.6's band count, so the 0.6.0 cases use
-clips small enough that the resolution, not the version, sets the count.
+clips with a side small enough (5 pixels) that the resolution, not the
+version, sets the count.
 (The extrapolation above 10000 cd/m^2 that 0.6.0 adds isn't reached: no case
 has backgrounds that bright.)
 
@@ -37,20 +38,23 @@ from pycvvdp.lpyr_dec import lpyr_dec
 from compare_pyramid import fixed_gausspyr_reduce, official_pyramid
 
 REPO = Path(__file__).resolve().parent.parent
+TEST_MEDIA = REPO / "test_media"
 CHANNELS = ["sus A", "sus RG", "sus YV", "trans A"]
 
-# (test video, reference video, version, display, number of frames).
+# (test video, reference video, version, display, number of frames); the
+# videos are in test_media/.
 CASES = [
     # 720p, 9 bands (0.5.6).
-    ("ferris-nearest-bicubic.mp4", "ferris-ref.mp4", "0.5.6", "standard_4k", 3),
+    ("chroma_upsampling/test.mp4", "chroma_upsampling/ref.mp4", "0.5.6", "standard_4k", 3),
     # A low-ppd display, 7 bands: different band frequencies.
-    ("ferris-nearest-bicubic.mp4", "ferris-ref.mp4", "0.5.6", "standard_hmd", 3),
-    # 0.6.0: own-background adaptation. 7 and 4 bands, set by the resolution.
-    ("ferris-nearest-bicubic-333x197.mkv", "ferris-ref-333x197.mkv", "0.6.0", "standard_4k", 12),
-    ("ferris-nearest-bicubic-37x21.mkv", "ferris-ref-37x21.mkv", "0.6.0", "standard_4k", 12),
+    ("chroma_upsampling/test.mp4", "chroma_upsampling/ref.mp4", "0.5.6", "standard_hmd", 3),
+    # 0.6.0: own-background adaptation. A 5-pixel side: few bands, set by the
+    # resolution.
+    ("edge_cases/thin_video/test.mkv", "edge_cases/thin_video/ref.mkv", "0.6.0", "standard_4k", 12),
+    ("edge_cases/tall_video/test.mkv", "edge_cases/tall_video/ref.mkv", "0.6.0", "standard_4k", 12),
     # An HDR (PQ) display: much brighter backgrounds, both versions.
-    ("ferris-nearest-bicubic-333x197.mkv", "ferris-ref-333x197.mkv", "0.6.0", "standard_hdr_pq", 12),
-    ("ferris-nearest-bicubic-333x197.mkv", "ferris-ref-333x197.mkv", "0.5.6", "standard_hdr_pq", 12),
+    ("edge_cases/thin_video/test.mkv", "edge_cases/thin_video/ref.mkv", "0.6.0", "standard_hdr_pq", 12),
+    ("edge_cases/thin_video/test.mkv", "edge_cases/thin_video/ref.mkv", "0.5.6", "standard_hdr_pq", 12),
 ]
 
 
@@ -130,8 +134,8 @@ def main():
 
     failures = 0
     for test_name, ref_name, version, display, frame_count in CASES:
-        name = f"{Path(test_name).stem}, {display}, {version}, frame {frame_count - 1}"
-        test_path, ref_path = REPO / "videos" / test_name, REPO / "videos" / ref_name
+        name = f"{Path(test_name).parent.name}, {display}, {version}, frame {frame_count - 1}"
+        test_path, ref_path = TEST_MEDIA / test_name, TEST_MEDIA / ref_name
         raw = args.work_dir / "csf.raw"
         result = subprocess.run([exe, "6", str(test_path), str(ref_path), version, display,
                                  str(frame_count), str(raw)], capture_output=True, text=True)

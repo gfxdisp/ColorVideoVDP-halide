@@ -40,13 +40,14 @@ The cases:
       test_media/<sdr|hdr>_<W>x<H>/               images (.png)
       test_media/<sdr|hdr>_<W>x<H>_<fps>fps/      videos (.mp4, .mkv, ...)
   Cases whose files are missing are listed as skipped.
-  Extra cases (extra-*): the ferris clips in videos/.
+  Chroma upsampling cases (chroma_upsampling-*): test_media/chroma_upsampling/,
+  an 8-bit 4:2:0 H.264 pair (the plan's SDR videos are 4:4:4), both versions.
   Command-line cases (cli-*): the official run_cvvdp.py options our program
   copies, each given to both programs, both versions: --full-screen-resize
   (4 filters, up- and downscaling), --temp-resample (30 vs 60 fps,
   test_media/command_line/temp_resample), --temp-padding, --pix-per-deg,
   --fps, --frames (a first:step:last range on the PNG sequences in
-  videos/sequences/); some of them again through interactive mode (-i, all
+  test_media/sequences/); some of them again through interactive mode (-i, all
   in one process); and several -t/-r at once with --result and --quiet
   (checked against the official result for each pair).
   Edge cases (edge-*): test_media/edge_cases/: a 1-frame video, a 4-frame one
@@ -89,15 +90,11 @@ TEST_MEDIA = REPO / "test_media"
 IMAGE_EXTENSIONS = [".png"]
 VIDEO_EXTENSIONS = [".mp4", ".mkv", ".mov", ".avi", ".webm", ".y4m"]
 
-# Extra cases: (test, reference, version, display), in videos/.
-EXTRA_CASES = [
-    ("ferris-nearest-bicubic.mp4", "ferris-ref.mp4", "0.5.6", "standard_4k"),
-    ("ferris-nearest-bicubic-333x197.mkv", "ferris-ref-333x197.mkv", "0.5.6", "standard_4k"),
-    ("ferris-nearest-bicubic-37x21.mkv", "ferris-ref-37x21.mkv", "0.5.6", "standard_4k"),
-    ("ferris-nearest-bicubic-333x197.mkv", "ferris-ref-333x197.mkv", "0.5.6", "standard_hdr_pq"),
-    ("ferris-nearest-bicubic-333x197.mkv", "ferris-ref-333x197.mkv", "0.6.0", "standard_4k"),
-    ("ferris-nearest-bicubic-37x21.mkv", "ferris-ref-37x21.mkv", "0.6.0", "standard_4k"),
-]
+# Chroma upsampling: an 8-bit 4:2:0 H.264 pair (1280x720, 25 fps), the only
+# 8-bit 4:2:0 one (the plan's SDR videos are 4:4:4; its HDR ones are 10-bit
+# 4:2:0). Both versions, on standard_4k.
+CHROMA_FOLDER = "chroma_upsampling"
+CHROMA_DISPLAY = "standard_4k"
 
 
 def find_file(folder, stem, extensions):
@@ -133,14 +130,11 @@ def plan_cases():
     return cases
 
 
-def extra_cases():
-    cases = []
-    for test, ref, version, display in EXTRA_CASES:
-        cases.append({
-            "name": f"extra-{Path(test).stem}-{display}-v{version}",
-            "test": REPO / "videos" / test, "ref": REPO / "videos" / ref,
-            "version": version, "display": display})
-    return cases
+def chroma_cases():
+    """The chroma upsampling cases: test_media/chroma_upsampling/, both versions."""
+    return [pair_case(f"chroma_upsampling-{CHROMA_DISPLAY}-v{version}", CHROMA_FOLDER,
+                      VIDEO_EXTENSIONS, version, CHROMA_DISPLAY)
+            for version in VERSIONS]
 
 
 # Command-line option cases: (name, folder in test_media/, options given to
@@ -161,16 +155,18 @@ CLI_CASES = [
 # process, one line each; they must give the official JODs too.
 INTERACTIVE_CASES = ["pix_per_deg-45", "temp_padding-replicate", "fps-60"]
 # --frames: a range of an image sequence (the official only applies it to
-# sequences): videos/sequences/ holds 10 frames (0-9) of the ferris clips;
-# 2:2:8 compares frames 2, 4, 6 and 8. Also run through interactive mode.
-SEQUENCE_DIR = REPO / "videos" / "sequences"
+# sequences): test_media/sequences/ holds 10 frames (0-9) of the chroma
+# upsampling pair as PNGs; 2:2:8 compares frames 2, 4, 6 and 8. Also run
+# through interactive mode.
+SEQUENCE_DIR = TEST_MEDIA / "sequences"
 SEQUENCE_TEST = "nearest-bicubic_%04d.png"
 SEQUENCE_REF = "ref_%04d.png"
 SEQUENCE_CASE = ("frames-2_2_8", ["--frames", "2:2:8", "--fps", "25"], "standard_fhd")
 # Several -t/-r at once with --result and --quiet: these tests against one
-# reference (the small 25 fps ferris clips), in videos/.
-MULTI_PAIR_TESTS = ["ferris-nearest-bicubic.mp4", "ferris-ref.mp4"]
-MULTI_PAIR_REF = "ferris-ref.mp4"
+# reference (the chroma upsampling pair, small and 25 fps), in test_media/.
+MULTI_PAIR_DIR = TEST_MEDIA / CHROMA_FOLDER
+MULTI_PAIR_TESTS = ["test.mp4", "ref.mp4"]
+MULTI_PAIR_REF = "ref.mp4"
 MULTI_PAIR_DISPLAY = "standard_4k"
 
 # Edge cases: (name, folder in test_media/edge_cases/). Each runs for both
@@ -224,8 +220,8 @@ def cli_cases():
                       **sequence, "interactive": True, "official_name": plain_name})
         cases.append({
             "name": f"cli-multi_pair-{MULTI_PAIR_DISPLAY}-v{version}", "multi": True,
-            "tests": [REPO / "videos" / t for t in MULTI_PAIR_TESTS],
-            "test": REPO / "videos" / MULTI_PAIR_TESTS[0], "ref": REPO / "videos" / MULTI_PAIR_REF,
+            "tests": [MULTI_PAIR_DIR / t for t in MULTI_PAIR_TESTS],
+            "test": MULTI_PAIR_DIR / MULTI_PAIR_TESTS[0], "ref": MULTI_PAIR_DIR / MULTI_PAIR_REF,
             "version": version, "display": MULTI_PAIR_DISPLAY})
     return cases
 
@@ -258,7 +254,7 @@ SKIPPED = [
 
 
 def all_cases():
-    cases = plan_cases() + extra_cases() + cli_cases() + edge_cases()
+    cases = plan_cases() + chroma_cases() + cli_cases() + edge_cases()
     for case in cases:
         for pattern, reason in SKIPPED:
             if re.search(pattern, case["name"]):

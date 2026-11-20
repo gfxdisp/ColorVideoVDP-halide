@@ -29,18 +29,19 @@ from pycvvdp.video_source import video_source_array
 from compare_colour import official_rgb
 
 REPO = Path(__file__).resolve().parent.parent
+TEST_MEDIA = REPO / "test_media"
 DISPLAY = "standard_4k"  # the display model is checked by compare_colour.py
 PADDING = {"0.5.6": "replicate", "0.6.0": "symmetric"}
 CHANNELS = ["sustained A", "sustained RG", "sustained YV", "transient A"]
 
-# (test video, reference video, version, number of frames). The 4-frame cases
-# are shorter than the filter (9 frames at 25 fps), so symmetric padding has
-# to bounce back and forth through the video.
+# (test video, reference video, version, number of frames); the videos are in
+# test_media/. The 4-frame cases are shorter than the filter (9 frames at 25
+# fps), so symmetric padding has to bounce back and forth through the video.
 CASES = [
-    ("ferris-nearest-bicubic.mp4", "ferris-ref.mp4", "0.6.0", 15),
-    ("ferris-nearest-bicubic.mp4", "ferris-ref.mp4", "0.5.6", 15),
-    ("ferris-nearest-bicubic.mp4", "ferris-ref.mp4", "0.6.0", 4),
-    ("ferris-nearest-bicubic.mp4", "ferris-ref.mp4", "0.5.6", 4),
+    ("chroma_upsampling/test.mp4", "chroma_upsampling/ref.mp4", "0.6.0", 15),
+    ("chroma_upsampling/test.mp4", "chroma_upsampling/ref.mp4", "0.5.6", 15),
+    ("chroma_upsampling/test.mp4", "chroma_upsampling/ref.mp4", "0.6.0", 4),
+    ("chroma_upsampling/test.mp4", "chroma_upsampling/ref.mp4", "0.5.6", 4),
 ]
 
 
@@ -97,8 +98,8 @@ def main():
     print(f"{'case':<40} max rel. error per channel (sustained A, RG, YV, transient A)")
     failures = 0
     for test_name, ref_name, version, frame_count in CASES:
-        name = f"{Path(test_name).stem} {version} ({PADDING[version]}), {frame_count} frames"
-        test_path, ref_path = REPO / "videos" / test_name, REPO / "videos" / ref_name
+        name = f"{Path(test_name).parent.name} {version} ({PADDING[version]}), {frame_count} frames"
+        test_path, ref_path = TEST_MEDIA / test_name, TEST_MEDIA / ref_name
         raw = args.work_dir / "temporal.raw"
         result = subprocess.run([exe, str(test_path), str(ref_path), version, DISPLAY,
                                  str(frame_count), str(raw)], capture_output=True, text=True)

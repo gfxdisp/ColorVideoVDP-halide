@@ -8,9 +8,9 @@ the same decoded frame:
     vvdp_display_photometry.source_2_target_colorspace(..., "DKLd65")
 and compares the results.
 
-Besides the videos in videos/, it makes small lossless (FFV1) clips covering
-4:2:2, 4:4:4, 10/12-bit and BT.2020, since the real test videos are all 8-bit
-4:2:0 BT.709.
+The clips: test_media/chroma_upsampling/ref.mp4 (8-bit 4:2:0 BT.709 H.264),
+and small lossless (FFV1) clips made from its first frame covering 4:2:2,
+4:4:4, 10/12-bit and BT.2020.
 
 Usage:
     python tests/compare_colour.py build/Release/dump_colour.exe
@@ -142,7 +142,7 @@ def main():
     args = parser.parse_args()
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
-    clips = make_clips(REPO / "videos" / "ferris-ref.mp4", args.work_dir)
+    clips = make_clips(REPO / "test_media" / "chroma_upsampling" / "ref.mp4", args.work_dir)
 
     print(f"{'clip':<24} {'display':<20} {'max rel. error (A, RG, YV)':<32} "
           f"{'allowed':<9} result")

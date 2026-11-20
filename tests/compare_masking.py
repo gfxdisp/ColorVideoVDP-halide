@@ -31,7 +31,7 @@ import pycvvdp
 from pycvvdp import lpyr_dec as lpyr_module
 from pycvvdp.cvvdp_metric import safe_pow
 
-from compare_csf import CASES, official_csf
+from compare_csf import CASES, TEST_MEDIA, official_csf
 from compare_pyramid import fixed_gausspyr_reduce, official_pyramid
 
 REPO = Path(__file__).resolve().parent.parent
@@ -131,8 +131,8 @@ def main():
 
     failures = 0
     for test_name, ref_name, version, display, frame_count in CASES:
-        name = f"{Path(test_name).stem}, {display}, {version}, frame {frame_count - 1}"
-        test_path, ref_path = REPO / "videos" / test_name, REPO / "videos" / ref_name
+        name = f"{Path(test_name).parent.name}, {display}, {version}, frame {frame_count - 1}"
+        test_path, ref_path = TEST_MEDIA / test_name, TEST_MEDIA / ref_name
         raw = args.work_dir / "masking.raw"
         result = subprocess.run([exe, "7", str(test_path), str(ref_path), version, display,
                                  str(frame_count), str(raw)], capture_output=True, text=True)
