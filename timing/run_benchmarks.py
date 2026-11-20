@@ -15,8 +15,9 @@ Both compare the same version (--version; the PyTorch one is the official
 code in build/official/, as the tests use) on the same display.
 
 Writes <output dir>/results.json (every run's time), results.csv (the
-averages) and timing.svg (the plot), and opens the plot (--no-show: don't).
-To redraw the plot later from results.json (e.g. another title, or .png):
+averages) and timing.svg and timing.png (the plot), and opens the .svg
+(--no-show: don't). To redraw the plot later from results.json (e.g. with
+another title):
     python timing/plot_timing.py --json <output dir>/results.json -o timing.svg
 
 Usage:
@@ -159,9 +160,8 @@ def main():
 
     # The plot, drawn from results.json's data as timing/plot_timing.py --json
     # would draw it (each point the mean of the runs).
-    plot_path = output_dir / "timing.svg"
-    plot_results(results, plot_path)
-    print(f"\nSaved {output_dir / 'results.json'}, results.csv and timing.svg "
+    plot_path, _ = plot_results(results, output_dir / "timing.svg")  # also saves timing.png
+    print(f"\nSaved {output_dir / 'results.json'}, results.csv, timing.svg and timing.png "
           f"(replot: python timing/plot_timing.py --json {output_dir / 'results.json'})")
     # Open the plot in the system's default viewer for .svg files, usually a
     # web browser (Windows; elsewhere, xdg-open/open).

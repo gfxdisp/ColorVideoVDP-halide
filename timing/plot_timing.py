@@ -5,7 +5,7 @@ ColorVideoVDP paper: the official PyTorch ColorVideoVDP vs cvvdp-halide on
 Two ways to give the times:
   - --json FILE: a results.json, as timing/run_benchmarks.py writes it (or as
     this script writes it, see below). Each point is the mean of the file's
-    runs. Use it to replot a benchmark, e.g. with another title or as .png.
+    runs. Use it to replot a benchmark, e.g. with another title.
   - --pytorch / --halide: each program's time in seconds for the
     resolutions, in order from 720p; fewer than four values means the first
     ones (e.g. three: without 2160p). Either program can be left out. The
@@ -13,8 +13,9 @@ Two ways to give the times:
     the extension .json (timing.svg -> timing.json), so they can be replotted
     with --json.
 
-The image's format follows the output's extension: .svg (the default; a
-vector image, sharp at any size, e.g. in the README) or .png.
+The plot is saved twice, whatever the output's extension: as .svg (a vector
+image, sharp at any size, e.g. in the README) and .png (e.g. -o timingH100.svg
+saves timingH100.svg and timingH100.png).
 
 Usage:
     python timing/plot_timing.py --json build/benchmarks/<date-time>/results.json
@@ -52,7 +53,8 @@ LABEL_PLACES = {"ColorVideoVDP (PyTorch)": ((-6, 5), "right", "bottom"),
 def plot_times(series, output, title=None, resolutions=RESOLUTIONS):
     """series: {line label: [seconds per resolution]}, each list as long as
     `resolutions` (the first ones of RESOLUTIONS); a None value is left out.
-    Saves the plot to `output`."""
+    Saves the plot as `output` with the extensions .svg and .png (whatever
+    extension `output` has), and returns the two paths."""
     megapixels = [w * h / 1e6 for _, w, h in resolutions]
     fig, ax = plt.subplots(figsize=(6.5, 4.2))
 
@@ -84,9 +86,14 @@ def plot_times(series, output, title=None, resolutions=RESOLUTIONS):
     ax.grid(True, linewidth=0.3)
     ax.legend(loc="upper left")
     fig.tight_layout()
-    # The format follows the extension (.svg or .png); dpi only matters for .png.
-    fig.savefig(output, dpi=200)
+    # Both formats: .svg (a vector image, sharp at any size, e.g. in the
+    # README) and .png (for places that don't show SVGs). The format follows
+    # the extension; dpi only matters for the .png.
+    paths = [Path(output).with_suffix(".svg"), Path(output).with_suffix(".png")]
+    for path in paths:
+        fig.savefig(path, dpi=200)
     plt.close(fig)
+    return paths
 
 
 def default_title(results):
@@ -104,13 +111,13 @@ def plot_results(results, output, title=None):
     """Plots a results.json's times (each point the mean of its runs) to
     `output`, with `title` or else default_title(results). Resolutions that
     no program has are left out; a program without a resolution has no
-    point there."""
+    point there. Returns the saved paths (.svg and .png)."""
     times = results["times"]
     resolutions = [r for r in RESOLUTIONS if any(r[0] in times[p] for p in times)]
     series = {LABELS.get(p, p): [statistics.mean(times[p][label]) if label in times[p] else None
                                  for label, _, _ in resolutions]
               for p in times}
-    plot_times(series, output, title or default_title(results), resolutions)
+    return plot_times(series, output, title or default_title(results), resolutions)
 
 
 def main():
@@ -122,7 +129,8 @@ def main():
     parser.add_argument("--halide", type=float, nargs="+", metavar="SECONDS",
                         help="cvvdp-halide's times: 720p 1080p [1440p [2160p]]")
     parser.add_argument("-o", "--output", type=Path, default=Path("timing.svg"),
-                        help="image file, .svg or .png (default timing.svg)")
+                        help="image file; saved as both .svg and .png, whichever "
+                             "extension is given (default timing.svg: timing.svg and timing.png)")
     parser.add_argument("--title", default=None,
                         help="the plot's title, e.g. the GPU (with --json, default: the file's)")
     args = parser.parse_args()
@@ -132,8 +140,8 @@ def main():
             parser.error("give either --json or --pytorch/--halide, not both")
         with open(args.json, encoding="utf-8") as f:
             results = json.load(f)
-        plot_results(results, args.output, args.title)
-        print(f"Saved {args.output}")
+        svg, png = plot_results(results, args.output, args.title)
+        print(f"Saved {svg} and {png}")
         return 0
 
     if args.pytorch is None and args.halide is None:
@@ -151,8 +159,8 @@ def main():
                                          in zip(RESOLUTIONS, values)}
     json_path = args.output.with_suffix(".json")
     json_path.write_text(json.dumps(results, indent=1))
-    plot_results(results, args.output)
-    print(f"Saved {args.output} and {json_path}")
+    svg, png = plot_results(results, args.output)
+    print(f"Saved {svg}, {png} and {json_path}")
     return 0
 
 

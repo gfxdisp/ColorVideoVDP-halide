@@ -11,12 +11,12 @@ the CPU or on an NVIDIA GPU.
 
 <table>
 <tr>
-<th>NVIDIA H100 PCIe</th>
-<th>NVIDIA GeForce GTX 1070</th>
+<th>GPU: NVIDIA H100 PCIe</th>
+<th>CPU only: Intel Xeon Platinum 8358 (30 vCPUs)</th>
 </tr>
 <tr>
-<td><img src="timingH100.svg" alt="Processing time against frame resolution on an H100"></td>
-<td><img src="timing1070.svg" alt="Processing time against frame resolution on a GTX 1070"></td>
+<td><img src="timing/plots/timingH100.svg" alt="Processing time against frame resolution on an NVIDIA H100 GPU"></td>
+<td><img src="timing/plots/timingIntelXeonPlatinum8358.svg" alt="Processing time against frame resolution on an Intel Xeon Platinum 8358 CPU"></td>
 </tr>
 <tr>
 <td>
@@ -31,23 +31,24 @@ the CPU or on an NVIDIA GPU.
 </td>
 <td>
 
-| Resolution | PyTorch | Halide | Speed-up |
-|------------|--------:|-------:|---------:|
-| 720p       | 2.93 s  | 0.37 s | 7.9×     |
-| 1080p      | 6.50 s  | 0.78 s | 8.3×     |
-| 1440p      | 11.58 s | 1.33 s | 8.7×     |
-| 2160p      | 26.60 s | 3.02 s | 8.8×     |
+| Resolution | PyTorch  | Halide  | Speed-up |
+|------------|---------:|--------:|---------:|
+| 720p       | 13.49 s  | 1.37 s  | 9.8×     |
+| 1080p      | 35.01 s  | 2.70 s  | 13.0×    |
+| 1440p      | 74.70 s  | 5.62 s  | 13.3×    |
+| 2160p      | 177.57 s | 11.34 s | 15.7×    |
 
 </td>
 </tr>
 </table>
 
 *Time to compute ColorVideoVDP 0.6.0 on a 50-frame video pair (the road video, 25 fps) at 720p,
-1080p, 1440p and 2160p. Left: an NVIDIA H100 PCIe (Linux, a Lambda cloud machine; cvvdp-halide
-built for its compute capability, 9.0). Right: an NVIDIA GeForce GTX 1070 (Windows 10; built for
-compute capability 6.1). Each point is the mean of 5 runs, after a warm-up run. Only the metric is
-timed: both programs start from decoded YUV frames in memory. Measured with
-`timing/run_benchmarks.py` (its test videos aren't in this repository).*
+1080p, 1440p and 2160p, on Linux (Lambda cloud machines). **Left, GPU:** both programs on an NVIDIA
+H100 PCIe (cvvdp-halide built for its compute capability, 9.0); mean of 5 runs. **Right, CPU only:**
+both programs on the CPU (`--device cpu`), an Intel Xeon Platinum 8358 with 30 vCPUs; mean of 3
+runs. Each after a warm-up run. Only the metric is timed: both programs start from decoded YUV
+frames in memory. Measured with `timing/run_benchmarks.py` (its test videos aren't in this
+repository); more machines' plots are in [`timing/plots/`](timing/plots/).*
 
 ## Building on Windows
 
