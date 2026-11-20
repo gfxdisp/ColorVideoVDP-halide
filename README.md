@@ -331,20 +331,6 @@ Run on the second NVIDIA GPU (`--device ?` lists the devices this machine has):
 cvvdp-halide -t test.mp4 -r ref.mp4 --device cuda:1
 ```
 
-### Choosing the device
-
-Videos run on the CPU or a GPU, chosen with `--device`. Images always run on the CPU.
-
-| `--device` | Runs on |
-|------------|---------|
-| `auto` (default) | The first CUDA GPU if there is one, else the Mac's GPU through Metal, else a Vulkan GPU, else the CPU. |
-| `cpu` | The CPU. |
-| `cuda` | The first NVIDIA GPU (the same as `cuda:0`). |
-| `cuda:N` | NVIDIA GPU number `N`, counted from 0 as `nvidia-smi` numbers them, e.g. `cuda:1` for the second. |
-| `metal` | The Mac's GPU, through Metal (macOS builds). |
-| `vulkan` | The first GPU with a Vulkan 1.3 driver (needs a build with `-DCVVDP_VULKAN=ON`). Vulkan can't choose between several GPUs: Halide always uses the first one. |
-| `?` | Lists the devices this build can use on this machine, e.g. `Devices: cpu cuda:0 cuda:1 vulkan`. |
-
 ### All options
 
 **Inputs**
@@ -364,9 +350,17 @@ Videos run on the CPU or a GPU, chosen with `--device`. Images always run on the
 
 **Where it runs**
 
-| Option | What it does |
-|--------|--------------|
-| `--device D` | `auto`, `cpu`, `cuda`, `cuda:N`, `vulkan` or `?`: see [Choosing the device](#choosing-the-device). |
+Videos run on the CPU or a GPU, chosen with `--device D`. Images always run on the CPU.
+
+| `--device` | Runs on |
+|------------|---------|
+| `auto` (default) | The first CUDA GPU if there is one, else the Mac's GPU through Metal, else a Vulkan GPU, else the CPU. |
+| `cpu` | The CPU. |
+| `cuda` | The first NVIDIA GPU (the same as `cuda:0`). |
+| `cuda:N` | NVIDIA GPU number `N`, counted from 0 as `nvidia-smi` numbers them, e.g. `cuda:1` for the second. |
+| `metal` | The Mac's GPU, through Metal (macOS builds). |
+| `vulkan` | The first GPU with a Vulkan 1.3 driver (needs a build with `-DCVVDP_VULKAN=ON`). Vulkan can't choose between several GPUs: Halide always uses the first one. |
+| `?` | Lists the devices this build can use on this machine, e.g. `Devices: cpu cuda:0 cuda:1 vulkan`. |
 
 **Output**
 
