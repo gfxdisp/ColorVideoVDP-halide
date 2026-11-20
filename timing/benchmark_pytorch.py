@@ -18,7 +18,7 @@ metric uses the imported pycvvdp's own parameters (the venv's 0.5.7, or the
 version on PYTHONPATH); parameter values don't change the amount of work.
 
 Usage:
-    python timing/benchmark_pytorch.py <test video> <ref video> [--device cuda|cpu]
+    python timing/benchmark_pytorch.py <test video> <ref video> [--device cuda|mps|cpu]
                                       [--display standard_4k] [--frames N] [--runs N] [--json]
 """
 
@@ -93,15 +93,23 @@ class YuvSource(video_source_dm):
         return self.apply_dm_and_color_transform(frame, colorspace)
 
 
-def run(metric, test, ref, reader, fps, display, device):
-    source = YuvSource(test, ref, reader, fps, display)
+def synchronize(device):
+    """Waits until the GPU (CUDA, or the Mac's through MPS) has finished all
+    its work, so the timer covers the work, not just queuing it. Nothing to
+    wait for on the CPU."""
     if device.type == "cuda":
         torch.cuda.synchronize()
+    elif device.type == "mps":
+        torch.mps.synchronize()
+
+
+def run(metric, test, ref, reader, fps, display, device):
+    source = YuvSource(test, ref, reader, fps, display)
+    synchronize(device)
     start = time.perf_counter()
     with torch.no_grad():
         jod, _ = metric.predict_video_source(source)
-    if device.type == "cuda":
-        torch.cuda.synchronize()
+    synchronize(device)
     return float(jod), time.perf_counter() - start
 
 

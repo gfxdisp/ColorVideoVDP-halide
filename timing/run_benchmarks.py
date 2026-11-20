@@ -24,6 +24,7 @@ Usage:
     python timing/run_benchmarks.py                      # everything, 5 runs each
     python timing/run_benchmarks.py --no-2160p           # e.g. a GPU with little memory
     python timing/run_benchmarks.py --runs 3 --only halide --device cpu
+    python timing/run_benchmarks.py build-macos/cvvdp-halide --device metal   # a Mac's GPU
 """
 
 import argparse
@@ -50,6 +51,11 @@ def video_pair(resolution):
     return VIDEOS / f"road-test-{resolution}.mkv", VIDEOS / f"road-ref-{resolution}.mkv"
 
 
+# --device -> the PyTorch device for the official code: on a Mac, PyTorch
+# reaches the GPU through MPS (Metal Performance Shaders).
+PYTORCH_DEVICE = {"cuda": "cuda", "metal": "mps", "cpu": "cpu"}
+
+
 def time_pytorch(args, resolution):
     """The official code's metric times in seconds (warm-up left out), and
     the device name."""
@@ -57,8 +63,8 @@ def time_pytorch(args, resolution):
     env = dict(os.environ)
     env["PYTHONPATH"] = str(OFFICIAL_DIR / OFFICIAL[args.version])
     command = [sys.executable, str(REPO / "timing" / "benchmark_pytorch.py"), str(test), str(ref),
-               "--device", args.device, "--display", args.display, "--runs", str(args.runs + 1),
-               "--json"]
+               "--device", PYTORCH_DEVICE[args.device], "--display", args.display,
+               "--runs", str(args.runs + 1), "--json"]
     result = subprocess.run(command, capture_output=True, text=True, env=env)
     if result.returncode != 0:
         raise RuntimeError(f"PyTorch benchmark failed: {result.stderr.strip().splitlines()[-1:]}")
@@ -86,6 +92,18 @@ def time_halide(args, resolution):
     return times[1:], jods[-1]
 
 
+def mac_chip_name():
+    """The Mac's chip, e.g. "Apple M2" (its GPU is part of it), or None."""
+    try:
+        result = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"],
+                                capture_output=True, text=True, timeout=30)
+        if result.returncode != 0 or not result.stdout.strip():
+            return None
+        return result.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
 def gpu_name():
     """The GPU's name from nvidia-smi, or None."""
     try:
@@ -106,8 +124,9 @@ def main():
     parser.add_argument("--version", default="0.6.0", choices=sorted(OFFICIAL),
                         help="model version (default 0.6.0; the PyTorch side uses the official "
                              "0.6.0 or 0.5.7 from build/official/)")
-    parser.add_argument("--device", default="cuda", choices=["cuda", "cpu"],
-                        help="where both programs run (default cuda)")
+    parser.add_argument("--device", default="cuda", choices=["cuda", "metal", "cpu"],
+                        help="where both programs run (default cuda; metal: the Mac's GPU, "
+                             "with the official code on PyTorch's mps)")
     parser.add_argument("--display", default="standard_4k", help="display model (default standard_4k)")
     parser.add_argument("-o", "--output-dir", type=Path, default=None,
                         help="where to save the results (default build/benchmarks/<date-time>)")
@@ -128,7 +147,13 @@ def main():
         "%Y-%m-%d_%H-%M")
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    device_name = gpu_name() if args.device == "cuda" else "CPU"
+    if args.device == "cuda":
+        device_name = gpu_name()
+    elif args.device == "metal":
+        chip = mac_chip_name()
+        device_name = f"{chip} GPU (Metal)" if chip else "Mac GPU (Metal)"
+    else:
+        device_name = "CPU"
     # "title": --title, if given (None: the plot's default, from the device
     # name and version), so a replot (timing/plot_timing.py --json) keeps it.
     results = {"version": args.version, "device": args.device, "device_name": device_name,
