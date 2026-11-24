@@ -5,7 +5,7 @@
 //      spatial bands, prepares the model's inputs (CSF curves, masking values,
 //      temporal filters) and allocates the ring buffers: fl colour-transformed
 //      frames each of test and reference, fl = 2*ceil(0.125*fps) + 1, on the
-//      context's device.
+//      session's device.
 //   2. cvvdp_push_frame: the first fl frames are copied and kept, because the
 //      padding before frame 0 needs them (symmetric padding uses frames
 //      1..fl-1). Once fl have arrived, the fl-1 padding frames go into the
@@ -224,11 +224,15 @@ std::vector<GpuApi> built_gpu_apis() {
     return apis;
 }
 
-// How many contexts use each GPU API (the index in built_gpu_apis()), so the
-// API's device is released when the last one is destroyed; and, for CUDA,
-// the GPU Halide's single CUDA context is for (-1: none).
-std::vector<int> g_contexts_per_api;
+// How many open sessions use each GPU API (the index in built_gpu_apis()),
+// so the GPU memory is given back when the last one closes; and, for CUDA,
+// the GPU Halide's single CUDA context is for (-1: none). It stays set up
+// after the last session closes, until a session asks for another CUDA GPU.
+// g_device_mutex guards these (and the device set-up), since sessions can be
+// opened and closed in different threads.
+std::vector<int> g_sessions_per_api;
 int g_cuda_index = -1;
+std::mutex g_device_mutex;
 
 bool is_cuda(const GpuApi &api) {
     return std::strcmp(api.name, "cuda") == 0;
@@ -238,7 +242,7 @@ bool is_cuda(const GpuApi &api) {
 // nvidia-smi numbers them; without this, Halide uses the last GPU). Halide's
 // CUDA runtime keeps one context, for the GPU it was first used on, so a
 // different GPU needs that context released first (only done when no
-// cvvdp_context uses it).
+// session uses it).
 void select_cuda_device(int index) {
 #ifdef CVVDP_CUDA
     if (index == g_cuda_index) {
@@ -268,15 +272,149 @@ std::string gpu_label(const GpuApi &api, int cuda_index) {
     return is_cuda(api) ? "cuda:" + std::to_string(cuda_index) : api.name;
 }
 
-// True if a context uses CUDA now.
+// True if an open session uses CUDA now.
 bool cuda_in_use() {
     const std::vector<GpuApi> apis = built_gpu_apis();
-    for (size_t i = 0; i < apis.size() && i < g_contexts_per_api.size(); i++) {
-        if (is_cuda(apis[i]) && g_contexts_per_api[i] > 0) {
+    for (size_t i = 0; i < apis.size() && i < g_sessions_per_api.size(); i++) {
+        if (is_cuda(apis[i]) && g_sessions_per_api[i] > 0) {
             return true;
         }
     }
     return false;
+}
+
+// The device a session runs on.
+struct Device {
+    const halide_device_interface_t *gpu = nullptr;  // Halide's interface; nullptr: the CPU
+    int api = -1;                                    // its index in built_gpu_apis(); -1: CPU
+    std::string label = "cpu";                       // e.g. "cuda:0"
+};
+
+// Finds the device `device` names (as cvvdp_config.device takes it; NULL:
+// "auto") and sets it up if it isn't already, counting one more session on
+// it (release_device undoes that). An image (`image`, fps 0) always runs on
+// the CPU: the name is only checked, and no GPU is touched.
+cvvdp_status acquire_device(const char *device, bool image, Device &out) {
+    set_up_runtime();
+    const std::string name = device == nullptr ? "auto" : device;
+
+    // The API asked for and, for CUDA, the GPU.
+    std::string api_name = name;
+    int cuda_index = 0;
+    if (name.rfind("cuda:", 0) == 0) {
+        const std::string number = name.substr(5);
+        if (number.empty() || number.size() > 3 ||
+            !std::all_of(number.begin(), number.end(),
+                         [](char c) { return c >= '0' && c <= '9'; })) {
+            return fail(CVVDP_ERROR_ARGUMENT, "unknown device '%s' (cuda:N takes a GPU number)",
+                        name.c_str());
+        }
+        api_name = "cuda";
+        cuda_index = std::stoi(number);
+    } else if (name.rfind("vulkan:", 0) == 0) {
+        return fail(CVVDP_ERROR_ARGUMENT, "Vulkan can't choose a GPU by number (it uses the "
+                    "first one); use vulkan");
+    } else if (name != "auto" && name != "cpu" && name != "cuda" && name != "metal" &&
+               name != "vulkan") {
+        return fail(CVVDP_ERROR_ARGUMENT, "unknown device '%s' (auto, cpu, cuda, cuda:N, metal "
+                    "or vulkan)", name.c_str());
+    }
+    out = Device();
+    if (image || name == "cpu") {
+        return CVVDP_OK;
+    }
+
+    const std::vector<GpuApi> apis = built_gpu_apis();
+    int api = -1;
+    for (size_t i = 0; i < apis.size(); i++) {
+        if (api_name == apis[i].name) {
+            api = static_cast<int>(i);
+        }
+    }
+    if (api == -1 && name != "auto") {
+        std::string option = api_name;  // the CMake option's name
+        std::transform(option.begin(), option.end(), option.begin(),
+                       [](char c) { return static_cast<char>(c - 'a' + 'A'); });
+        return fail(CVVDP_ERROR_UNSUPPORTED, "device %s, but this build has no %s support "
+                    "(configure with -DCVVDP_%s=ON)", name.c_str(), api_name.c_str(),
+                    option.c_str());
+    }
+
+    const std::lock_guard<std::mutex> lock(g_device_mutex);
+    g_sessions_per_api.resize(apis.size(), 0);
+    // Halide has one CUDA context: while a session uses a CUDA GPU, no other
+    // GPU can be used (and "auto" picks the GPU already in use).
+    const bool in_use = cuda_in_use();
+    if (api >= 0) {
+        if (is_cuda(apis[api]) && in_use && cuda_index != g_cuda_index) {
+            return fail(CVVDP_ERROR_DEVICE, "device %s, but an open session uses cuda:%d, and only "
+                        "one CUDA GPU can be used at a time", name.c_str(), g_cuda_index);
+        }
+        if (!api_available(apis[api], cuda_index)) {
+            if (is_cuda(apis[api]) && cuda_index > 0) {
+                return fail(CVVDP_ERROR_DEVICE, "device %s, but there is no CUDA GPU %d",
+                            name.c_str(), cuda_index);
+            }
+            return fail(CVVDP_ERROR_DEVICE, "device %s, but %s", name.c_str(), apis[api].missing);
+        }
+    } else {
+        // auto: the first GPU API that works (the CUDA GPU in use, if one
+        // is), else the CPU.
+        for (size_t i = 0; i < apis.size(); i++) {
+            const int index = (is_cuda(apis[i]) && in_use) ? g_cuda_index : 0;
+            if (api_available(apis[i], index)) {
+                api = static_cast<int>(i);
+                cuda_index = index;
+                break;
+            }
+        }
+        if (api == -1) {
+            return CVVDP_OK;  // the CPU
+        }
+    }
+    out.gpu = apis[api].gpu;
+    out.api = api;
+    out.label = gpu_label(apis[api], cuda_index);
+    g_sessions_per_api[api]++;
+    // Keep the memory the pipelines free (every stored stage, every frame)
+    // and hand it back on the next frame's allocations, instead of really
+    // freeing it: freeing GPU memory waits for the GPU to finish, and
+    // allocating it is slow.
+    halide_reuse_device_allocations(nullptr, true);
+    return CVVDP_OK;
+}
+
+// One session less on GPU API `api` (-1: the CPU, nothing to do). After the
+// last one, the GPU memory kept for reuse (Halide's cache, and the CUDA
+// pool) is really freed; the device stays set up, except Vulkan, which is
+// released (on Linux with the NVIDIA driver, Halide's runtime would
+// otherwise release it at exit, after the driver's library has shut down,
+// and crash). Call it after the session's own buffers are freed.
+void release_device(int api) {
+    if (api < 0) {
+        return;
+    }
+    const std::lock_guard<std::mutex> lock(g_device_mutex);
+    if (--g_sessions_per_api[api] > 0) {
+        return;
+    }
+    const GpuApi gpu = built_gpu_apis()[api];
+    // Turning reuse off frees Halide's cache of unused allocations (on CUDA
+    // into the pool, which release_cuda_pool then frees); back on for the
+    // next session.
+    halide_reuse_device_allocations(nullptr, false);
+    halide_reuse_device_allocations(nullptr, true);
+#ifdef CVVDP_CUDA
+    if (is_cuda(gpu)) {
+        cvvdp::release_cuda_pool();
+    }
+#endif
+#ifdef CVVDP_VULKAN
+    if (gpu.gpu == halide_vulkan_device_interface()) {
+        halide_device_release(nullptr, gpu.gpu);
+    }
+#endif
+    (void)gpu;  // unused in builds without CUDA and Vulkan
 }
 
 // ---- Colour pipelines (stages 1-3) -------------------------------------------------
@@ -492,6 +630,53 @@ cvvdp_status check_format(const cvvdp_format *format, const char *which) {
     return CVVDP_OK;
 }
 
+// Checks a display model's values: ones the official would accept, that give
+// a finite ppd and luminances.
+cvvdp_status check_display(const cvvdp_display_model &d) {
+    const char *name = d.name != nullptr ? d.name : "the display";
+    // `x > 0` is false for NaN too.
+    if (!(d.max_luminance > 0.0) || !(d.contrast > 0.0) || !(d.E_ambient >= 0.0) ||
+        !(d.k_refl >= 0.0) || std::isinf(d.max_luminance) || std::isinf(d.E_ambient)) {
+        return fail(CVVDP_ERROR_ARGUMENT, "%s: max_luminance and contrast must be above 0, "
+                    "E_ambient and k_refl 0 or more", name);
+    }
+    if (d.EOTF < CVVDP_EOTF_SRGB || d.EOTF > CVVDP_EOTF_GAMMA) {
+        return fail(CVVDP_ERROR_ARGUMENT, "%s: unknown EOTF (%d)", name, static_cast<int>(d.EOTF));
+    }
+    if (d.EOTF == CVVDP_EOTF_GAMMA && !(d.gamma > 0.0)) {
+        return fail(CVVDP_ERROR_ARGUMENT, "%s: EOTF gamma needs a gamma above 0", name);
+    }
+    if (d.colorspace != CVVDP_BT709 && d.colorspace != CVVDP_BT2020) {
+        return fail(CVVDP_ERROR_ARGUMENT, "%s: unknown colorspace (%d)", name,
+                    static_cast<int>(d.colorspace));
+    }
+    if (d.resolution[0] < 1 || d.resolution[1] < 1) {
+        return fail(CVVDP_ERROR_ARGUMENT, "%s: the resolution is %dx%d", name, d.resolution[0],
+                    d.resolution[1]);
+    }
+    if (d.pixels_per_degree > 0.0) {
+        if (std::isinf(d.pixels_per_degree)) {
+            return fail(CVVDP_ERROR_ARGUMENT, "%s: pixels_per_degree is infinite", name);
+        }
+        return CVVDP_OK;  // the geometry isn't used
+    }
+    if (std::isnan(d.pixels_per_degree) || d.pixels_per_degree < 0.0) {
+        return fail(CVVDP_ERROR_ARGUMENT, "%s: pixels_per_degree is %g (0: from the geometry)",
+                    name, d.pixels_per_degree);
+    }
+    if (!(d.viewing_distance_meters > 0.0) || std::isinf(d.viewing_distance_meters)) {
+        return fail(CVVDP_ERROR_ARGUMENT, "%s: viewing_distance_meters must be above 0", name);
+    }
+    const bool by_size = d.diagonal_size_inches > 0.0 && !std::isinf(d.diagonal_size_inches);
+    const bool by_fov = d.fov_diagonal > 0.0 && d.fov_diagonal < 180.0;
+    if (by_size == by_fov || (!by_size && d.diagonal_size_inches != 0.0) ||
+        (!by_fov && d.fov_diagonal != 0.0)) {
+        return fail(CVVDP_ERROR_ARGUMENT, "%s: set one of diagonal_size_inches (above 0) or "
+                    "fov_diagonal (0 to 180 degrees), and the other to 0", name);
+    }
+    return CVVDP_OK;
+}
+
 // ---- Pooling over frames and the JOD score -----------------------------------------
 
 // The official safe_pow, in float32: (x + 1e-5)^p - 1e-5^p.
@@ -555,23 +740,15 @@ void keep_on_gpu(BufferType &buffer) {
 
 }  // namespace
 
-// ---- The context and the session (opaque in cvvdp.h) ----------------------------------
-
-struct cvvdp_context {
-    // The device the pipelines run on: a GPU's Halide device interface, or
-    // nullptr for the CPU.
-    const halide_device_interface_t *gpu = nullptr;
-    int api = -1;        // its index in built_gpu_apis(); -1: the CPU
-    std::string device;  // e.g. "cuda:0", "cpu"
-};
+// ---- The session (opaque in cvvdp.h) --------------------------------------------------
 
 struct cvvdp_session {
-    cvvdp_context *ctx = nullptr;
+    Device device;  // where it runs (counted in g_sessions_per_api)
 
     // ---- The config ----
     const cvvdp::VersionParams *version = nullptr;
     std::string display_name;
-    cvvdp::DisplayParams display{};  // with pix_per_deg applied
+    cvvdp::DisplayParams display{};
     cvvdp::TemporalPadding padding = cvvdp::TemporalPadding::Replicate;
     int resize_mode = static_cast<int>(cvvdp::ResizeMode::None);
     cvvdp_heatmap_type heatmap = CVVDP_HEATMAP_NONE;
@@ -580,7 +757,7 @@ struct cvvdp_session {
     // ---- The inputs ----
     cvvdp_format test_format{};
     cvvdp_format ref_format{};
-    // Stages 1-3 for each side's frames, on the context's device.
+    // Stages 1-3 for each side's frames, on the session's device.
     ColourPipeline test_colour;
     ColourPipeline ref_colour;
     int width = 0;  // the size compared at (the display's, if resized)
@@ -896,7 +1073,7 @@ const char *cvvdp_versions(void) {
 const char *cvvdp_displays(void) {
     static const std::string names = [] {
         std::string text;
-        for (const cvvdp::DisplayModel &model : cvvdp::kDisplayModels) {
+        for (const cvvdp_display_model &model : cvvdp::kDisplayModels) {
             text += (text.empty() ? "" : " ") + std::string(model.name);
         }
         return text;
@@ -909,9 +1086,10 @@ const char *cvvdp_devices(void) {
     set_up_runtime();
     // Found once. CUDA GPUs are found by trying each number in turn until
     // one fails; that switches Halide's CUDA context between GPUs, so while
-    // a context uses CUDA only its GPU is listed (and not remembered).
+    // a session uses CUDA only its GPU is listed (and not remembered).
     static std::string found;
     static std::string while_in_use;
+    const std::lock_guard<std::mutex> lock(g_device_mutex);
     if (!found.empty()) {
         return found.c_str();
     }
@@ -938,153 +1116,54 @@ const char *cvvdp_devices(void) {
     return found.c_str();
 }
 
-cvvdp_context *cvvdp_context_create(const char *device) {
-    clear_error();
-    set_up_runtime();
-    const std::string name = device == nullptr ? "auto" : device;
-    const std::vector<GpuApi> apis = built_gpu_apis();
-    g_contexts_per_api.resize(apis.size(), 0);
-
-    // The API asked for (-1: the CPU; -2: auto) and, for CUDA, the GPU.
-    int api = -1;
-    int cuda_index = 0;
-    std::string api_name = name;
-    if (name.rfind("cuda:", 0) == 0) {
-        const std::string number = name.substr(5);
-        if (number.empty() || number.size() > 3 ||
-            !std::all_of(number.begin(), number.end(),
-                         [](char c) { return c >= '0' && c <= '9'; })) {
-            fail(CVVDP_ERROR_ARGUMENT, "unknown device '%s' (cuda:N takes a GPU number)",
-                 name.c_str());
-            return nullptr;
-        }
-        api_name = "cuda";
-        cuda_index = std::stoi(number);
-    }
-    if (name == "auto") {
-        api = -2;
-    } else if (name != "cpu") {
-        for (size_t i = 0; i < apis.size(); i++) {
-            if (api_name == apis[i].name) {
-                api = static_cast<int>(i);
-            }
-        }
-        if (api == -1) {
-            if (api_name == "cuda" || api_name == "metal" || api_name == "vulkan") {
-                std::string option = api_name;  // the CMake option's name
-                std::transform(option.begin(), option.end(), option.begin(),
-                               [](char c) { return static_cast<char>(c - 'a' + 'A'); });
-                fail(CVVDP_ERROR_UNSUPPORTED, "device %s, but this build has no %s support "
-                     "(configure with -DCVVDP_%s=ON)", name.c_str(), api_name.c_str(),
-                     option.c_str());
-            } else if (api_name.rfind("vulkan:", 0) == 0) {
-                fail(CVVDP_ERROR_ARGUMENT, "Vulkan can't choose a GPU by number (it uses the "
-                     "first one); use vulkan");
-            } else {
-                fail(CVVDP_ERROR_ARGUMENT, "unknown device '%s' (auto, cpu, cuda, cuda:N, metal "
-                     "or vulkan)", name.c_str());
-            }
-            return nullptr;
-        }
-    }
-
-    // Halide has one CUDA context: while one cvvdp_context uses a CUDA GPU,
-    // no other GPU can be used (and "auto" picks the GPU already in use).
-    const bool in_use = cuda_in_use();
-    if (api >= 0 && is_cuda(apis[api]) && in_use && cuda_index != g_cuda_index) {
-        fail(CVVDP_ERROR_DEVICE, "device %s, but a context already uses cuda:%d, and only one CUDA "
-             "GPU can be used at a time", name.c_str(), g_cuda_index);
-        return nullptr;
-    }
-    if (api >= 0) {
-        if (!api_available(apis[api], cuda_index)) {
-            if (is_cuda(apis[api]) && cuda_index > 0) {
-                fail(CVVDP_ERROR_DEVICE, "device %s, but there is no CUDA GPU %d", name.c_str(),
-                     cuda_index);
-            } else {
-                fail(CVVDP_ERROR_DEVICE, "device %s, but %s", name.c_str(), apis[api].missing);
-            }
-            return nullptr;
-        }
-    } else if (api == -2) {
-        api = -1;  // the CPU, if no GPU is found
-        for (size_t i = 0; i < apis.size(); i++) {
-            const int index = (is_cuda(apis[i]) && in_use) ? g_cuda_index : 0;
-            if (api_available(apis[i], index)) {
-                api = static_cast<int>(i);
-                cuda_index = index;
-                break;
-            }
-        }
-    }
-
-    cvvdp_context *ctx = new (std::nothrow) cvvdp_context;
-    if (ctx == nullptr) {
-        fail(CVVDP_ERROR_MEMORY, "out of memory");
-        return nullptr;
-    }
-    ctx->api = api;
-    if (api >= 0) {
-        ctx->gpu = apis[api].gpu;
-        ctx->device = gpu_label(apis[api], cuda_index);
-        g_contexts_per_api[api]++;
-        // Keep the memory the pipelines free (every stored stage, every
-        // frame) and hand it back on the next frame's allocations, instead of
-        // really freeing it: freeing GPU memory waits for the GPU to finish,
-        // and allocating it is slow.
-        halide_reuse_device_allocations(nullptr, true);
-    } else {
-        ctx->device = "cpu";
-    }
-    return ctx;
-}
-
-const char *cvvdp_context_device(const cvvdp_context *ctx) {
-    clear_error();
-    if (ctx == nullptr) {
-        fail(CVVDP_ERROR_ARGUMENT, "the context is NULL");
-        return "";
-    }
-    return ctx->device.c_str();
-}
-
-void cvvdp_context_destroy(cvvdp_context *ctx) {
-    clear_error();
-    if (ctx == nullptr) {
-        return;
-    }
-    if (ctx->api >= 0 && --g_contexts_per_api[ctx->api] == 0) {
-        // The last context on this GPU API: free its memory (with the pool's)
-        // and release the device. For Vulkan this also avoids a crash at exit
-        // on Linux with the NVIDIA driver, when Halide's runtime would release
-        // it after the driver's library has shut down.
-        halide_device_release(nullptr, ctx->gpu);
-        if (is_cuda(built_gpu_apis()[ctx->api])) {
-            g_cuda_index = -1;
-        }
-    }
-    delete ctx;
-}
-
 void cvvdp_config_init(cvvdp_config *config) {
     if (config == nullptr) {
         return;
     }
+    config->device = "auto";
     config->version = kReleases[0].name;
-    config->display = "standard_4k";
-    config->pix_per_deg = 0.0;
+    config->display = nullptr;
     config->temporal_padding = CVVDP_PADDING_DEFAULT;
     config->resize = CVVDP_RESIZE_NONE;
     config->heatmap = CVVDP_HEATMAP_NONE;
     config->distogram = 0;
 }
 
-cvvdp_session *cvvdp_session_open(cvvdp_context *ctx, const cvvdp_config *config,
-                                  const cvvdp_format *test_format,
+cvvdp_status cvvdp_display_model_init(cvvdp_display_model *display, const char *name) {
+    clear_error();
+    if (display == nullptr) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the display is NULL");
+    }
+    const char *wanted = name != nullptr ? name : "standard_4k";
+    const cvvdp_display_model *model = cvvdp::find_display(wanted);
+    if (model == nullptr) {
+        return fail(CVVDP_ERROR_ARGUMENT, "unknown display '%s'. Known displays: %s", wanted,
+                    cvvdp_displays());
+    }
+    *display = *model;
+    return CVVDP_OK;
+}
+
+namespace {
+
+// Frees a session and then (after its buffers) its share of its device
+// (see release_device).
+void destroy_session(cvvdp_session *s) {
+    if (s == nullptr) {
+        return;
+    }
+    const int api = s->device.api;
+    delete s;
+    release_device(api);
+}
+
+}  // namespace
+
+cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format *test_format,
                                   const cvvdp_format *ref_format) {
     clear_error();
-    if (ctx == nullptr || test_format == nullptr) {
-        fail(CVVDP_ERROR_ARGUMENT, "the context or the test format is NULL");
+    if (test_format == nullptr) {
+        fail(CVVDP_ERROR_ARGUMENT, "the test format is NULL");
         return nullptr;
     }
     cvvdp_config defaults;
@@ -1115,15 +1194,9 @@ cvvdp_session *cvvdp_session_open(cvvdp_context *ctx, const cvvdp_config *config
         fail(CVVDP_ERROR_ARGUMENT, "unknown version '%s' (%s)", c.version, cvvdp_versions());
         return nullptr;
     }
-    const std::string display_name = c.display != nullptr ? c.display : "standard_4k";
-    const std::optional<cvvdp::DisplayParams> display = cvvdp::display_params(display_name);
-    if (!display) {
-        fail(CVVDP_ERROR_ARGUMENT, "unknown display '%s'. Known displays: %s",
-             display_name.c_str(), cvvdp_displays());
-        return nullptr;
-    }
-    if (c.pix_per_deg < 0.0 || std::isnan(c.pix_per_deg)) {
-        fail(CVVDP_ERROR_ARGUMENT, "pix_per_deg is %g (0: the display's)", c.pix_per_deg);
+    const cvvdp_display_model &display =
+        c.display != nullptr ? *c.display : *cvvdp::find_display("standard_4k");
+    if (check_display(display) != CVVDP_OK) {
         return nullptr;
     }
     if (c.temporal_padding < CVVDP_PADDING_DEFAULT || c.temporal_padding > CVVDP_PADDING_SYMMETRIC ||
@@ -1140,18 +1213,22 @@ cvvdp_session *cvvdp_session_open(cvvdp_context *ctx, const cvvdp_config *config
     }
 #endif
 
+    // The device, after everything else is checked: it's set up (and
+    // counted) only for a session that can open.
+    Device device;
+    if (acquire_device(c.device, test_format->fps == 0.0, device) != CVVDP_OK) {
+        return nullptr;
+    }
     cvvdp_session *s = new (std::nothrow) cvvdp_session;
     if (s == nullptr) {
+        release_device(device.api);
         fail(CVVDP_ERROR_MEMORY, "out of memory");
         return nullptr;
     }
-    s->ctx = ctx;
+    s->device = device;
     s->version = version;
-    s->display_name = display_name;
-    s->display = *display;
-    if (c.pix_per_deg > 0.0) {
-        s->display.ppd = c.pix_per_deg;
-    }
+    s->display_name = display.name != nullptr ? display.name : "custom";
+    s->display = cvvdp::display_params(display);
     s->padding = c.temporal_padding == CVVDP_PADDING_DEFAULT ? version->temporal_padding
                  : c.temporal_padding == CVVDP_PADDING_SYMMETRIC
                      ? cvvdp::TemporalPadding::Symmetric
@@ -1160,8 +1237,8 @@ cvvdp_session *cvvdp_session_open(cvvdp_context *ctx, const cvvdp_config *config
     s->distogram = c.distogram != 0;
     s->test_format = *test_format;
     s->ref_format = *ref_format;
-    s->test_colour = colour_pipeline(*test_format, ctx->gpu);
-    s->ref_colour = colour_pipeline(*ref_format, ctx->gpu);
+    s->test_colour = colour_pipeline(*test_format, device.gpu);
+    s->ref_colour = colour_pipeline(*ref_format, device.gpu);
     // Resizing: the frames are compared at the display's resolution (only if
     // the video's differs, as the official). CVVDP_RESIZE_NEAREST.. match
     // cvvdp::ResizeMode's numbers.
@@ -1180,7 +1257,7 @@ cvvdp_session *cvvdp_session_open(cvvdp_context *ctx, const cvvdp_config *config
                                        version->bands_below_min_freq);
     if (s->bands.empty()) {
         fail(CVVDP_ERROR_ARGUMENT, "%dx%d is too small to compare", s->width, s->height);
-        delete s;
+        destroy_session(s);
         return nullptr;
     }
     s->rgb2dkl = cvvdp::rgb2dkl_buffer(s->display);
@@ -1203,7 +1280,7 @@ cvvdp_session *cvvdp_session_open(cvvdp_context *ctx, const cvvdp_config *config
         s->frame_heatmap_pipeline = cvvdp_frame_heatmap_cpu;
 #endif
 #ifdef CVVDP_CUDA
-        if (ctx->gpu == halide_cuda_device_interface()) {
+        if (device.gpu == halide_cuda_device_interface()) {
             s->frame_pipeline = cvvdp_frame_cuda;
 #ifdef CVVDP_HEATMAP
             s->frame_heatmap_pipeline = cvvdp_frame_heatmap_cuda;
@@ -1211,7 +1288,7 @@ cvvdp_session *cvvdp_session_open(cvvdp_context *ctx, const cvvdp_config *config
         }
 #endif
 #ifdef CVVDP_METAL
-        if (ctx->gpu == halide_metal_device_interface()) {
+        if (device.gpu == halide_metal_device_interface()) {
             s->frame_pipeline = cvvdp_frame_metal;
 #ifdef CVVDP_HEATMAP
             s->frame_heatmap_pipeline = cvvdp_frame_heatmap_metal;
@@ -1219,7 +1296,7 @@ cvvdp_session *cvvdp_session_open(cvvdp_context *ctx, const cvvdp_config *config
         }
 #endif
 #ifdef CVVDP_VULKAN
-        if (ctx->gpu == halide_vulkan_device_interface()) {
+        if (device.gpu == halide_vulkan_device_interface()) {
             s->frame_pipeline = cvvdp_frame_vulkan;
 #ifdef CVVDP_HEATMAP
             s->frame_heatmap_pipeline = cvvdp_frame_heatmap_vulkan;
@@ -1227,16 +1304,25 @@ cvvdp_session *cvvdp_session_open(cvvdp_context *ctx, const cvvdp_config *config
         }
 #endif
         s->rings.emplace(s->width, s->height, s->fl);
-        if (ctx->gpu != nullptr && (s->rings->test.device_malloc(ctx->gpu) != 0 ||
-                                    s->rings->ref.device_malloc(ctx->gpu) != 0)) {
+        if (device.gpu != nullptr && (s->rings->test.device_malloc(device.gpu) != 0 ||
+                                      s->rings->ref.device_malloc(device.gpu) != 0)) {
             pipeline_failed("allocating the ring buffers on the GPU",
                             halide_error_code_device_malloc_failed);
-            delete s;
+            destroy_session(s);
             return nullptr;
         }
     }
     s->info = session_info(*s);
     return s;
+}
+
+const char *cvvdp_session_device(const cvvdp_session *session) {
+    clear_error();
+    if (session == nullptr) {
+        fail(CVVDP_ERROR_ARGUMENT, "the session is NULL");
+        return "";
+    }
+    return session->device.label.c_str();
 }
 
 const char *cvvdp_session_info(const cvvdp_session *session) {
@@ -1317,7 +1403,7 @@ double cvvdp_session_finish(cvvdp_session *session) {
 
 void cvvdp_session_close(cvvdp_session *session) {
     clear_error();
-    delete session;
+    destroy_session(session);
 }
 
 cvvdp_status cvvdp_session_frame_q(cvvdp_session *session, const float **q, int *frames) {

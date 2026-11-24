@@ -13,8 +13,8 @@
 //      sequences, and works out the frame rate they're compared at
 //      (--temp-resample: a common rate, frames repeated).
 //   2. It opens a library session with the options (version, display, ...)
-//      and the two inputs' formats, on the context for --device (kept for
-//      every pair and -i line, so the GPU stays set up).
+//      and the two inputs' formats, on --device (the library keeps the GPU
+//      set up for every pair and -i line).
 //   3. It pushes each frame pair as it decodes it, and writes each heatmap
 //      frame the library gives back (--heatmap) to the heatmap video.
 //   4. It finishes the session, prints the JOD, and writes the frames' Q
@@ -114,7 +114,7 @@ struct Options {
     std::string output_dir = ".";
     std::string result_path;   // --result: a CSV of the pairs' JODs; empty: none
     std::string frame_q_path;  // empty: don't save the per-frame Q values
-    std::string device = "auto";  // as cvvdp_context_create takes it (videos; images use the CPU)
+    std::string device = "auto";  // as cvvdp_config.device takes it (videos; images use the CPU)
     bool list_devices = false;    // --device ?
     bool verbose = false;         // print a breakdown of where the time goes
     bool interactive = false;     // -i: read further command lines from the input
@@ -530,15 +530,20 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
     return options;
 }
 
-// The library's config for the options.
-cvvdp_config make_config(const Options &options) {
+// The library's config for the options. `display` is filled in too (the
+// config points to it, so it must live until the session is opened).
+cvvdp_config make_config(const Options &options, cvvdp_display_model &display) {
+    cvvdp_display_model_init(&display, options.display.c_str());  // checked by parse_args
+    if (options.pix_per_deg > 0.0) {
+        display.pixels_per_degree = options.pix_per_deg;
+    }
     cvvdp_config config;
     cvvdp_config_init(&config);
+    config.device = options.device.c_str();
     if (!options.metric.empty()) {
         config.version = options.metric.c_str();
     }
-    config.display = options.display.c_str();
-    config.pix_per_deg = options.pix_per_deg;
+    config.display = &display;
     config.temporal_padding = options.temp_padding;
     config.resize = options.resize;
     config.heatmap = options.heatmap;
@@ -567,60 +572,6 @@ std::optional<std::string> output_path(const Options &options, const std::string
 void print_library_error() {
     std::fprintf(stderr, "error: %s\n", cvvdp_last_error());
 }
-
-// ---- The library's contexts --------------------------------------------------------
-
-// The library contexts, kept for every pair and every -i line, so a GPU stays
-// set up (its memory pool warm, its kernels loaded): one for --device, and a
-// CPU one for image pairs (which always run on the CPU). Only one GPU at a
-// time: a line with another --device replaces the GPU context. Destroyed in
-// main, before the program exits (on Linux with the NVIDIA driver, Vulkan
-// must be released before the driver's library shuts down).
-class Contexts {
-public:
-    Contexts() = default;
-    Contexts(const Contexts &) = delete;
-    Contexts &operator=(const Contexts &) = delete;
-    ~Contexts() {
-        for (std::pair<std::string, cvvdp_context *> &entry : contexts_) {
-            cvvdp_context_destroy(entry.second);
-        }
-    }
-
-    // The context for `device` (as --device takes it), or nullptr (after
-    // printing why). created_ms: how long creating it took (0 if it was
-    // already there).
-    cvvdp_context *get(const std::string &device, double &created_ms) {
-        created_ms = 0.0;
-        for (std::pair<std::string, cvvdp_context *> &entry : contexts_) {
-            if (entry.first == device) {
-                return entry.second;
-            }
-        }
-        if (device != "cpu") {
-            for (size_t i = 0; i < contexts_.size(); i++) {
-                if (contexts_[i].first != "cpu") {
-                    cvvdp_context_destroy(contexts_[i].second);
-                    contexts_.erase(contexts_.begin() + static_cast<std::ptrdiff_t>(i));
-                    break;
-                }
-            }
-        }
-        const std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
-        cvvdp_context *ctx = cvvdp_context_create(device.c_str());
-        created_ms = std::chrono::duration<double, std::milli>(
-                         std::chrono::steady_clock::now() - start).count();
-        if (ctx == nullptr) {
-            std::fprintf(stderr, "error: --device %s: %s\n", device.c_str(), cvvdp_last_error());
-            return nullptr;
-        }
-        contexts_.emplace_back(device, ctx);
-        return ctx;
-    }
-
-private:
-    std::vector<std::pair<std::string, cvvdp_context *>> contexts_;
-};
 
 // ---- Frames --------------------------------------------------------------------------
 
@@ -803,8 +754,8 @@ struct FrameTiming {
 
 // Where the rest of a video's time went.
 struct SetupTiming {
-    double context_ms = 0.0;  // creating the library context (0 if it was kept from before)
-    double open_ms = 0.0;     // cvvdp_session_open (on a GPU: allocating the ring buffers)
+    double open_ms = 0.0;     // cvvdp_session_open (on a GPU: setting it up, the first
+                              // time, and allocating the ring buffers)
     double finish_ms = 0.0;   // cvvdp_session_finish
 };
 
@@ -812,7 +763,6 @@ struct SetupTiming {
 // totals and the metric's time.
 void print_timing(const SetupTiming &setup, const std::vector<FrameTiming> &frames) {
     std::printf("\nTiming (ms)\n");
-    std::printf("  library context:      %9.1f\n", setup.context_ms);
     std::printf("  session open:         %9.1f\n", setup.open_ms);
     std::printf("\n  %5s %9s %9s %9s\n", "frame", "decode", "push", "total");
     FrameTiming total;
@@ -1012,16 +962,18 @@ struct SessionCloser {
     void operator()(cvvdp_session *session) const { cvvdp_session_close(session); }
 };
 
-// Scores one pair: opens a session for test_format and ref_format on `ctx`,
-// pushes every frame pair `next` gives (until End), and writes the heatmap,
+// Scores one pair: opens a session for test_format and ref_format, pushes
+// every frame pair `next` gives (until End), and writes the heatmap,
 // --frame-q and distogram. Returns the JOD, or nullopt (after printing why).
-std::optional<double> score(const Options &options, cvvdp_context *ctx, SetupTiming setup,
-                            const cvvdp_format &test_format, const cvvdp_format &ref_format,
+std::optional<double> score(const Options &options, const cvvdp_format &test_format,
+                            const cvvdp_format &ref_format,
                             const std::function<PairStatus(FramePair &)> &next) {
-    const cvvdp_config config = make_config(options);
+    cvvdp_display_model display;
+    const cvvdp_config config = make_config(options, display);
+    SetupTiming setup;
     Clock::time_point start = Clock::now();
     const std::unique_ptr<cvvdp_session, SessionCloser> session(
-        cvvdp_session_open(ctx, &config, &test_format, &ref_format));
+        cvvdp_session_open(&config, &test_format, &ref_format));
     setup.open_ms = ms_since(start);
     if (!session) {
         print_library_error();
@@ -1031,7 +983,7 @@ std::optional<double> score(const Options &options, cvvdp_context *ctx, SetupTim
     //   Device: cuda:0
     //   ColorVideoVDP v0.6.0, 75.4 [pix/deg], Lpeak=200, Lblack=0.5979 [cd/m^2], (standard_4k)
     const std::string session_info = cvvdp_session_info(session.get());
-    info("Device: %s\n", cvvdp_context_device(ctx));
+    info("Device: %s\n", cvvdp_session_device(session.get()));
     info("%s", session_info.substr(0, session_info.find('\n') + 1).c_str());
 
     // Each frame pair, pushed as it's decoded; the heatmap frames written as
@@ -1115,7 +1067,7 @@ std::optional<double> score(const Options &options, cvvdp_context *ctx, SetupTim
 
 // A single image pair: loads both (8- or 16-bit RGB) and scores them as a
 // one-frame session, on the CPU. nullopt on error.
-std::optional<double> run_images(const Options &options, Contexts &contexts) {
+std::optional<double> run_images(const Options &options) {
     if (options.resize != CVVDP_RESIZE_NONE) {
         std::fprintf(stderr, "error: --full-screen-resize is only for videos (the official "
                      "doesn't support it for images either)\n");
@@ -1147,13 +1099,8 @@ std::optional<double> run_images(const Options &options, Contexts &contexts) {
                                       CVVDP_BT709};
     const cvvdp_format ref_format = {ref->width(), ref->height(), 0.0, CVVDP_RGB, ref_bits,
                                      CVVDP_BT709};
-    SetupTiming setup;
-    cvvdp_context *ctx = contexts.get("cpu", setup.context_ms);
-    if (ctx == nullptr) {
-        return std::nullopt;
-    }
     bool given = false;
-    return score(options, ctx, setup, test_format, ref_format, [&](FramePair &pair) {
+    return score(options, test_format, ref_format, [&](FramePair &pair) {
         if (given) {
             return PairStatus::End;
         }
@@ -1199,7 +1146,7 @@ std::unique_ptr<FrameSource> open_source(const std::string &path, const Options 
 // A video pair: test and reference can be any mix of videos (Y'CbCr or
 // R'G'B') and image sequences, of the same size. Returns the JOD, or nullopt
 // on error.
-std::optional<double> run_videos(const Options &options, Contexts &contexts) {
+std::optional<double> run_videos(const Options &options) {
     const bool resample = options.temp_resample_max_fps.has_value();
     // --frames picks frames from image sequences only (open_source); say so
     // when one or both sides are video files.
@@ -1255,13 +1202,8 @@ std::optional<double> run_videos(const Options &options, Contexts &contexts) {
     }
     const double fps = resample_fps ? *resample_fps : test_fps;
 
-    SetupTiming setup;
-    cvvdp_context *ctx = contexts.get(options.device, setup.context_ms);
-    if (ctx == nullptr) {
-        return std::nullopt;
-    }
     PairSource source(*test, *ref, test_fps, ref_fps, resample_fps);
-    return score(options, ctx, setup, source_format(*test, fps), source_format(*ref, fps),
+    return score(options, source_format(*test, fps), source_format(*ref, fps),
                  [&source](FramePair &pair) { return source.next(pair); });
 }
 
@@ -1269,7 +1211,7 @@ std::optional<double> run_videos(const Options &options, Contexts &contexts) {
 
 // Compares options.test_path with options.ref_path and prints the JOD.
 // Returns the JOD, or nullopt on error (after printing why).
-std::optional<double> run_pair(const Options &options, Contexts &contexts) {
+std::optional<double> run_pair(const Options &options) {
     // Two single images: the image path. Anything else (videos, image
     // sequences, in any mix): the video path, which says if a single image
     // was paired with a video.
@@ -1281,8 +1223,8 @@ std::optional<double> run_pair(const Options &options, Contexts &contexts) {
 
     const Clock::time_point start = Clock::now();
     const std::optional<double> jod = test_is_image && ref_is_image
-                                          ? run_images(options, contexts)
-                                          : run_videos(options, contexts);
+                                          ? run_images(options)
+                                          : run_videos(options);
     if (!jod) {
         return std::nullopt;
     }
@@ -1299,7 +1241,7 @@ std::optional<double> run_pair(const Options &options, Contexts &contexts) {
 // Runs one command line's pairs (and -d ?, --device ?). Writes --result's
 // CSV as the official: a header "test, reference, cvvdp", then a row per
 // pair. Returns the exit code: 0, or 1 if any pair failed.
-int run_command(Options options, Contexts &contexts) {
+int run_command(Options options) {
     if (options.list_displays) {
         std::printf("Displays: %s\n", cvvdp_displays());
         return 0;
@@ -1324,7 +1266,7 @@ int run_command(Options options, Contexts &contexts) {
     for (size_t k = 0; k < std::max(test_count, ref_count); k++) {
         options.test_path = options.test_paths[std::min(k, test_count - 1)];
         options.ref_path = options.ref_paths[std::min(k, ref_count - 1)];
-        const std::optional<double> jod = run_pair(options, contexts);
+        const std::optional<double> jod = run_pair(options);
         if (!jod) {
             exit_code = 1;
             continue;
@@ -1341,18 +1283,17 @@ int run_command(Options options, Contexts &contexts) {
 }  // namespace
 
 int main(int argc, char **argv) {
-    // Destroyed when main returns, before the program exits (see Contexts).
-    Contexts contexts;
     const std::vector<std::string> args(argv + 1, argv + argc);
     const std::optional<Options> options = parse_args(args);
     if (!options) {
         return 2;
     }
     if (!options->interactive) {
-        return run_command(*options, contexts);
+        return run_command(*options);
     }
     // -i: each line of the input is a command line of its own (the program
-    // and the library's context only start once). Runs until the input ends.
+    // starts once, and the library keeps the GPU set up between lines). Runs
+    // until the input ends.
     int exit_code = 0;
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -1369,7 +1310,7 @@ int main(int argc, char **argv) {
             std::fprintf(stderr, "warning: -i inside interactive mode is ignored\n");
             continue;
         }
-        exit_code = std::max(exit_code, run_command(*line_options, contexts));
+        exit_code = std::max(exit_code, run_command(*line_options));
         std::fflush(stdout);
     }
     return exit_code;

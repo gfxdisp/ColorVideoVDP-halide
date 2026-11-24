@@ -4,8 +4,6 @@
  * library of the same name). The command-line program built on it is
  * cvvdp-halide.
  *
- * DRAFT for discussion: nothing implements this yet.
- *
  * cvvdp-halide computes ColorVideoVDP, a full-reference metric of image and
  * video quality: it predicts how visible the differences between a test and
  * a reference are, in JOD units (just-objectionable differences; 10 means no
@@ -21,11 +19,14 @@
  *
  * ---- Overview ---------------------------------------------------------------------
  *
- *   cvvdp_context  The device (CPU, CUDA GPU, Metal or Vulkan) and its
- *                  resources, e.g. the GPU memory pool. Created once at the
- *                  start, destroyed at the end.
+ *   cvvdp_display_model  The display the frames are seen on, and how far
+ *                  away: its peak brightness, contrast, ambient light, EOTF,
+ *                  primaries, resolution and size. cvvdp_display_model_init()
+ *                  fills one in from a named display (e.g. "standard_4k",
+ *                  "standard_hdr_pq"); any field can then be changed.
  *
- *   cvvdp_config   How to score a comparison: the official release ("0.5.7",
+ *   cvvdp_config   How to score a comparison: the device to run on (CPU,
+ *                  CUDA GPU, Metal or Vulkan), the official release ("0.5.7",
  *                  which is model version 0.5.6, or "0.6.0"), the display
  *                  model, optional overrides, and the extra outputs wanted
  *                  (heatmap, distogram data). cvvdp_config_init() fills in
@@ -56,8 +57,13 @@
  *     whole video's heatmap is too big to keep until the end (over 1 GB for
  *     50 frames of 4K).
  *
- * Errors: cvvdp_context_create and cvvdp_session_open return the new object,
- * or NULL if they fail; cvvdp_session_finish returns the JOD, or NaN if it
+ * Devices: a session sets its GPU up when it opens (the first time: the GPU's
+ * driver context and the pipelines' kernels, which takes a moment), and
+ * that stays set up for the next sessions. When the last open session on a
+ * GPU closes, the GPU memory the sessions used is given back (see
+ * cvvdp_session_close).
+ *
+ * Errors: cvvdp_session_open returns the new session, or NULL if it fails; cvvdp_session_finish returns the JOD, or NaN if it
  * fails (a JOD is never NaN); the other functions return a cvvdp_status,
  * CVVDP_OK (0) on success. After a failure, cvvdp_last_error() says what went
  * wrong, and cvvdp_last_status() gives its cvvdp_status. The library never
@@ -65,25 +71,25 @@
  *
  * ---- Example ------------------------------------------------------------------------
  *
- * One context, two sessions with different video formats: the first streams a
- * 4K HDR video frame by frame and saves its heatmap; the second scores a 1080p
- * RGB video that is already in memory, all at once, and reads its distogram
- * data.
+ * Two sessions with different video formats, on the same GPU: the first
+ * streams a 4K HDR video frame by frame on a brighter HDR display than the
+ * standard one, and saves its heatmap; the second scores a 1080p RGB video
+ * that is already in memory, all at once, and reads its distogram data.
  *
  *     #include "cvvdp.h"
  *
- *     cvvdp_context *ctx = cvvdp_context_create("cuda");
- *     if (ctx == NULL) {
- *         fprintf(stderr, "error: %s\n", cvvdp_last_error());
- *         return 1;
- *     }
- *
  *     // ---- Session 1: a 4K HDR video, streamed frame by frame, with a heatmap ----
+ *
+ *     cvvdp_display_model hdr_display;
+ *     cvvdp_display_model_init(&hdr_display, "standard_hdr_pq");
+ *     hdr_display.max_luminance = 4000;                 // a brighter TV
+ *     hdr_display.E_ambient = 50;                       // in a lit room
  *
  *     cvvdp_config hdr_config;
  *     cvvdp_config_init(&hdr_config);                  // every default filled in
+ *     hdr_config.device = "cuda";
  *     hdr_config.version = "0.6.0";
- *     hdr_config.display = "standard_hdr_pq";
+ *     hdr_config.display = &hdr_display;
  *     hdr_config.heatmap = CVVDP_HEATMAP_THRESHOLD;
  *
  *     cvvdp_format hdr_format = { .width = 3840, .height = 2160, .fps = 60.0,
@@ -91,7 +97,11 @@
  *                                 .colour_space = CVVDP_BT2020 };
  *
  *     // NULL reference format: the same as the test's
- *     cvvdp_session *session = cvvdp_session_open(ctx, &hdr_config, &hdr_format, NULL);
+ *     cvvdp_session *session = cvvdp_session_open(&hdr_config, &hdr_format, NULL);
+ *     if (session == NULL) {
+ *         fprintf(stderr, "error: %s\n", cvvdp_last_error());
+ *         return 1;
+ *     }
  *
  *     cvvdp_frame test, ref;
  *     cvvdp_heatmap_frame heatmap_frame;
@@ -111,6 +121,7 @@
  *
  *     cvvdp_config sdr_config;
  *     cvvdp_config_init(&sdr_config);                  // defaults: standard_4k display, ...
+ *     sdr_config.device    = "cuda";                   // already set up by session 1
  *     sdr_config.version   = "0.5.7";                  // release 0.5.7 = model version 0.5.6
  *     sdr_config.distogram = 1;
  *
@@ -119,7 +130,7 @@
  *                                 .colour_space = CVVDP_BT709 };
  *
  *     cvvdp_frame test_frames[50], ref_frames[50];      // filled in by the caller
- *     session = cvvdp_session_open(ctx, &sdr_config, &sdr_format, NULL);
+ *     session = cvvdp_session_open(&sdr_config, &sdr_format, NULL);
  *     cvvdp_push_frames(session, test_frames, ref_frames, 50);
  *     jod = cvvdp_session_finish(session);
  *     printf("SDR video JOD: %.4f\n", jod);
@@ -127,9 +138,7 @@
  *     cvvdp_distogram distogram;                        // owned by the session
  *     cvvdp_session_distogram(session, &distogram);
  *     save_distogram(&distogram);                       // read it before closing
- *     cvvdp_session_close(session);
- *
- *     cvvdp_context_destroy(ctx);                       // frees the GPU memory, releases the device
+ *     cvvdp_session_close(session);                     // the last one: GPU memory given back
  */
 
 #ifndef CVVDP_H
@@ -189,28 +198,55 @@ CVVDP_API const char *cvvdp_displays(void);   /* the display models */
  * Probes the GPUs the first time it's called. */
 CVVDP_API const char *cvvdp_devices(void);
 
-/* ---- The context --------------------------------------------------------------------- */
+/* ---- Display models ------------------------------------------------------------------ */
 
-typedef struct cvvdp_context cvvdp_context; /* opaque */
+/* A colour space: RGB primaries (a display's, or a video's), and for a
+ * Y'CbCr video also its matrix. */
+typedef enum cvvdp_colour_space {
+    CVVDP_BT709,   /* the same primaries as sRGB */
+    CVVDP_BT2020
+} cvvdp_colour_space;
 
-/* Creates a context on a device:
- *   "auto"    a GPU if there is one (CUDA, then Metal, then Vulkan), else the CPU
- *   "cpu"     the CPU
- *   "cuda"    the first NVIDIA GPU (= "cuda:0"); "cuda:N" GPU number N, as
- *             nvidia-smi numbers them
- *   "metal"   the Mac's GPU
- *   "vulkan"  the first GPU with a Vulkan 1.3 driver
- * The same names as the program's --device. Videos run on this device;
- * images (one-frame sessions) always run on the CPU.
- * Returns the new context, or NULL if it fails (e.g. no such device). */
-CVVDP_API cvvdp_context *cvvdp_context_create(const char *device);
+/* How a display turns its pixel values into light (the official's EOTF). */
+typedef enum cvvdp_eotf {
+    CVVDP_EOTF_SRGB = 0,
+    CVVDP_EOTF_PQ = 1,      /* HDR: absolute, values map to cd/m^2 */
+    CVVDP_EOTF_HLG = 2,     /* HDR, with the HLG system gamma */
+    CVVDP_EOTF_LINEAR = 3,  /* the values are already linear */
+    CVVDP_EOTF_GAMMA = 4    /* value^gamma */
+} cvvdp_eotf;
 
-/* The device the context actually uses, e.g. "cuda:0" when created with "auto". */
-CVVDP_API const char *cvvdp_context_device(const cvvdp_context *ctx);
+/* A display, and where the viewer sits. The fields are named as in the
+ * official's display_models.json (pycvvdp/vvdp_data). Fill it with
+ * cvvdp_display_model_init, then change what's needed; the session copies it
+ * when it opens. */
+typedef struct cvvdp_display_model {
+    const char *name;               /* shown in cvvdp_session_info, e.g. "standard_4k" */
 
-/* Frees the context: its GPU memory, and releases the device. Close its
- * sessions first. */
-CVVDP_API void cvvdp_context_destroy(cvvdp_context *ctx);
+    /* Photometry: Eq. 1 of the ColorVideoVDP paper. */
+    double max_luminance;           /* peak luminance, cd/m^2 */
+    double contrast;                /* peak / black luminance (a display the official
+                                       gives by min_luminance has max/min here) */
+    double E_ambient;               /* ambient light, lux */
+    double k_refl;                  /* screen reflectivity (the official default 0.005) */
+    cvvdp_eotf EOTF;
+    double gamma;                   /* the exponent, for CVVDP_EOTF_GAMMA only */
+    cvvdp_colour_space colorspace;  /* the display's primaries */
+
+    /* Geometry: gives the pixels per visual degree. */
+    int resolution[2];              /* width, height in pixels */
+    double viewing_distance_meters;
+    double diagonal_size_inches;    /* the screen's diagonal; 0 if given by fov_diagonal */
+    double fov_diagonal;            /* the diagonal field of view in degrees (headsets);
+                                       0 if given by diagonal_size_inches */
+    double pixels_per_degree;       /* > 0: used instead of the geometry above (the
+                                       program's --pix-per-deg); 0: from it */
+} cvvdp_display_model;
+
+/* Fills `display` with a named display's values: one of cvvdp_displays()
+ * (NULL: "standard_4k"). Returns CVVDP_ERROR_ARGUMENT, and leaves `display`
+ * as it was, if there is no such display. */
+CVVDP_API cvvdp_status cvvdp_display_model_init(cvvdp_display_model *display, const char *name);
 
 /* ---- The config ---------------------------------------------------------------------- */
 
@@ -240,16 +276,24 @@ typedef enum cvvdp_resize {
 } cvvdp_resize;
 
 /* How to score a comparison. Fill it with cvvdp_config_init, then change
- * only what's needed. The strings are copied when a session is opened, so
- * they only need to live until then. */
+ * only what's needed. The strings and the display are copied when a session
+ * is opened, so they only need to live until then. */
 typedef struct cvvdp_config {
+    /* Where it runs (as the program's --device):
+     *   "auto"    a GPU if there is one (CUDA, then Metal, then Vulkan), else
+     *             the CPU (the default)
+     *   "cpu"     the CPU
+     *   "cuda"    the first NVIDIA GPU (= "cuda:0"); "cuda:N" GPU number N, as
+     *             nvidia-smi numbers them
+     *   "metal"   the Mac's GPU
+     *   "vulkan"  the first GPU with a Vulkan 1.3 driver
+     * Images (fps 0) always run on the CPU, and don't set a GPU up. */
+    const char *device;
+
     /* The model. */
     const char *version;      /* official release: "0.5.7" (model 0.5.6) or "0.6.0";
                                  default "0.5.7" (as the program's --metric) */
-    const char *display;      /* display model, e.g. "standard_4k" (default),
-                                 "standard_hdr_pq"; cvvdp_displays() lists them */
-    double pix_per_deg;       /* pixels per degree of visual angle instead of the
-                                 display's (--pix-per-deg); 0 (default): the display's */
+    const cvvdp_display_model *display;  /* NULL (default): "standard_4k" */
     cvvdp_temporal_padding temporal_padding;  /* --temp-padding; default: the release's */
     cvvdp_resize resize;      /* default CVVDP_RESIZE_NONE; otherwise frames whose
                                  size differs from the display's are scaled to it */
@@ -273,12 +317,6 @@ typedef enum cvvdp_layout {
     CVVDP_YUV444,  /* Y'CbCr, 3 planes, all full size */
     CVVDP_RGB      /* R'G'B', 1 plane, interleaved (R, G, B, R, G, B, ...) */
 } cvvdp_layout;
-
-/* The colour space: the Y'CbCr matrix and the RGB primaries. */
-typedef enum cvvdp_colour_space {
-    CVVDP_BT709,
-    CVVDP_BT2020
-} cvvdp_colour_space;
 
 /* A video's format. Test and reference must have the same width, height and
  * fps; their layout, bit depth and colour space may differ (e.g. a PNG
@@ -313,14 +351,20 @@ typedef struct cvvdp_session cvvdp_session; /* opaque */
 
 /* Opens a session: one comparison of a test (in test_format) against a
  * reference (in ref_format; NULL: the same as test_format), scored as
- * `config` says (NULL: all defaults). Allocates its memory on the context's
- * device (at 4K, its ring buffers alone are about 850 MB).
- * Returns the new session, or NULL if it fails: e.g. an unknown display, out
- * of GPU memory, or (CVVDP_ERROR_UNSUPPORTED) a heatmap asked for when the
- * library was built without them. */
-CVVDP_API cvvdp_session *cvvdp_session_open(cvvdp_context *ctx, const cvvdp_config *config,
+ * `config` says (NULL: all defaults). Sets the config's device up if it
+ * isn't already (see Devices at the top), and allocates the session's memory
+ * there (at 4K, its ring buffers alone are about 850 MB).
+ * Returns the new session, or NULL if it fails: e.g. an unknown display, no
+ * such device (CVVDP_ERROR_DEVICE), out of GPU memory, or
+ * (CVVDP_ERROR_UNSUPPORTED) a heatmap asked for when the library was built
+ * without them. */
+CVVDP_API cvvdp_session *cvvdp_session_open(const cvvdp_config *config,
                                             const cvvdp_format *test_format,
                                             const cvvdp_format *ref_format);
+
+/* The device the session runs on, e.g. "cuda:0" when the config said "auto";
+ * "cpu" for an image (fps 0). Belongs to the session. */
+CVVDP_API const char *cvvdp_session_device(const cvvdp_session *session);
 
 /* What the session compares, as text, e.g.
  *   ColorVideoVDP v0.6.0, 75.4 [pix/deg], Lpeak=200, Lblack=0.5979 [cd/m^2], (standard_4k)
@@ -353,7 +397,11 @@ CVVDP_API cvvdp_status cvvdp_push_frames(cvvdp_session *session, const cvvdp_fra
  * heatmap frames can still be received, and the distogram read. */
 CVVDP_API double cvvdp_session_finish(cvvdp_session *session);
 
-/* Frees the session (finished or not), and everything read from it. */
+/* Frees the session (finished or not), and everything read from it. If it
+ * was the last open session on its GPU, the GPU memory the sessions used
+ * (which the library keeps for reuse while sessions run) is given back to
+ * the driver; the GPU itself stays set up for the next session (for Vulkan
+ * it's released too). */
 CVVDP_API void cvvdp_session_close(cvvdp_session *session);
 
 /* Each frame's quality Q, before pooling over frames (the JOD comes from
@@ -422,10 +470,12 @@ CVVDP_API cvvdp_status cvvdp_session_distogram(cvvdp_session *session,
 
 /* ---- Threads ------------------------------------------------------------------------- *
  *
- * A context and its sessions are used by one thread at a time. For now only
- * one GPU can be used at once: Halide's CUDA runtime keeps one CUDA context
- * for the whole program, so creating a context on a second CUDA GPU while
- * one exists fails (CVVDP_ERROR_DEVICE).
+ * A session is used by one thread at a time; different sessions can be used
+ * by different threads. For now only one CUDA GPU can be used at once:
+ * Halide's CUDA runtime keeps one CUDA context for the whole program, so
+ * opening a session on another CUDA GPU while a session is open on one fails
+ * (CVVDP_ERROR_DEVICE). Once those sessions are closed it can: the GPU in use
+ * is released then, and the new one set up.
  */
 
 #ifdef __cplusplus

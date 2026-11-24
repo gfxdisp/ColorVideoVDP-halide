@@ -31,7 +31,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "error: unknown version '%s'\n", argv[1]);
         return 2;
     }
-    for (const cvvdp::DisplayModel &model : cvvdp::kDisplayModels) {
+    for (const cvvdp_display_model &model : cvvdp::kDisplayModels) {
         const std::optional<cvvdp::DisplayParams> params = cvvdp::display_params(model.name);
         for (int i = 2; i + 1 < argc; i += 2) {
             const int width = std::atoi(argv[i]);

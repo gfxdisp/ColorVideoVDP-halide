@@ -347,7 +347,8 @@ target_link_libraries(cvvdp_core PUBLIC ${cvvdp_pipelines} cvvdp_runtime)
 # src/lib: the generated headers include src/lib headers (e.g. display_models.h
 # includes display_model.h). MSVC finds those through the including .cpp's
 # folder, but GCC only looks next to the generated header and in these folders.
-target_include_directories(cvvdp_core PUBLIC src/lib "${CMAKE_BINARY_DIR}/generated")
+# include: the display models are the C API's cvvdp_display_model (cvvdp.h).
+target_include_directories(cvvdp_core PUBLIC src/lib include "${CMAKE_BINARY_DIR}/generated")
 # What this build has, for the code that picks the pipelines (PUBLIC: for
 # src/lib/cvvdp.cpp, in the cvvdp library).
 if (CVVDP_PROFILE)

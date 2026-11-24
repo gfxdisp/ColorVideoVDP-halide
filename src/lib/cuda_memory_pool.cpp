@@ -25,7 +25,9 @@
 // Every frame asks for the same sizes, so after the first frame every
 // allocation comes from the pool. If the real cuMemAlloc runs out of memory,
 // the pool's free blocks in that context really are freed, and it's tried
-// again. The rest is freed by the driver when the program exits.
+// again. release_cuda_pool() really frees all the free blocks (the library
+// calls it when the last session on the GPU closes). The rest is freed by
+// the driver when the program exits.
 //
 // Reusing a block without waiting is safe here because Halide runs all its
 // CUDA work on one stream: the kernels that use a reused block are queued
@@ -37,6 +39,7 @@
 
 #include "cuda_memory_pool.h"
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -65,6 +68,8 @@ using MemAllocFn = CUresult(CVVDP_CUDAAPI *)(CUdeviceptr *, size_t);
 using MemFreeFn = CUresult(CVVDP_CUDAAPI *)(CUdeviceptr);
 using CtxDestroyFn = CUresult(CVVDP_CUDAAPI *)(CUcontext);
 using CtxGetCurrentFn = CUresult(CVVDP_CUDAAPI *)(CUcontext *);
+using CtxPushCurrentFn = CUresult(CVVDP_CUDAAPI *)(CUcontext);
+using CtxPopCurrentFn = CUresult(CVVDP_CUDAAPI *)(CUcontext *);
 
 // The pool's state. One CUDA context at a time in practice, but blocks are
 // kept per context to be safe.
@@ -74,6 +79,9 @@ struct Pool {
     MemFreeFn real_free = nullptr;
     CtxDestroyFn real_context_destroy = nullptr;
     CtxGetCurrentFn real_context_get_current = nullptr;
+    // To make a block's context current while freeing it outside Halide.
+    CtxPushCurrentFn real_context_push = nullptr;
+    CtxPopCurrentFn real_context_pop = nullptr;
 
     std::mutex mutex;
     // Every block the pool has allocated (in use or free): its context and size.
@@ -195,6 +203,10 @@ void *pooled_get_library_symbol(void *lib, const char *name) {
         // Halide doesn't use it, so it's looked up here, from the same library.
         p.real_context_get_current = reinterpret_cast<CtxGetCurrentFn>(
             halide_default_get_library_symbol(lib, "cuCtxGetCurrent"));
+        p.real_context_push = reinterpret_cast<CtxPushCurrentFn>(
+            halide_default_get_library_symbol(lib, "cuCtxPushCurrent_v2"));
+        p.real_context_pop = reinterpret_cast<CtxPopCurrentFn>(
+            halide_default_get_library_symbol(lib, "cuCtxPopCurrent_v2"));
     }
     if (is_alloc) {
         p.real_alloc = reinterpret_cast<MemAllocFn>(real);
@@ -215,6 +227,34 @@ void *pooled_get_library_symbol(void *lib, const char *name) {
 
 void install_cuda_memory_pool() {
     halide_set_custom_get_library_symbol(pooled_get_library_symbol);
+}
+
+void release_cuda_pool() {
+    Pool &p = pool();
+    if (p.real_free == nullptr || p.real_context_push == nullptr ||
+        p.real_context_pop == nullptr) {
+        return;  // CUDA hasn't been used
+    }
+    // The free blocks' contexts (one in practice), each freed with its
+    // context current, as the driver needs.
+    std::vector<CUcontext> contexts;
+    {
+        const std::lock_guard<std::mutex> lock(p.mutex);
+        for (const std::pair<const std::pair<CUcontext, size_t>, std::vector<CUdeviceptr>> &entry :
+             p.free_blocks) {
+            if (std::find(contexts.begin(), contexts.end(), entry.first.first) == contexts.end()) {
+                contexts.push_back(entry.first.first);
+            }
+        }
+    }
+    for (const CUcontext context : contexts) {
+        if (p.real_context_push(context) != kCudaSuccess) {
+            continue;
+        }
+        release_free_blocks(context);
+        CUcontext popped = nullptr;
+        p.real_context_pop(&popped);
+    }
 }
 
 }  // namespace cvvdp

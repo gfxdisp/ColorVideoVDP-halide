@@ -9,4 +9,8 @@ namespace cvvdp {
 // CUDA, and keeps them).
 void install_cuda_memory_pool();
 
+// Really frees (gives back to the driver) every block in the pool that isn't
+// in use. Blocks in use are untouched. Does nothing if CUDA hasn't been used.
+void release_cuda_pool();
+
 }  // namespace cvvdp

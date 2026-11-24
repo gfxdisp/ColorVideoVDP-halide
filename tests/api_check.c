@@ -14,7 +14,10 @@
  *      and distogram have one entry per frame;
  *   3. one frame (fps 0, scored as an image): matches cvvdp-halide on a
  *      one-frame video.
- * And two errors: an unknown display, and a push after finish.
+ * Then the display model: a changed display (a brighter peak) gives a
+ * different JOD and shows in the session info; and the errors: an unknown
+ * display name, a display with bad values, an unknown device, and a push
+ * after finish.
  *
  * Usage: api_check <cvvdp-halide> <work dir>
  * Prints each check; exits 0 if all pass, 1 otherwise. */
@@ -162,22 +165,23 @@ static cvvdp_format video_format(double fps) {
 
 /* Check 1: frame by frame, receiving the heatmap frames as they come.
  * Returns the JOD (NaN on error). */
-static double streamed_jod(cvvdp_context *ctx, const char *version, int *heatmap_frames,
+static double streamed_jod(const char *version, int *heatmap_frames,
                            int *heatmap_in_order) {
     cvvdp_config config;
     cvvdp_config_init(&config);
     config.version = version;
     config.heatmap = CVVDP_HEATMAP_THRESHOLD;
     const cvvdp_format format = video_format(FPS);
-    cvvdp_session *session = cvvdp_session_open(ctx, &config, &format, NULL);
+    cvvdp_session *session = cvvdp_session_open(&config, &format, NULL);
     if (session == NULL && cvvdp_last_status() == CVVDP_ERROR_UNSUPPORTED) {
         config.heatmap = CVVDP_HEATMAP_NONE; /* built without heatmaps */
-        session = cvvdp_session_open(ctx, &config, &format, NULL);
+        session = cvvdp_session_open(&config, &format, NULL);
     }
     if (session == NULL) {
         printf("open failed: %s\n", cvvdp_last_error());
         return NAN;
     }
+    printf("Device: %s\n", cvvdp_session_device(session));
     *heatmap_frames = config.heatmap == CVVDP_HEATMAP_NONE ? -1 : 0;
     *heatmap_in_order = 1;
     cvvdp_heatmap_frame heatmap_frame;
@@ -214,13 +218,13 @@ static double streamed_jod(cvvdp_context *ctx, const char *version, int *heatmap
 
 /* Check 2: all at once, with the distogram. Returns the JOD (NaN on error);
  * *sizes_ok says if the frame Q and distogram have FRAMES frames. */
-static double all_at_once_jod(cvvdp_context *ctx, const char *version, int *sizes_ok) {
+static double all_at_once_jod(const char *version, int *sizes_ok) {
     cvvdp_config config;
     cvvdp_config_init(&config);
     config.version = version;
     config.distogram = 1;
     const cvvdp_format format = video_format(FPS);
-    cvvdp_session *session = cvvdp_session_open(ctx, &config, &format, NULL);
+    cvvdp_session *session = cvvdp_session_open(&config, &format, NULL);
     if (session == NULL) {
         printf("open failed: %s\n", cvvdp_last_error());
         return NAN;
@@ -253,12 +257,12 @@ static double all_at_once_jod(cvvdp_context *ctx, const char *version, int *size
 }
 
 /* Check 3: one frame, as an image. Returns the JOD (NaN on error). */
-static double image_jod(cvvdp_context *ctx, const char *version) {
+static double image_jod(const char *version) {
     cvvdp_config config;
     cvvdp_config_init(&config);
     config.version = version;
     const cvvdp_format format = video_format(0.0);
-    cvvdp_session *session = cvvdp_session_open(ctx, &config, &format, NULL);
+    cvvdp_session *session = cvvdp_session_open(&config, &format, NULL);
     if (session == NULL) {
         printf("open failed: %s\n", cvvdp_last_error());
         return NAN;
@@ -293,13 +297,7 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("Versions: %s\nDevices: %s\n", cvvdp_versions(), cvvdp_devices());
-    cvvdp_context *ctx = cvvdp_context_create("auto");
-    if (ctx == NULL) {
-        printf("context failed: %s\n", cvvdp_last_error());
-        return 1;
-    }
-    printf("Device: %s\n\n", cvvdp_context_device(ctx));
+    printf("Versions: %s\nDevices: %s\n\n", cvvdp_versions(), cvvdp_devices());
 
     const char *versions[2] = {"0.5.7", "0.6.0"};
     for (int v = 0; v < 2; v++) {
@@ -308,7 +306,7 @@ int main(int argc, char **argv) {
         printf("Release %s\n", version);
         const double program = program_jod(exe, test_path, ref_path, version);
         int heatmap_frames = 0, heatmap_in_order = 0;
-        const double streamed = streamed_jod(ctx, version, &heatmap_frames, &heatmap_in_order);
+        const double streamed = streamed_jod(version, &heatmap_frames, &heatmap_in_order);
         snprintf(what, sizeof(what), "streamed: JOD %.6f, program %.6f", streamed, program);
         check(fabs(streamed - program) < JOD_TOLERANCE, what);
         if (heatmap_frames >= 0) {
@@ -317,12 +315,12 @@ int main(int argc, char **argv) {
         }
 
         int sizes_ok = 0;
-        const double all = all_at_once_jod(ctx, version, &sizes_ok);
+        const double all = all_at_once_jod(version, &sizes_ok);
         snprintf(what, sizeof(what), "all at once: JOD %.6f", all);
         check(fabs(all - streamed) < JOD_TOLERANCE, what);
         check(sizes_ok, "frame Q and distogram: one entry per frame");
 
-        const double image = image_jod(ctx, version);
+        const double image = image_jod(version);
         const double program_image = program_jod(exe, test1_path, ref1_path, version);
         snprintf(what, sizeof(what), "one frame (an image): JOD %.6f, program %.6f", image,
                  program_image);
@@ -330,18 +328,59 @@ int main(int argc, char **argv) {
         printf("\n");
     }
 
-    /* An unknown display: NULL, with the status and a message. */
+    /* A changed display: standard_4k at 1000 cd/m^2 instead of 200. */
+    printf("Display model\n");
+    const cvvdp_format format = video_format(FPS);
+    cvvdp_display_model display;
+    check(cvvdp_display_model_init(&display, NULL) == CVVDP_OK &&
+              strcmp(display.name, "standard_4k") == 0 && display.max_luminance == 200.0,
+          "init with NULL: standard_4k, 200 cd/m^2");
+    display.max_luminance = 1000.0;
     cvvdp_config config;
     cvvdp_config_init(&config);
-    config.display = "no_such_display";
-    const cvvdp_format format = video_format(FPS);
-    cvvdp_session *session = cvvdp_session_open(ctx, &config, &format, NULL);
-    check(session == NULL && cvvdp_last_status() == CVVDP_ERROR_ARGUMENT &&
+    config.display = &display;
+    cvvdp_session *session = cvvdp_session_open(&config, &format, NULL);
+    double brighter = NAN;
+    if (session != NULL) {
+        check(strstr(cvvdp_session_info(session), "Lpeak=1000") != NULL,
+              "the session info shows Lpeak=1000");
+        static cvvdp_frame tests[FRAMES], refs[FRAMES];
+        for (int f = 0; f < FRAMES; f++) {
+            tests[f] = as_frame(&g_test[f]);
+            refs[f] = as_frame(&g_ref[f]);
+        }
+        if (cvvdp_push_frames(session, tests, refs, FRAMES) == CVVDP_OK) {
+            brighter = cvvdp_session_finish(session);
+        }
+        cvvdp_session_close(session);
+    }
+    int ignored = 0;
+    const double standard = all_at_once_jod("0.5.7", &ignored);
+    char what[256];
+    snprintf(what, sizeof(what), "1000 cd/m^2: JOD %.6f, differs from 200 cd/m^2's %.6f",
+             brighter, standard);
+    check(!isnan(brighter) && fabs(brighter - standard) > 1e-3, what);
+
+    /* The errors: NULL (or a status) with the status and a message. */
+    printf("\nErrors\n");
+    cvvdp_display_model unknown;
+    check(cvvdp_display_model_init(&unknown, "no_such_display") == CVVDP_ERROR_ARGUMENT &&
               strstr(cvvdp_last_error(), "no_such_display") != NULL,
-          "an unknown display: NULL, CVVDP_ERROR_ARGUMENT, a message naming it");
+          "an unknown display: CVVDP_ERROR_ARGUMENT, a message naming it");
+    display.contrast = 0.0;
+    session = cvvdp_session_open(&config, &format, NULL);
+    check(session == NULL && cvvdp_last_status() == CVVDP_ERROR_ARGUMENT &&
+              strstr(cvvdp_last_error(), "contrast") != NULL,
+          "a display with contrast 0: NULL, CVVDP_ERROR_ARGUMENT, a message about contrast");
+    cvvdp_session_close(session);
+    cvvdp_config_init(&config);
+    config.device = "gpu7";
+    session = cvvdp_session_open(&config, &format, NULL);
+    check(session == NULL && cvvdp_last_status() == CVVDP_ERROR_ARGUMENT &&
+              strstr(cvvdp_last_error(), "gpu7") != NULL,
+          "an unknown device: NULL, CVVDP_ERROR_ARGUMENT, a message naming it");
     cvvdp_session_close(session);
 
-    cvvdp_context_destroy(ctx);
     printf("\n%s (%d failed)\n", g_failures == 0 ? "All passed" : "Some FAILED", g_failures);
     return g_failures == 0 ? 0 : 1;
 }
