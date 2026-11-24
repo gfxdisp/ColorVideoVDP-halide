@@ -1,7 +1,7 @@
 # Turns data/display_models.json and data/color_spaces.json (both copied from
 # the official ColorVideoVDP) into a C++ header defining
 #   inline constexpr cvvdp::DisplayModel kDisplayModels[] = { ... };
-# (DisplayModel is declared in src/display_model.h.) Runs at configure time,
+# (DisplayModel is declared in src/lib/display_model.h.) Runs at configure time,
 # and CMake re-runs it whenever either JSON file changes.
 #
 # Missing keys get the official defaults (pycvvdp/display_model.py):

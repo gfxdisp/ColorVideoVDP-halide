@@ -9,8 +9,8 @@ then --runs timed runs, which are averaged:
     predict_video_source (GPU synchronised) runs + 1 times in one process.
   - Halide: cvvdp-halide -i, the same comparison on runs + 1 lines in one
     process (so later runs have the pipelines loaded and the GPU memory pool
-    warm), each with --verbose; the time is its "metric only" line
-    (padding + every frame's pipeline call + GPU wait).
+    warm), each with --verbose; the time is its "metric only" line (every
+    frame's cvvdp_push_frame call into the library, and the finish).
 Both compare the same version (--version; the PyTorch one is the official
 code in build/official/, as the tests use) on the same display.
 
@@ -84,7 +84,7 @@ def time_halide(args, resolution):
     result = subprocess.run([str(args.exe), "-i"], input="\n".join([line] * (args.runs + 1)) + "\n",
                             capture_output=True, text=True)
     times = [float(m) / 1000 for m in
-             re.findall(r"metric only \(padding \+ call \+ wait\):\s+([\d.]+) ms", result.stdout)]
+             re.findall(r"metric only \(push \+ finish\):\s+([\d.]+) ms", result.stdout)]
     jods = [float(m) for m in re.findall(r"^JOD: (\S+)", result.stdout, re.MULTILINE)]
     if result.returncode != 0 or len(times) != args.runs + 1:
         error = (result.stderr.strip().splitlines() or ["?"])[-1]

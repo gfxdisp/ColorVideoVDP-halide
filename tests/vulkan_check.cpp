@@ -22,9 +22,9 @@
 #include "HalideRuntimeVulkan.h"
 #include "bands.h"
 #include "csf.h"
-#include "cvvdp_colour_yuv_u8.h"
+#include "cvvdp_colour_yuv_cpu_u8.h"
 #include "cvvdp_colour_yuv_vulkan_u8.h"
-#include "cvvdp_frame.h"
+#include "cvvdp_frame_cpu.h"
 #include "cvvdp_frame_vulkan.h"
 #include "cvvdp_params.h"
 #include "cvvdp_versions.h"
@@ -82,7 +82,7 @@ struct ColourArgs {
     Halide::Runtime::Buffer<float, 2> rgb2dkl;
 };
 
-int colour(decltype(&cvvdp_colour_yuv_u8) pipeline, VideoFrame &frame, ColourArgs &a,
+int colour(decltype(&cvvdp_colour_yuv_cpu_u8) pipeline, VideoFrame &frame, ColourArgs &a,
            Halide::Runtime::Buffer<float, 3> &out) {
     return pipeline(frame.y, frame.u, frame.v, a.bit_depth, a.csx, a.csy, a.bt2020,
                     static_cast<int>(cvvdp::ResizeMode::None), static_cast<int>(a.dm.eotf),
@@ -129,7 +129,7 @@ int main(int argc, char **argv) {
     // ---- A: colour into a plain buffer. ----
     Halide::Runtime::Buffer<float, 3> cpu_dkl(width, height, 3);
     Halide::Runtime::Buffer<float, 3> vk_dkl(width, height, 3);
-    int err = colour(cvvdp_colour_yuv_u8, frames[0], args, cpu_dkl);
+    int err = colour(cvvdp_colour_yuv_cpu_u8, frames[0], args, cpu_dkl);
     int vk_err = colour(cvvdp_colour_yuv_vulkan_u8, frames[0], args, vk_dkl);
     if (err != 0 || vk_err != 0 || vk_dkl.copy_to_host() != 0) {
         std::fprintf(stderr, "A: pipeline error (cpu %d, vulkan %d)\n", err, vk_err);
@@ -193,8 +193,8 @@ int main(int argc, char **argv) {
     for (int s = 0; s < fl; s++) {
         Halide::Runtime::Buffer<float, 3> t = test_ring.sliced(3, s);
         Halide::Runtime::Buffer<float, 3> r = ref_ring.sliced(3, s);
-        if (colour(cvvdp_colour_yuv_u8, frames[s], args, t) != 0 ||
-            colour(cvvdp_colour_yuv_u8, ref_frames[s], args, r) != 0) {
+        if (colour(cvvdp_colour_yuv_cpu_u8, frames[s], args, t) != 0 ||
+            colour(cvvdp_colour_yuv_cpu_u8, ref_frames[s], args, r) != 0) {
             std::fprintf(stderr, "C: CPU colour error\n");
             return 1;
         }
@@ -205,7 +205,7 @@ int main(int argc, char **argv) {
     std::vector<Halide::Runtime::Buffer<float, 2>> band_qs;  // per run: (channel, band)
     for (int run = 0; run < 2; run++) {
         const bool on_vulkan = run == 1;
-        decltype(&cvvdp_frame) frame = on_vulkan ? cvvdp_frame_vulkan : cvvdp_frame;
+        decltype(&cvvdp_frame_cpu) frame = on_vulkan ? cvvdp_frame_vulkan : cvvdp_frame_cpu;
         if (on_vulkan) {
             test_ring.set_host_dirty();
             ref_ring.set_host_dirty();

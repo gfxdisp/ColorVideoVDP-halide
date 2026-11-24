@@ -5,7 +5,7 @@ if (CMAKE_TOOLCHAIN_FILE AND NOT EXISTS "${CMAKE_TOOLCHAIN_FILE}")
   message(FATAL_ERROR "No vcpkg at ${CMAKE_TOOLCHAIN_FILE}: in this folder, run\n"
                       "  git clone https://github.com/microsoft/vcpkg .vcpkg")
 endif ()
-project(cvvdp-halide LANGUAGES CXX)
+project(cvvdp-halide LANGUAGES C CXX)  # C: tests/api_check.c
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -104,7 +104,7 @@ foreach (generator IN ITEMS cvvdp_colour.generator cvvdp_metric.generator)
   # The Halide install is Release-only, so the generators always use the
   # Release C++ runtime; otherwise Debug builds fail to link them.
   set_target_properties(${generator} PROPERTIES MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
-  target_include_directories(${generator} PRIVATE src  # cvvdp_params.h, eotf.h
+  target_include_directories(${generator} PRIVATE src/lib  # cvvdp_params.h, eotf.h
                              "${CMAKE_BINARY_DIR}/generated")  # csf_lut.h
 endforeach ()
 
@@ -114,9 +114,12 @@ endforeach ()
 option(CVVDP_PROFILE "Build the frame pipelines with Halide's profiler" OFF)
 
 # GPUs: the video pipelines (the colour pipelines and cvvdp_frame, and with
-# CVVDP_HEATMAP cvvdp_frame_heatmap) are also built for each GPU API that's
-# on, as cvvdp_colour_*_<api>_* and cvvdp_frame_<api>, and main picks CPU or
-# GPU when it runs (--device). Halide generates the GPU code itself, so
+# CVVDP_HEATMAP cvvdp_frame_heatmap; on the CPU as cvvdp_colour_*_cpu_* and
+# cvvdp_frame_cpu) are also built for each GPU API that's on, as
+# cvvdp_colour_*_<api>_* and cvvdp_frame_<api>, and the library picks CPU or
+# GPU when it runs (the device).
+# Every pipeline's name says its device (_cpu, _cuda, ...): the plain names
+# would clash with cvvdp.h (cvvdp_frame is its frame type). Halide generates the GPU code itself, so
 # building needs no CUDA toolkit or Vulkan SDK; running needs only the GPU
 # driver.
 #   CVVDP_CUDA (on by default, except on macOS, which has no NVIDIA driver):
@@ -199,7 +202,7 @@ if (CVVDP_VULKAN)
   list(APPEND gpu_apis vulkan)
 endif ()
 # Heatmaps (--heatmap): with CVVDP_HEATMAP off, none of the heatmap pipelines
-# are built (cvvdp_frame_heatmap, cvvdp_image_heatmap, and each GPU's
+# are built (cvvdp_frame_heatmap_cpu, cvvdp_image_heatmap_cpu, and each GPU's
 # cvvdp_frame_heatmap_<api>), for quicker builds, and --heatmap gives an
 # error.
 option(CVVDP_HEATMAP "Build the heatmap pipelines (--heatmap)" ON)
@@ -253,8 +256,9 @@ endforeach ()
 add_halide_runtime(cvvdp_runtime TARGETS ${runtime_target})
 
 # The colour pipelines (stages 1-3, one video or image per call):
-# cvvdp_colour_yuv_* (Y'CbCr video frames) and cvvdp_colour_rgb_* (images,
-# R'G'B' video frames), each for 8-bit (_u8) and 16-bit (_u16) samples; and
+# cvvdp_colour_yuv_cpu_* (Y'CbCr video frames) and cvvdp_colour_rgb_cpu_*
+# (images, R'G'B' video frames), each for 8-bit (_u8) and 16-bit (_u16)
+# samples; and
 # for each GPU API, cvvdp_colour_yuv_<api>_* and cvvdp_colour_rgb_<api>_*
 # (images use the CPU ones). Each generator's schedule() picks the GPU
 # schedule when the target has a GPU.
@@ -266,12 +270,12 @@ add_halide_runtime(cvvdp_runtime TARGETS ${runtime_target})
 set(cvvdp_pipelines "")
 foreach (format IN ITEMS yuv rgb)
   foreach (bits IN ITEMS u8 u16)
-    add_halide_library(cvvdp_colour_${format}_${bits} FROM cvvdp_colour.generator
+    add_halide_library(cvvdp_colour_${format}_cpu_${bits} FROM cvvdp_colour.generator
                        GENERATOR cvvdp_colour_${format}_${bits}
                        ${cpu_autoscheduler}
                        PARAMS dkl.type=float16 ${cpu_autoschedule_params}
                        USE_RUNTIME cvvdp_runtime)
-    list(APPEND cvvdp_pipelines cvvdp_colour_${format}_${bits})
+    list(APPEND cvvdp_pipelines cvvdp_colour_${format}_cpu_${bits})
     foreach (api IN LISTS gpu_apis)
       add_halide_library(cvvdp_colour_${format}_${api}_${bits} FROM cvvdp_colour.generator
                          GENERATOR cvvdp_colour_${format}_${bits}
@@ -285,8 +289,9 @@ foreach (format IN ITEMS yuv rgb)
 endforeach ()
 
 # The metric pipelines (stages 4-10, from A, RG, YV; all float, so one version
-# each): cvvdp_frame (video frames), cvvdp_frame_heatmap (video frames, with a
-# heatmap), cvvdp_image and cvvdp_image_heatmap (images); and for each GPU
+# each): cvvdp_frame_cpu (video frames), cvvdp_frame_heatmap_cpu (video frames,
+# with a heatmap), cvvdp_image_cpu and cvvdp_image_heatmap_cpu (images); and
+# for each GPU
 # API, cvvdp_frame_<api> and cvvdp_frame_heatmap_<api> (the image pipelines
 # are CPU only).
 set(metric_pipelines frame image)
@@ -305,13 +310,13 @@ foreach (pipeline IN LISTS metric_pipelines)
   if (features)
     set(features FEATURES ${features})
   endif ()
-  add_halide_library(cvvdp_${pipeline} FROM cvvdp_metric.generator
+  add_halide_library(cvvdp_${pipeline}_cpu FROM cvvdp_metric.generator
                      GENERATOR cvvdp_${pipeline}
                      ${features}
                      ${cpu_autoscheduler}
                      PARAMS ${ring_params} ${cpu_autoschedule_params}
                      USE_RUNTIME cvvdp_runtime)
-  list(APPEND cvvdp_pipelines cvvdp_${pipeline})
+  list(APPEND cvvdp_pipelines cvvdp_${pipeline}_cpu)
   if (pipeline MATCHES "^frame")
     foreach (api IN LISTS gpu_apis)
       add_halide_library(cvvdp_${pipeline}_${api} FROM cvvdp_metric.generator
@@ -325,55 +330,87 @@ foreach (pipeline IN LISTS metric_pipelines)
   endif ()
 endforeach ()
 
-# ---- Run-time: the application ---------------------------------------------
-# No Halide::Halide here: the app only needs the generated pipeline and its
+# ---- Run-time: the library and the program ----------------------------------
+# No Halide::Halide here: they only need the generated pipelines and their
 # runtime, not the large LLVM-based Halide.dll.
-add_executable(cvvdp-halide src/main.cpp src/video_reader.cpp src/image_sequence.cpp
-               src/wildcards.cpp
-               src/video_writer.cpp src/display_model.cpp src/temporal.cpp src/bands.cpp
-               src/csf.cpp src/masking.cpp src/cuda_memory_pool.cpp)
-target_link_libraries(cvvdp-halide PRIVATE ${cvvdp_pipelines} cvvdp_runtime
-                      Halide::ImageIO Halide::Tools)
-if (CVVDP_PROFILE)
-  target_compile_definitions(cvvdp-halide PRIVATE CVVDP_PROFILE)  # main prints the report
-endif ()
-if (CVVDP_HEATMAP)
-  target_compile_definitions(cvvdp-halide PRIVATE CVVDP_HEATMAP)  # main offers --heatmap
-endif ()
-if (CVVDP_CUDA)
-  target_compile_definitions(cvvdp-halide PRIVATE CVVDP_CUDA)  # main offers --device cuda
-endif ()
-if (CVVDP_METAL)
-  target_compile_definitions(cvvdp-halide PRIVATE CVVDP_METAL)  # main offers --device metal
-endif ()
-if (CVVDP_VULKAN)
-  target_compile_definitions(cvvdp-halide PRIVATE CVVDP_VULKAN)  # main offers --device vulkan
-endif ()
-# src: the generated headers include src/ headers (e.g. display_models.h
+#
+# cvvdp_core (static, internal): the model's C++ code (src/lib) with every
+# pipeline and the Halide runtime. The cvvdp library (the C API,
+# include/cvvdp.h) is built from it, and the test tools link it to reach the
+# C++ functions directly. Position-independent, so it can go into a shared
+# library on Linux and macOS.
+add_library(cvvdp_core STATIC src/lib/display_model.cpp src/lib/temporal.cpp src/lib/bands.cpp
+            src/lib/csf.cpp src/lib/masking.cpp src/lib/cuda_memory_pool.cpp)
+set_target_properties(cvvdp_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_link_libraries(cvvdp_core PUBLIC ${cvvdp_pipelines} cvvdp_runtime)
+# src/lib: the generated headers include src/lib headers (e.g. display_models.h
 # includes display_model.h). MSVC finds those through the including .cpp's
 # folder, but GCC only looks next to the generated header and in these folders.
-target_include_directories(cvvdp-halide PRIVATE src "${CMAKE_BINARY_DIR}/generated"
-                           ${FFMPEG_INCLUDE_DIRS})
+target_include_directories(cvvdp_core PUBLIC src/lib "${CMAKE_BINARY_DIR}/generated")
+# What this build has, for the code that picks the pipelines (PUBLIC: for
+# src/lib/cvvdp.cpp, in the cvvdp library).
+if (CVVDP_PROFILE)
+  target_compile_definitions(cvvdp_core PUBLIC CVVDP_PROFILE)  # prints the profiler's report
+endif ()
+if (CVVDP_HEATMAP)
+  target_compile_definitions(cvvdp_core PUBLIC CVVDP_HEATMAP)  # the heatmap pipelines
+endif ()
+if (CVVDP_CUDA)
+  target_compile_definitions(cvvdp_core PUBLIC CVVDP_CUDA)  # the CUDA pipelines
+endif ()
+if (CVVDP_METAL)
+  target_compile_definitions(cvvdp_core PUBLIC CVVDP_METAL)  # the Metal pipelines
+endif ()
+if (CVVDP_VULKAN)
+  target_compile_definitions(cvvdp_core PUBLIC CVVDP_VULKAN)  # the Vulkan pipelines
+endif ()
+
+# cvvdp, the library (shared: cvvdp.dll, libcvvdp.so, libcvvdp.dylib): the C
+# interface in include/cvvdp.h (src/lib/cvvdp.cpp) over cvvdp_core. Only the
+# functions marked CVVDP_API are exported: on Windows the DLL exports only
+# those; on Linux and macOS everything else is hidden, and on Linux the
+# static libraries' symbols too (--exclude-libs), so the Halide runtime inside
+# can't clash with another one (e.g. Python's halide package).
+add_library(cvvdp SHARED src/lib/cvvdp.cpp)
+target_include_directories(cvvdp PUBLIC include)
+target_link_libraries(cvvdp PRIVATE cvvdp_core)
+# CVVDP_BUILDING_SHARED: cvvdp.h's CVVDP_API exports; programs that use the
+# DLL get CVVDP_USING_SHARED, which imports.
+target_compile_definitions(cvvdp PRIVATE CVVDP_BUILDING_SHARED INTERFACE CVVDP_USING_SHARED)
+set_target_properties(cvvdp PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  target_link_options(cvvdp PRIVATE "LINKER:--exclude-libs,ALL")
+endif ()
+
+# cvvdp-halide, the command-line program (src/cli): reads the arguments and
+# the files (FFmpeg for videos, PNG/JPEG for images), scores them with the
+# cvvdp library (only through cvvdp.h) and writes the results. Halide::Runtime
+# only for HalideBuffer.h (the frame buffers; header-only), Halide::ImageIO
+# and Halide::Tools for reading and writing image files.
+add_executable(cvvdp-halide src/cli/main.cpp src/cli/video_reader.cpp src/cli/image_sequence.cpp
+               src/cli/wildcards.cpp src/cli/video_writer.cpp)
+target_link_libraries(cvvdp-halide PRIVATE cvvdp Halide::Runtime Halide::ImageIO Halide::Tools)
+target_include_directories(cvvdp-halide PRIVATE src/cli ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(cvvdp-halide PRIVATE ${FFMPEG_LIBRARY_DIRS})
 target_link_libraries(cvvdp-halide PRIVATE ${FFMPEG_LIBRARIES})
 
-if (MSVC)
-  target_compile_options(cvvdp-halide PRIVATE /W4 /permissive-)
-else ()
-  target_compile_options(cvvdp-halide PRIVATE -Wall -Wextra)
-endif ()
+foreach (target IN ITEMS cvvdp_core cvvdp cvvdp-halide)
+  if (MSVC)
+    target_compile_options(${target} PRIVATE /W4 /permissive-)
+  else ()
+    target_compile_options(${target} PRIVATE -Wall -Wextra)
+  endif ()
+endforeach ()
 
 # ---- Tests (run with: ctest --preset release) --------------------------------
 enable_testing()
 
 # Developer tool: runs stages 1-3 on a video's first frame and saves the
 # result, for tests/compare_colour.py.
-add_executable(dump_colour tests/dump_colour.cpp src/video_reader.cpp src/display_model.cpp)
-target_include_directories(dump_colour PRIVATE src "${CMAKE_BINARY_DIR}/generated"
-                           ${FFMPEG_INCLUDE_DIRS})
+add_executable(dump_colour tests/dump_colour.cpp src/cli/video_reader.cpp)
+target_include_directories(dump_colour PRIVATE src/cli ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(dump_colour PRIVATE ${FFMPEG_LIBRARY_DIRS})
-target_link_libraries(dump_colour PRIVATE cvvdp_colour_yuv_u8 cvvdp_colour_yuv_u16 cvvdp_runtime
-                      ${FFMPEG_LIBRARIES})
+target_link_libraries(dump_colour PRIVATE cvvdp_core ${FFMPEG_LIBRARIES})
 
 # The debug pipelines (cvvdp_temporal_debug, cvvdp_pyramid_debug,
 # cvvdp_csf_debug, cvvdp_masking_debug), their dump tools and the tests that
@@ -386,9 +423,9 @@ target_link_libraries(dump_colour PRIVATE cvvdp_colour_yuv_u8 cvvdp_colour_yuv_u
 #                      GENERATOR cvvdp_temporal_debug_${bits}
 #                      USE_RUNTIME cvvdp_runtime)
 # endforeach ()
-# add_executable(dump_temporal tests/dump_temporal.cpp src/video_reader.cpp
-#                src/display_model.cpp src/temporal.cpp)
-# target_include_directories(dump_temporal PRIVATE src "${CMAKE_BINARY_DIR}/generated"
+# add_executable(dump_temporal tests/dump_temporal.cpp src/cli/video_reader.cpp
+#                src/lib/display_model.cpp src/lib/temporal.cpp)
+# target_include_directories(dump_temporal PRIVATE src/lib src/cli "${CMAKE_BINARY_DIR}/generated"
 #                            ${FFMPEG_INCLUDE_DIRS})
 # target_link_directories(dump_temporal PRIVATE ${FFMPEG_LIBRARY_DIRS})
 # target_link_libraries(dump_temporal PRIVATE cvvdp_pad_u8 cvvdp_pad_u16 cvvdp_temporal_debug_u8
@@ -411,18 +448,17 @@ target_link_libraries(dump_colour PRIVATE cvvdp_colour_yuv_u8 cvvdp_colour_yuv_u
 #     list(APPEND levels_debug_pipelines cvvdp_${name}_debug_${bits})
 #   endforeach ()
 # endforeach ()
-# add_executable(dump_pyramid tests/dump_pyramid.cpp src/video_reader.cpp
-#                src/display_model.cpp src/temporal.cpp src/bands.cpp src/csf.cpp src/masking.cpp)
-# target_include_directories(dump_pyramid PRIVATE src "${CMAKE_BINARY_DIR}/generated"
+# add_executable(dump_pyramid tests/dump_pyramid.cpp src/cli/video_reader.cpp
+#                src/lib/display_model.cpp src/lib/temporal.cpp src/lib/bands.cpp src/lib/csf.cpp src/lib/masking.cpp)
+# target_include_directories(dump_pyramid PRIVATE src/lib src/cli "${CMAKE_BINARY_DIR}/generated"
 #                            ${FFMPEG_INCLUDE_DIRS})
 # target_link_directories(dump_pyramid PRIVATE ${FFMPEG_LIBRARY_DIRS})
 # target_link_libraries(dump_pyramid PRIVATE cvvdp_pad_u8 cvvdp_pad_u16 ${levels_debug_pipelines}
 #                       cvvdp_runtime ${FFMPEG_LIBRARIES})
 
 # Display ppd and the spatial frequency bands, for tests/compare_bands.py.
-add_executable(dump_bands tests/dump_bands.cpp src/display_model.cpp src/bands.cpp)
-target_include_directories(dump_bands PRIVATE src "${CMAKE_BINARY_DIR}/generated")
-target_link_libraries(dump_bands PRIVATE Halide::Runtime)
+add_executable(dump_bands tests/dump_bands.cpp)
+target_link_libraries(dump_bands PRIVATE cvvdp_core)
 
 # Developer tool for debugging the Vulkan pipelines: compares each piece
 # (colour pipeline, ring slots, frame pipeline) on Vulkan with the CPU.
@@ -432,7 +468,7 @@ if (CVVDP_VULKAN)
   add_halide_generator(vulkan_debug.generator SOURCES tests/vulkan_debug_generator.cpp)
   set_target_properties(vulkan_debug.generator PROPERTIES MSVC_RUNTIME_LIBRARY MultiThreadedDLL)
   # halide_schedule.h and cvvdp_metric_generator.cpp (included), and what it includes
-  target_include_directories(vulkan_debug.generator PRIVATE src/generators src
+  target_include_directories(vulkan_debug.generator PRIVATE src/generators src/lib
                              "${CMAKE_BINARY_DIR}/generated")
   set(vulkan_debug_pipelines "")
   foreach (check IN ITEMS vk_band_sum_check vk_level_sum_check vk_frame_stages
@@ -443,15 +479,28 @@ if (CVVDP_VULKAN)
                        FEATURES ${vulkan_features} USE_RUNTIME cvvdp_runtime)
     list(APPEND vulkan_debug_pipelines ${check} ${check}_vulkan)
   endforeach ()
-  add_executable(vulkan_check tests/vulkan_check.cpp src/video_reader.cpp src/display_model.cpp
-                 src/temporal.cpp src/bands.cpp src/csf.cpp src/masking.cpp)
-  target_include_directories(vulkan_check PRIVATE src "${CMAKE_BINARY_DIR}/generated"
-                             ${FFMPEG_INCLUDE_DIRS})
+  add_executable(vulkan_check tests/vulkan_check.cpp src/cli/video_reader.cpp)
+  target_include_directories(vulkan_check PRIVATE src/cli ${FFMPEG_INCLUDE_DIRS})
   target_link_directories(vulkan_check PRIVATE ${FFMPEG_LIBRARY_DIRS})
-  target_link_libraries(vulkan_check PRIVATE cvvdp_colour_yuv_u8 cvvdp_colour_yuv_vulkan_u8
-                        cvvdp_frame cvvdp_frame_vulkan ${vulkan_debug_pipelines} cvvdp_runtime
+  target_link_libraries(vulkan_check PRIVATE cvvdp_core ${vulkan_debug_pipelines}
                         ${FFMPEG_LIBRARIES})
 endif ()
+
+# The library's C interface, from plain C (C11): the same JODs as
+# cvvdp-halide, streaming and all at once, heatmaps, one-frame sessions and
+# errors (see tests/api_check.c).
+add_executable(api_check tests/api_check.c)
+set_target_properties(api_check PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_link_libraries(api_check PRIVATE cvvdp)
+if (MSVC)
+  target_compile_options(api_check PRIVATE /W4)
+else ()
+  target_compile_options(api_check PRIVATE -Wall -Wextra)
+  target_link_libraries(api_check PRIVATE m)  # fabs, isnan
+endif ()
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/api_check")
+add_test(NAME library_api_matches_program
+         COMMAND api_check $<TARGET_FILE:cvvdp-halide> "${CMAKE_BINARY_DIR}/api_check")
 
 add_test(NAME missing_ref_is_an_error COMMAND cvvdp-halide --test images/parrot.jpg
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

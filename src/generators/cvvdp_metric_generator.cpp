@@ -52,7 +52,7 @@ using namespace cvvdp::schedule;
 //   0 sustained A, 1 sustained RG, 2 sustained YV  (each from its own channel)
 //   3 transient A                                  (from the A channel again)
 // fl is the ring's number of slots; filters is (fl, 4), built by main
-// (temporal_filters() in src/temporal.cpp).
+// (temporal_filters() in src/lib/temporal.cpp).
 template<typename Ring, typename Filters>
 Func temporal_channels(const Ring &ring, const Expr &write_ring_index, const Filters &filters,
                        const std::string &name) {
@@ -355,7 +355,7 @@ void schedule_pyramid_gpu(const SpatialPyramid &pyr) {
 // S at one level for one image, (x, y, ch), from the level's log10 L_bkg:
 // castleCSF.sensitivity's second step, the lookup at the background
 // luminance. (Its first step, at the band's frequency, is done by main:
-// csf_curves() in src/csf.cpp gives curves(i, ch, band) = log10 S at the
+// csf_curves() in src/lib/csf.cpp gives curves(i, ch, band) = log10 S at the
 // table's i-th luminance, with the sensitivity correction included.)
 //
 // The table's luminances are evenly spaced in log10, so the position of

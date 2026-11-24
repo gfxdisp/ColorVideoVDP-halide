@@ -1,0 +1,1400 @@
+// The cvvdp library: the C interface in include/cvvdp.h.
+//
+// How a session scores a video (the same steps the program used to do itself):
+//   1. cvvdp_session_open looks up the version and display, chooses the
+//      spatial bands, prepares the model's inputs (CSF curves, masking values,
+//      temporal filters) and allocates the ring buffers: fl colour-transformed
+//      frames each of test and reference, fl = 2*ceil(0.125*fps) + 1, on the
+//      context's device.
+//   2. cvvdp_push_frame: the first fl frames are copied and kept, because the
+//      padding before frame 0 needs them (symmetric padding uses frames
+//      1..fl-1). Once fl have arrived, the fl-1 padding frames go into the
+//      rings, then those fl frames are scored. After that each pushed frame
+//      is scored at once, straight from the caller's memory: the colour
+//      pipeline writes it into the next ring slot, and the frame pipeline
+//      (stages 4-10) gives its Q (and heatmap frame, and band Q).
+//   3. cvvdp_session_finish scores whatever is still kept (a video shorter
+//      than fl), or, if only one frame was pushed, scores it as an image (as
+//      the official does), on the CPU; then pools the frames' Q into the JOD.
+// Errors never print: fail() keeps the message for cvvdp_last_error().
+
+#include "cvvdp.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <limits>
+#include <mutex>
+#include <new>
+#include <numeric>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "HalideBuffer.h"
+#include "HalideRuntime.h"
+#include "bands.h"
+#include "csf.h"
+#include "cvvdp_params.h"
+#include "cvvdp_versions.h"
+#include "display_model.h"
+#include "display_models.h"
+#include "masking.h"
+#include "temporal.h"
+// The pipelines. Colour (stages 1-3, input -> A, RG, YV), one video per call,
+// for 8- and 16-bit samples:
+#include "cvvdp_colour_rgb_cpu_u16.h"
+#include "cvvdp_colour_rgb_cpu_u8.h"
+#include "cvvdp_colour_yuv_cpu_u16.h"
+#include "cvvdp_colour_yuv_cpu_u8.h"
+// Metric (stages 4-10, A, RG, YV -> Q and the heatmap):
+#include "cvvdp_frame_cpu.h"
+#include "cvvdp_image_cpu.h"
+#ifdef CVVDP_HEATMAP  // the heatmap pipelines (CMake option CVVDP_HEATMAP)
+#include "cvvdp_frame_heatmap_cpu.h"
+#include "cvvdp_image_heatmap_cpu.h"
+#endif
+#ifdef CVVDP_CUDA
+#include "HalideRuntimeCuda.h"
+#include "cuda_memory_pool.h"
+#include "cvvdp_colour_rgb_cuda_u16.h"
+#include "cvvdp_colour_rgb_cuda_u8.h"
+#include "cvvdp_colour_yuv_cuda_u16.h"
+#include "cvvdp_colour_yuv_cuda_u8.h"
+#include "cvvdp_frame_cuda.h"
+#ifdef CVVDP_HEATMAP
+#include "cvvdp_frame_heatmap_cuda.h"
+#endif
+#endif
+#ifdef CVVDP_METAL
+#include "HalideRuntimeMetal.h"
+#include "cvvdp_colour_rgb_metal_u16.h"
+#include "cvvdp_colour_rgb_metal_u8.h"
+#include "cvvdp_colour_yuv_metal_u16.h"
+#include "cvvdp_colour_yuv_metal_u8.h"
+#include "cvvdp_frame_metal.h"
+#ifdef CVVDP_HEATMAP
+#include "cvvdp_frame_heatmap_metal.h"
+#endif
+#endif
+#ifdef CVVDP_VULKAN
+#include "HalideRuntimeVulkan.h"
+#include "cvvdp_colour_rgb_vulkan_u16.h"
+#include "cvvdp_colour_rgb_vulkan_u8.h"
+#include "cvvdp_colour_yuv_vulkan_u16.h"
+#include "cvvdp_colour_yuv_vulkan_u8.h"
+#include "cvvdp_frame_vulkan.h"
+#ifdef CVVDP_HEATMAP
+#include "cvvdp_frame_heatmap_vulkan.h"
+#endif
+#endif
+
+namespace {
+
+// ---- Errors ---------------------------------------------------------------------
+
+// The last error in this thread (cvvdp_last_error, cvvdp_last_status). Each
+// API call clears them first.
+thread_local std::string g_error;
+thread_local cvvdp_status g_status = CVVDP_OK;
+// The last message from Halide's runtime in this thread (e.g. the CUDA
+// driver's error), added to the next pipeline error's message.
+thread_local std::string g_halide_message;
+// True while checking for a GPU: a failure then is an expected answer, so
+// Halide's message is dropped.
+thread_local bool g_probing = false;
+
+void clear_error() {
+    g_error.clear();
+    g_status = CVVDP_OK;
+    g_halide_message.clear();
+}
+
+// Records an error (printf-style message) and returns its status.
+cvvdp_status fail(cvvdp_status status, const char *format, ...) {
+    char text[1024];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(text, sizeof(text), format, args);
+    va_end(args);
+    g_error = text;
+    g_status = status;
+    return status;
+}
+
+// A failed pipeline call (Halide error code err): out of memory, or another
+// failure; the message includes Halide's own, if it gave one.
+cvvdp_status pipeline_failed(const char *what, int err) {
+    const cvvdp_status status =
+        (err == halide_error_code_out_of_memory || err == halide_error_code_device_malloc_failed)
+            ? CVVDP_ERROR_MEMORY
+            : CVVDP_ERROR_PIPELINE;
+    std::string halide = g_halide_message;
+    while (!halide.empty() && (halide.back() == '\n' || halide.back() == '\r')) {
+        halide.pop_back();
+    }
+    return fail(status, "%s failed (Halide error %d)%s%s", what, err, halide.empty() ? "" : ": ",
+                halide.c_str());
+}
+
+// Halide's runtime reports errors through this (instead of printing them).
+void keep_halide_message(void *, const char *message) {
+    if (!g_probing) {
+        g_halide_message = message;
+    }
+}
+
+// Once, before anything uses Halide's runtime: errors are kept, not printed,
+// and (CUDA) the memory pool goes under Halide's CUDA runtime (see
+// cuda_memory_pool.cpp).
+void set_up_runtime() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        halide_set_error_handler(keep_halide_message);
+#ifdef CVVDP_CUDA
+        cvvdp::install_cuda_memory_pool();
+#endif
+    });
+}
+
+// ---- Versions and displays ----------------------------------------------------------
+
+// The official releases this computes, by their release number, and the
+// model version each one implements (its VersionParams, from
+// data/cvvdp_versions.json). 0.5.7, the release on PyPI, is model 0.5.6.
+// The first is the default.
+struct Release {
+    const char *name;   // as cvvdp_config.version takes it
+    const char *model;  // VersionParams::version
+};
+constexpr Release kReleases[] = {{"0.5.7", "0.5.6"}, {"0.6.0", "0.6.0"}};
+
+// The parameters of release `name` (e.g. "0.5.7"), or nullptr.
+const cvvdp::VersionParams *find_release(const char *name) {
+    for (const Release &release : kReleases) {
+        if (std::strcmp(name, release.name) == 0) {
+            for (const cvvdp::VersionParams &v : cvvdp::kVersions) {
+                if (std::strcmp(release.model, v.version) == 0) {
+                    return &v;
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+// ---- Devices -------------------------------------------------------------------------
+
+// True if Halide can use the GPU behind `gpu` (a GPU and driver are
+// present): it tries to allocate a tiny buffer there.
+bool gpu_available(const halide_device_interface_t *gpu) {
+    g_probing = true;
+    Halide::Runtime::Buffer<float, 1> probe(1);
+    const int err = probe.device_malloc(gpu);
+    g_probing = false;
+    return err == 0;  // probe frees the allocation when it goes out of scope
+}
+
+// A GPU API this build has pipelines for.
+struct GpuApi {
+    const char *name;                      // as the device names take it
+    const halide_device_interface_t *gpu;  // Halide's device interface for it
+    const char *missing;                   // why it can't be used, if it can't
+};
+
+// The GPU APIs this build has, in the order "auto" tries them: CUDA first
+// (the tested and, on NVIDIA, faster one), then Metal (native on a Mac, where
+// Vulkan only runs on top of it, through MoltenVK), then Vulkan.
+std::vector<GpuApi> built_gpu_apis() {
+    std::vector<GpuApi> apis;
+#ifdef CVVDP_CUDA
+    apis.push_back({"cuda", halide_cuda_device_interface(), "no CUDA GPU (or NVIDIA driver) was found"});
+#endif
+#ifdef CVVDP_METAL
+    apis.push_back({"metal", halide_metal_device_interface(), "no Metal GPU was found"});
+#endif
+#ifdef CVVDP_VULKAN
+    apis.push_back({"vulkan", halide_vulkan_device_interface(),
+                    "no GPU with a Vulkan 1.3 driver was found"});
+#endif
+    return apis;
+}
+
+// How many contexts use each GPU API (the index in built_gpu_apis()), so the
+// API's device is released when the last one is destroyed; and, for CUDA,
+// the GPU Halide's single CUDA context is for (-1: none).
+std::vector<int> g_contexts_per_api;
+int g_cuda_index = -1;
+
+bool is_cuda(const GpuApi &api) {
+    return std::strcmp(api.name, "cuda") == 0;
+}
+
+// Makes Halide's CUDA pipelines run on CUDA GPU number `index` (from 0, as
+// nvidia-smi numbers them; without this, Halide uses the last GPU). Halide's
+// CUDA runtime keeps one context, for the GPU it was first used on, so a
+// different GPU needs that context released first (only done when no
+// cvvdp_context uses it).
+void select_cuda_device(int index) {
+#ifdef CVVDP_CUDA
+    if (index == g_cuda_index) {
+        return;
+    }
+    if (g_cuda_index != -1) {
+        halide_device_release(nullptr, halide_cuda_device_interface());
+    }
+    halide_set_gpu_device(index);
+    g_cuda_index = index;
+#else
+    (void)index;
+#endif
+}
+
+// Checks whether `api` can be used: for CUDA, GPU number cuda_index.
+bool api_available(const GpuApi &api, int cuda_index) {
+    if (is_cuda(api)) {
+        select_cuda_device(cuda_index);
+    }
+    return gpu_available(api.gpu);
+}
+
+// The name a GPU is shown by: cuda:N, or metal or vulkan (which can't choose
+// a GPU).
+std::string gpu_label(const GpuApi &api, int cuda_index) {
+    return is_cuda(api) ? "cuda:" + std::to_string(cuda_index) : api.name;
+}
+
+// True if a context uses CUDA now.
+bool cuda_in_use() {
+    const std::vector<GpuApi> apis = built_gpu_apis();
+    for (size_t i = 0; i < apis.size() && i < g_contexts_per_api.size(); i++) {
+        if (is_cuda(apis[i]) && g_contexts_per_api[i] > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---- Colour pipelines (stages 1-3) -------------------------------------------------
+
+// Which colour pipeline one side's frames go through, and how to read them.
+// Each side has its own, so test and reference can differ (Y'CbCr or R'G'B',
+// 8- or 16-bit).
+struct ColourPipeline {
+    bool rgb = false;  // R'G'B' frames (rgb_pipeline), else Y'CbCr (yuv_pipeline)
+    decltype(&cvvdp_colour_yuv_cpu_u8) yuv_pipeline = nullptr;
+    decltype(&cvvdp_colour_rgb_cpu_u8) rgb_pipeline = nullptr;
+    // Y'CbCr only: how to read the planes.
+    int bit_depth = 8;
+    bool chroma_subsampling_x = false;  // U/V are half width (4:2:0, 4:2:2)
+    bool chroma_subsampling_y = false;  // U/V are half height (4:2:0)
+    bool bt2020 = false;
+};
+
+// The colour pipeline for frames in `format`, on the CPU (gpu nullptr) or
+// the GPU. They all output float16 (cvvdp::kRingType): ring slots, or image
+// buffers.
+ColourPipeline colour_pipeline(const cvvdp_format &format, const halide_device_interface_t *gpu) {
+    const bool rgb = format.layout == CVVDP_RGB;
+    const bool is_16_bit = format.bit_depth > 8;
+    ColourPipeline c;
+    c.rgb = rgb;
+    c.bit_depth = format.bit_depth;
+    c.chroma_subsampling_x = format.layout == CVVDP_YUV420 || format.layout == CVVDP_YUV422;
+    c.chroma_subsampling_y = format.layout == CVVDP_YUV420;
+    c.bt2020 = format.colour_space == CVVDP_BT2020;
+    if (rgb) {
+        c.rgb_pipeline = is_16_bit ? cvvdp_colour_rgb_cpu_u16 : cvvdp_colour_rgb_cpu_u8;
+    } else {
+        c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_cpu_u16 : cvvdp_colour_yuv_cpu_u8;
+    }
+#ifdef CVVDP_CUDA
+    if (gpu == halide_cuda_device_interface()) {
+        if (rgb) {
+            c.rgb_pipeline = is_16_bit ? cvvdp_colour_rgb_cuda_u16 : cvvdp_colour_rgb_cuda_u8;
+        } else {
+            c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_cuda_u16 : cvvdp_colour_yuv_cuda_u8;
+        }
+    }
+#endif
+#ifdef CVVDP_METAL
+    if (gpu == halide_metal_device_interface()) {
+        if (rgb) {
+            c.rgb_pipeline = is_16_bit ? cvvdp_colour_rgb_metal_u16 : cvvdp_colour_rgb_metal_u8;
+        } else {
+            c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_metal_u16 : cvvdp_colour_yuv_metal_u8;
+        }
+    }
+#endif
+#ifdef CVVDP_VULKAN
+    if (gpu == halide_vulkan_device_interface()) {
+        if (rgb) {
+            c.rgb_pipeline = is_16_bit ? cvvdp_colour_rgb_vulkan_u16 : cvvdp_colour_rgb_vulkan_u8;
+        } else {
+            c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_vulkan_u16 : cvvdp_colour_yuv_vulkan_u8;
+        }
+    }
+#endif
+    (void)gpu;  // unused in a CPU-only build
+    return c;
+}
+
+// One side's frame as Halide buffers: Y'CbCr planes (x, y), or interleaved
+// R'G'B' (x, y, channel); uint8 or uint16 samples.
+struct Frame {
+    Halide::Runtime::Buffer<void, 2> y;
+    Halide::Runtime::Buffer<void, 2> u;
+    Halide::Runtime::Buffer<void, 2> v;
+    Halide::Runtime::Buffer<void, 3> rgb;
+};
+
+struct FramePair {
+    Frame test;
+    Frame ref;
+};
+
+// Stages 1-3 for one frame: its A, RG, YV into `out`, (x, y, channel) with 3
+// channels, at out's size (with resize_mode, a cvvdp::ResizeMode value, the
+// frame is scaled to it; with None it must be the frame's size). `out` is a
+// ring slot (videos) or an image buffer, both float16. (rgb2dkl isn't const:
+// the pipelines take halide_buffer_t *.)
+cvvdp_status run_colour_pipeline(const ColourPipeline &c, Frame &frame, int resize_mode,
+                                 const cvvdp::DisplayParams &dm,
+                                 Halide::Runtime::Buffer<float, 2> &rgb2dkl, halide_buffer_t *out) {
+    const int eotf = static_cast<int>(dm.eotf);
+    int err = 0;
+    if (c.rgb) {
+        err = c.rgb_pipeline(frame.rgb, resize_mode, eotf, dm.y_peak, dm.y_black, dm.y_refl,
+                             dm.gamma, rgb2dkl, out);
+    } else {
+        err = c.yuv_pipeline(frame.y, frame.u, frame.v, c.bit_depth, c.chroma_subsampling_x,
+                             c.chroma_subsampling_y, c.bt2020, resize_mode, eotf, dm.y_peak,
+                             dm.y_black, dm.y_refl, dm.gamma, rgb2dkl, out);
+    }
+    if (err != 0) {
+        return pipeline_failed("the colour pipeline", err);
+    }
+    return CVVDP_OK;
+}
+
+// ---- Frames from the caller ----------------------------------------------------------
+
+// One plane of the caller's frame as a buffer pointing into its memory (no
+// copy): width x height samples, rows `stride` bytes apart; `samples` per
+// pixel (1 for a Y'CbCr plane, 3 for interleaved RGB).
+template<int Dims>
+Halide::Runtime::Buffer<void, Dims> plane_view(const void *data, ptrdiff_t stride, int width,
+                                               int height, int samples, int bytes_per_sample) {
+    const halide_type_t type =
+        bytes_per_sample == 2 ? halide_type_of<uint16_t>() : halide_type_of<uint8_t>();
+    halide_dimension_t shape[3] = {
+        {0, width, samples},                                       // min, extent, stride
+        {0, height, static_cast<int32_t>(stride / bytes_per_sample)},  // stride in samples
+        {0, 3, 1},                                                 // RGB: the channel
+    };
+    Halide::Runtime::Buffer<void, Dims> buffer(type, const_cast<void *>(data), Dims, shape);
+    // The caller wrote these pixels, not Halide: the host copy is new, so a
+    // GPU pipeline must upload it (otherwise it could read stale GPU memory).
+    buffer.set_host_dirty();
+    return buffer;
+}
+
+// Wraps the caller's frame (in `format`) as a Frame, without copying.
+// `which` is "test" or "reference", for messages.
+cvvdp_status wrap_frame(const cvvdp_frame *frame, const cvvdp_format &format, const char *which,
+                        Frame &out) {
+    if (frame == nullptr) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the %s frame is NULL", which);
+    }
+    const int bytes = format.bit_depth > 8 ? 2 : 1;
+    const bool rgb = format.layout == CVVDP_RGB;
+    const int planes = rgb ? 1 : 3;
+    // U and V sizes, rounded up as FFmpeg does.
+    const int chroma_width =
+        format.layout == CVVDP_YUV444 ? format.width : (format.width + 1) / 2;
+    const int chroma_height =
+        format.layout == CVVDP_YUV420 ? (format.height + 1) / 2 : format.height;
+    for (int p = 0; p < planes; p++) {
+        const int width = rgb ? format.width * 3 : (p == 0 ? format.width : chroma_width);
+        if (frame->planes[p] == nullptr) {
+            return fail(CVVDP_ERROR_ARGUMENT, "the %s frame's plane %d is NULL", which, p);
+        }
+        if (frame->strides[p] < static_cast<ptrdiff_t>(width) * bytes ||
+            frame->strides[p] % bytes != 0) {
+            return fail(CVVDP_ERROR_ARGUMENT,
+                        "the %s frame's plane %d has a stride of %td bytes; it needs at least %d "
+                        "(a whole row), a multiple of %d", which, p, frame->strides[p],
+                        width * bytes, bytes);
+        }
+    }
+    if (rgb) {
+        out.rgb = plane_view<3>(frame->planes[0], frame->strides[0], format.width, format.height, 3,
+                                bytes);
+    } else {
+        out.y = plane_view<2>(frame->planes[0], frame->strides[0], format.width, format.height, 1,
+                              bytes);
+        out.u = plane_view<2>(frame->planes[1], frame->strides[1], chroma_width, chroma_height, 1,
+                              bytes);
+        out.v = plane_view<2>(frame->planes[2], frame->strides[2], chroma_width, chroma_height, 1,
+                              bytes);
+    }
+    return CVVDP_OK;
+}
+
+// A copy of a buffer that owns its pixels (same layout, row padding
+// dropped). An empty buffer stays empty.
+template<int Dims>
+Halide::Runtime::Buffer<void, Dims> owned_copy(const Halide::Runtime::Buffer<void, Dims> &buffer) {
+    if (buffer.data() == nullptr) {
+        return buffer;
+    }
+    Halide::Runtime::Buffer<void, Dims> copy = buffer.copy();
+    copy.set_host_dirty();
+    return copy;
+}
+
+Frame owned_copy(const Frame &frame) {
+    return {owned_copy(frame.y), owned_copy(frame.u), owned_copy(frame.v), owned_copy(frame.rgb)};
+}
+
+// Checks a format: a size, a known layout, a bit depth the pipelines take.
+cvvdp_status check_format(const cvvdp_format *format, const char *which) {
+    if (format->width < 1 || format->height < 1) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the %s format's size is %dx%d", which, format->width,
+                    format->height);
+    }
+    if (format->layout != CVVDP_YUV420 && format->layout != CVVDP_YUV422 &&
+        format->layout != CVVDP_YUV444 && format->layout != CVVDP_RGB) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the %s format's layout (%d) is unknown", which,
+                    static_cast<int>(format->layout));
+    }
+    if (format->colour_space != CVVDP_BT709 && format->colour_space != CVVDP_BT2020) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the %s format's colour space (%d) is unknown", which,
+                    static_cast<int>(format->colour_space));
+    }
+    if (format->layout == CVVDP_RGB) {
+        if (format->bit_depth != 8 && format->bit_depth != 16) {
+            return fail(CVVDP_ERROR_UNSUPPORTED, "the %s format is %d-bit RGB: RGB must be 8 or "
+                        "16-bit", which, format->bit_depth);
+        }
+    } else if (format->bit_depth < 8 || format->bit_depth > 16) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the %s format's bit depth (%d) isn't 8 to 16", which,
+                    format->bit_depth);
+    }
+    if (!(format->fps >= 0.0) || std::isinf(format->fps)) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the %s format's fps (%g) isn't 0 or more", which,
+                    format->fps);
+    }
+    return CVVDP_OK;
+}
+
+// ---- Pooling over frames and the JOD score -----------------------------------------
+
+// The official safe_pow, in float32: (x + 1e-5)^p - 1e-5^p.
+float safe_pow(float x, float p) {
+    const float epsilon = 0.00001f;
+    return std::pow(x + epsilon, p) - std::pow(epsilon, p);
+}
+
+// The official met2jod, in float32 like the official: Q -> JOD score.
+//   JOD = 10 - jod_a * Q^jod_exp           for Q > 0.1
+//   JOD = 10 - jod_a * 0.1^(jod_exp-1) * Q  for Q <= 0.1 (a straight line
+//         with the same value at 0.1: the power is too steep near 0)
+float met2jod(float q, const cvvdp::VersionParams &version) {
+    const float q_t = 0.1f;
+    if (q <= q_t) {
+        const float jod_a_p = version.jod_a * std::pow(q_t, version.jod_exp - 1.0f);
+        return 10.0f - jod_a_p * q;
+    }
+    return 10.0f - version.jod_a * std::pow(q, version.jod_exp);
+}
+
+// A video's JOD score from its frames' Q (the end of the official
+// do_pooling_and_jods):
+//   Q = lp_norm over frames of Q_frame, beta_t (2), averaged
+//     = safe_pow(mean of safe_pow(Q_frame, 2), 1/2), then met2jod.
+float video_jod(const std::vector<float> &q_per_frame, const cvvdp::VersionParams &version) {
+    // The frames' sum in double, so a long video's total doesn't lose
+    // precision; the official sums in float32 with pairwise steps.
+    double sum = 0.0;
+    for (float q : q_per_frame) {
+        sum += safe_pow(q, cvvdp::kBetaT);
+    }
+    const float mean = static_cast<float>(sum / static_cast<double>(q_per_frame.size()));
+    return met2jod(safe_pow(mean, 1.0f / cvvdp::kBetaT), version);
+}
+
+// An image's JOD (the official do_pooling_and_jods for one frame): no
+// pooling over frames; Q is multiplied by image_int, the integration
+// correction for images, then turned into a JOD.
+float image_jod(float q_image, const cvvdp::VersionParams &version) {
+    return met2jod(q_image * version.image_int, version);
+}
+
+// The grey level of the "raw" heatmap per unit of the pipeline's JOD loss / 10.
+// 0.1 is the official's (its writer divides the map by 10 again), so 1 JOD of
+// loss is grey 0.01, nearly black; 1.0 would show 1 JOD as grey 0.1. (Only
+// used by the heatmap pipelines, so only in builds that have them.)
+#ifdef CVVDP_HEATMAP
+constexpr float kRawScale = 0.1f;
+#endif
+
+// On a GPU, an output a pipeline wrote is marked "device dirty": newer on the
+// GPU than in its CPU memory. The ring slots are only ever read by later
+// pipeline calls, on the GPU, so their CPU copy is never needed; this says
+// so. (Otherwise Halide would refuse to drop the buffer view with its newer
+// data on the GPU, in debug builds.) Does nothing on the CPU.
+template<typename BufferType>
+void keep_on_gpu(BufferType &buffer) {
+    buffer.set_device_dirty(false);
+}
+
+}  // namespace
+
+// ---- The context and the session (opaque in cvvdp.h) ----------------------------------
+
+struct cvvdp_context {
+    // The device the pipelines run on: a GPU's Halide device interface, or
+    // nullptr for the CPU.
+    const halide_device_interface_t *gpu = nullptr;
+    int api = -1;        // its index in built_gpu_apis(); -1: the CPU
+    std::string device;  // e.g. "cuda:0", "cpu"
+};
+
+struct cvvdp_session {
+    cvvdp_context *ctx = nullptr;
+
+    // ---- The config ----
+    const cvvdp::VersionParams *version = nullptr;
+    std::string display_name;
+    cvvdp::DisplayParams display{};  // with pix_per_deg applied
+    cvvdp::TemporalPadding padding = cvvdp::TemporalPadding::Replicate;
+    int resize_mode = static_cast<int>(cvvdp::ResizeMode::None);
+    cvvdp_heatmap_type heatmap = CVVDP_HEATMAP_NONE;
+    bool distogram = false;
+
+    // ---- The inputs ----
+    cvvdp_format test_format{};
+    cvvdp_format ref_format{};
+    // Stages 1-3 for each side's frames, on the context's device.
+    ColourPipeline test_colour;
+    ColourPipeline ref_colour;
+    int width = 0;  // the size compared at (the display's, if resized)
+    int height = 0;
+    double fps = 0.0;  // 0: an image (one frame only)
+    int fl = 0;        // the temporal filter's length, in frames
+
+    // ---- The model's inputs, the same for every frame ----
+    std::vector<double> bands;  // each band's peak, cycles/degree; baseband last
+    Halide::Runtime::Buffer<float, 2> rgb2dkl;
+    Halide::Runtime::Buffer<float, 2> temporal_filters;  // (fl, 4)
+    // Stage 6: the CSF table interpolated at each band's frequency.
+    Halide::Runtime::Buffer<float, 3> csf_curves;
+    cvvdp::MaskingParams masking;                       // stage 7
+    Halide::Runtime::Buffer<float, 1> baseband_weight;  // stage 9, (4)
+    // Stages 4-9 (and 10) for a video frame, from the ring buffers.
+    decltype(&cvvdp_frame_cpu) frame_pipeline = nullptr;
+#ifdef CVVDP_HEATMAP
+    decltype(&cvvdp_frame_heatmap_cpu) frame_heatmap_pipeline = nullptr;
+#endif
+    std::optional<cvvdp::RingBuffers> rings;  // videos (fps > 0) only
+
+    // ---- Progress ----
+    // The first frames, copied, until fl have arrived (see the top).
+    std::vector<FramePair> kept;
+    bool started = false;   // the padding is done; frames are scored as pushed
+    bool finished = false;  // cvvdp_session_finish succeeded
+    bool failed = false;    // a push or finish failed: the session can't go on
+    bool image = false;     // scored as an image (one frame)
+
+    // ---- Results ----
+    std::vector<float> q_per_frame;
+    std::vector<float> band_q;  // distogram: [frame][channel][band]
+    int channels = 4;           // 4 for a video, 3 for an image
+    // Heatmap frames scored and not yet received, oldest first; `given` is the
+    // one the last receive handed out (kept until the next one).
+    std::deque<Halide::Runtime::Buffer<uint8_t, 3>> heatmaps;
+    Halide::Runtime::Buffer<uint8_t, 3> given;
+    int heatmaps_received = 0;
+    double jod = 0.0;
+    std::string info;
+};
+
+namespace {
+
+// ---- Scoring -------------------------------------------------------------------------
+
+// Stages 1-3 for both frames of a pair into ring slot `slot`. The outputs are
+// slices of the rings (one slot, as a 3D view with no copy), so Halide writes
+// straight into them.
+cvvdp_status fill_slot(cvvdp_session &s, FramePair &pair, int slot) {
+    Halide::Runtime::Buffer<void, 3> test_slot = s.rings->test.sliced(3, slot);
+    Halide::Runtime::Buffer<void, 3> ref_slot = s.rings->ref.sliced(3, slot);
+    cvvdp_status status =
+        run_colour_pipeline(s.test_colour, pair.test, s.resize_mode, s.display, s.rgb2dkl, test_slot);
+    if (status == CVVDP_OK) {
+        status = run_colour_pipeline(s.ref_colour, pair.ref, s.resize_mode, s.display, s.rgb2dkl,
+                                     ref_slot);
+    }
+    keep_on_gpu(test_slot);
+    keep_on_gpu(ref_slot);
+    return status;
+}
+
+// The next real frame: its A, RG, YV into the next ring slot, then the frame
+// pipeline, which reads all fl slots (the new frame and the fl-1 before it).
+// Keeps its Q, band Q (distogram) and heatmap frame.
+cvvdp_status score_frame(cvvdp_session &s, FramePair &pair) {
+    const int slot = s.rings->take_slot();
+    cvvdp_status status = fill_slot(s, pair, slot);
+    if (status != CVVDP_OK) {
+        return status;
+    }
+    const int band_count = static_cast<int>(s.bands.size());
+    Halide::Runtime::Buffer<float, 0> q = Halide::Runtime::Buffer<float, 0>::make_scalar();
+    Halide::Runtime::Buffer<float, 2> band_q(4, cvvdp::kMaxBands);
+    Halide::Runtime::Buffer<uint8_t, 3> heatmap;
+    int err = 0;
+    if (s.heatmap == CVVDP_HEATMAP_NONE) {
+        err = s.frame_pipeline(s.rings->test, s.rings->ref, slot, s.temporal_filters, band_count,
+                               s.csf_curves, s.version->lum_adapt_reference,
+                               s.version->csf_extrapolate, s.masking.mask_p, s.masking.mask_q,
+                               s.masking.xcm_pow, s.masking.d_max_pow, s.version->ch_trans_w,
+                               s.baseband_weight, q, band_q);
+    } else {
+#ifdef CVVDP_HEATMAP
+        // The heatmap, RGB interleaved, as the pipeline writes it.
+        heatmap = Halide::Runtime::Buffer<uint8_t, 3>::make_interleaved(s.width, s.height, 3);
+        // CVVDP_HEATMAP_RAW.. are 1.., the pipeline's HeatmapType 0..
+        const int type = static_cast<int>(s.heatmap) - 1;
+        err = s.frame_heatmap_pipeline(s.rings->test, s.rings->ref, slot, s.temporal_filters,
+                                       band_count, s.csf_curves, s.version->lum_adapt_reference,
+                                       s.version->csf_extrapolate, s.masking.mask_p,
+                                       s.masking.mask_q, s.masking.xcm_pow, s.masking.d_max_pow,
+                                       s.version->ch_trans_w, s.baseband_weight, s.version->jod_a,
+                                       s.version->jod_exp, type, kRawScale, q, band_q, heatmap);
+#else
+        err = -1;  // not reached: cvvdp_session_open refuses heatmaps then
+#endif
+    }
+    if (err != 0) {
+        return pipeline_failed("the frame pipeline", err);
+    }
+    // On a GPU, q was computed there: copy the one float back (waits for the
+    // GPU to finish the frame). On the CPU this does nothing. The same for
+    // band_q and the heatmap when they're wanted.
+    if (q.copy_to_host() != 0) {
+        return pipeline_failed("copying the frame's Q from the GPU", -1);
+    }
+    s.q_per_frame.push_back(q());
+    if (s.distogram) {
+        if (band_q.copy_to_host() != 0) {
+            return pipeline_failed("copying the frame's band Q from the GPU", -1);
+        }
+        for (int c = 0; c < 4; c++) {
+            for (int b = 0; b < band_count; b++) {
+                s.band_q.push_back(band_q(c, b));
+            }
+        }
+    } else {
+        keep_on_gpu(band_q);
+    }
+    if (heatmap.data() != nullptr) {
+        if (heatmap.copy_to_host() != 0) {
+            return pipeline_failed("copying the frame's heatmap from the GPU", -1);
+        }
+        heatmap.device_free();  // only the CPU copy is kept
+        s.heatmaps.push_back(std::move(heatmap));
+    }
+    return CVVDP_OK;
+}
+
+// Starts scoring the video once the kept frames are known: `known` of them
+// (fl, or the whole video if it's shorter). First the fl-1 padding frames,
+// oldest first: padding frame -k (k = fl-1 down to 1) is frame 0
+// (replicate) or frame k (symmetric; it bounces back and forth if the video
+// is shorter). Then the kept frames, each released once scored.
+cvvdp_status start_video(cvvdp_session &s) {
+    const int known = static_cast<int>(s.kept.size());
+    for (int source : cvvdp::padding_frame_sources(s.fl, known, s.padding)) {
+        const cvvdp_status status = fill_slot(s, s.kept[source], s.rings->take_slot());
+        if (status != CVVDP_OK) {
+            return status;
+        }
+    }
+    for (FramePair &pair : s.kept) {
+        const cvvdp_status status = score_frame(s, pair);
+        if (status != CVVDP_OK) {
+            return status;
+        }
+        pair = FramePair();
+    }
+    s.kept.clear();
+    s.started = true;
+    return CVVDP_OK;
+}
+
+// A one-frame session, scored as an image (as the official does for a
+// one-frame video): each frame's A, RG, YV from its colour pipeline on the
+// CPU (resized if the config says so), then the image metric (stages 4-9
+// with no transient channel, and 10), also on the CPU.
+cvvdp_status score_image(cvvdp_session &s) {
+    FramePair &pair = s.kept[0];
+    Halide::Runtime::Buffer<void, 3> test_dkl(cvvdp::kRingType, s.width, s.height, 3);
+    Halide::Runtime::Buffer<void, 3> ref_dkl(cvvdp::kRingType, s.width, s.height, 3);
+    cvvdp_status status = run_colour_pipeline(colour_pipeline(s.test_format, nullptr), pair.test,
+                                              s.resize_mode, s.display, s.rgb2dkl, test_dkl);
+    if (status == CVVDP_OK) {
+        status = run_colour_pipeline(colour_pipeline(s.ref_format, nullptr), pair.ref,
+                                     s.resize_mode, s.display, s.rgb2dkl, ref_dkl);
+    }
+    if (status != CVVDP_OK) {
+        return status;
+    }
+    s.kept.clear();
+    s.image = true;
+    s.channels = 3;
+
+    const cvvdp::VersionParams &version = *s.version;
+    const int band_count = static_cast<int>(s.bands.size());
+    Halide::Runtime::Buffer<float, 0> q = Halide::Runtime::Buffer<float, 0>::make_scalar();
+    Halide::Runtime::Buffer<float, 2> band_q(3, cvvdp::kMaxBands);
+    int err = 0;
+    if (s.heatmap == CVVDP_HEATMAP_NONE) {
+        err = cvvdp_image_cpu(test_dkl, ref_dkl, band_count, s.csf_curves, version.lum_adapt_reference,
+                          version.csf_extrapolate, s.masking.mask_p, s.masking.mask_q,
+                          s.masking.xcm_pow, s.masking.d_max_pow, s.baseband_weight, q, band_q);
+    } else {
+#ifdef CVVDP_HEATMAP
+        Halide::Runtime::Buffer<uint8_t, 3> heatmap =
+            Halide::Runtime::Buffer<uint8_t, 3>::make_interleaved(s.width, s.height, 3);
+        err = cvvdp_image_heatmap_cpu(test_dkl, ref_dkl, band_count, s.csf_curves,
+                                  version.lum_adapt_reference, version.csf_extrapolate,
+                                  s.masking.mask_p, s.masking.mask_q, s.masking.xcm_pow,
+                                  s.masking.d_max_pow, s.baseband_weight, version.image_int,
+                                  version.jod_a, version.jod_exp, static_cast<int>(s.heatmap) - 1,
+                                  kRawScale, q, band_q, heatmap);
+        if (err == 0) {
+            s.heatmaps.push_back(std::move(heatmap));
+        }
+#else
+        err = -1;  // not reached: cvvdp_session_open refuses heatmaps then
+#endif
+    }
+    if (err != 0) {
+        return pipeline_failed("the image pipeline", err);
+    }
+    s.q_per_frame.push_back(q());
+    if (s.distogram) {
+        for (int c = 0; c < 3; c++) {
+            for (int b = 0; b < band_count; b++) {
+                s.band_q.push_back(band_q(c, b));
+            }
+        }
+    }
+    return CVVDP_OK;
+}
+
+// One frame pair pushed (see the top).
+cvvdp_status push_one(cvvdp_session &s, const cvvdp_frame *test, const cvvdp_frame *ref) {
+    if (s.finished) {
+        return fail(CVVDP_ERROR_STATE, "the session is finished: no more frames can be pushed");
+    }
+    if (s.failed) {
+        return fail(CVVDP_ERROR_STATE, "an earlier call on this session failed");
+    }
+    FramePair pair;
+    cvvdp_status status = wrap_frame(test, s.test_format, "test", pair.test);
+    if (status == CVVDP_OK) {
+        status = wrap_frame(ref, s.ref_format, "reference", pair.ref);
+    }
+    if (status != CVVDP_OK) {
+        return status;  // a bad argument: the session can go on
+    }
+    if (s.started) {
+        status = score_frame(s, pair);
+    } else if (!s.rings) {
+        // fps 0: an image, one frame only.
+        if (!s.kept.empty()) {
+            return fail(CVVDP_ERROR_ARGUMENT, "the format's fps is 0 (an image): only one frame "
+                        "can be pushed");
+        }
+        s.kept.push_back({owned_copy(pair.test), owned_copy(pair.ref)});
+    } else {
+        s.kept.push_back({owned_copy(pair.test), owned_copy(pair.ref)});
+        if (static_cast<int>(s.kept.size()) == s.fl) {
+            status = start_video(s);
+        }
+    }
+    if (status != CVVDP_OK) {
+        s.failed = true;
+    }
+    return status;
+}
+
+// The info text (cvvdp_session_info): the model line in the official's
+// format (with its black level and reflected light added up as Lblack), then
+// what's compared.
+std::string session_info(const cvvdp_session &s) {
+    char line[512];
+    std::string info;
+    std::snprintf(line, sizeof(line),
+                  "ColorVideoVDP v%s, %.4g [pix/deg], Lpeak=%.5g, Lblack=%.4g [cd/m^2], (%s)\n",
+                  s.version->version, s.display.ppd, s.display.y_peak,
+                  s.display.y_black + s.display.y_refl, s.display_name.c_str());
+    info += line;
+    if (s.resize_mode != static_cast<int>(cvvdp::ResizeMode::None)) {
+        std::snprintf(line, sizeof(line), "Resized to the display's %dx%d\n", s.width, s.height);
+        info += line;
+    }
+    if (s.rings) {
+        std::snprintf(line, sizeof(line),
+                      "Compared at %g fps; temporal filter: %d frames, %s padding; ring buffers "
+                      "%.1f MB\n", s.fps, s.fl,
+                      s.padding == cvvdp::TemporalPadding::Symmetric ? "symmetric" : "replicate",
+                      s.rings->megabytes());
+        info += line;
+    }
+    std::snprintf(line, sizeof(line), "Spatial bands: %zu at %.4g pixels/degree; peaks "
+                  "(cycles/degree):", s.bands.size(), s.display.ppd);
+    info += line;
+    for (double frequency : s.bands) {
+        std::snprintf(line, sizeof(line), " %.4g", frequency);
+        info += line;
+    }
+    info += "\n";
+    return info;
+}
+
+}  // namespace
+
+// ---- The C interface ---------------------------------------------------------------------
+
+const char *cvvdp_last_error(void) {
+    return g_error.c_str();
+}
+
+cvvdp_status cvvdp_last_status(void) {
+    return g_status;
+}
+
+const char *cvvdp_versions(void) {
+    static const std::string names = [] {
+        std::string text;
+        for (const Release &release : kReleases) {
+            text += (text.empty() ? "" : " ") + std::string(release.name);
+        }
+        return text;
+    }();
+    return names.c_str();
+}
+
+const char *cvvdp_displays(void) {
+    static const std::string names = [] {
+        std::string text;
+        for (const cvvdp::DisplayModel &model : cvvdp::kDisplayModels) {
+            text += (text.empty() ? "" : " ") + std::string(model.name);
+        }
+        return text;
+    }();
+    return names.c_str();
+}
+
+const char *cvvdp_devices(void) {
+    clear_error();
+    set_up_runtime();
+    // Found once. CUDA GPUs are found by trying each number in turn until
+    // one fails; that switches Halide's CUDA context between GPUs, so while
+    // a context uses CUDA only its GPU is listed (and not remembered).
+    static std::string found;
+    static std::string while_in_use;
+    if (!found.empty()) {
+        return found.c_str();
+    }
+    const bool in_use = cuda_in_use();
+    std::string text = "cpu";
+    for (const GpuApi &api : built_gpu_apis()) {
+        if (is_cuda(api)) {
+            if (in_use) {
+                text += " cuda:" + std::to_string(g_cuda_index);
+                continue;
+            }
+            for (int index = 0; index < 64 && api_available(api, index); index++) {
+                text += " cuda:" + std::to_string(index);
+            }
+        } else if (api_available(api, 0)) {
+            text += " " + std::string(api.name);
+        }
+    }
+    if (in_use) {
+        while_in_use = text;
+        return while_in_use.c_str();
+    }
+    found = text;
+    return found.c_str();
+}
+
+cvvdp_context *cvvdp_context_create(const char *device) {
+    clear_error();
+    set_up_runtime();
+    const std::string name = device == nullptr ? "auto" : device;
+    const std::vector<GpuApi> apis = built_gpu_apis();
+    g_contexts_per_api.resize(apis.size(), 0);
+
+    // The API asked for (-1: the CPU; -2: auto) and, for CUDA, the GPU.
+    int api = -1;
+    int cuda_index = 0;
+    std::string api_name = name;
+    if (name.rfind("cuda:", 0) == 0) {
+        const std::string number = name.substr(5);
+        if (number.empty() || number.size() > 3 ||
+            !std::all_of(number.begin(), number.end(),
+                         [](char c) { return c >= '0' && c <= '9'; })) {
+            fail(CVVDP_ERROR_ARGUMENT, "unknown device '%s' (cuda:N takes a GPU number)",
+                 name.c_str());
+            return nullptr;
+        }
+        api_name = "cuda";
+        cuda_index = std::stoi(number);
+    }
+    if (name == "auto") {
+        api = -2;
+    } else if (name != "cpu") {
+        for (size_t i = 0; i < apis.size(); i++) {
+            if (api_name == apis[i].name) {
+                api = static_cast<int>(i);
+            }
+        }
+        if (api == -1) {
+            if (api_name == "cuda" || api_name == "metal" || api_name == "vulkan") {
+                std::string option = api_name;  // the CMake option's name
+                std::transform(option.begin(), option.end(), option.begin(),
+                               [](char c) { return static_cast<char>(c - 'a' + 'A'); });
+                fail(CVVDP_ERROR_UNSUPPORTED, "device %s, but this build has no %s support "
+                     "(configure with -DCVVDP_%s=ON)", name.c_str(), api_name.c_str(),
+                     option.c_str());
+            } else if (api_name.rfind("vulkan:", 0) == 0) {
+                fail(CVVDP_ERROR_ARGUMENT, "Vulkan can't choose a GPU by number (it uses the "
+                     "first one); use vulkan");
+            } else {
+                fail(CVVDP_ERROR_ARGUMENT, "unknown device '%s' (auto, cpu, cuda, cuda:N, metal "
+                     "or vulkan)", name.c_str());
+            }
+            return nullptr;
+        }
+    }
+
+    // Halide has one CUDA context: while one cvvdp_context uses a CUDA GPU,
+    // no other GPU can be used (and "auto" picks the GPU already in use).
+    const bool in_use = cuda_in_use();
+    if (api >= 0 && is_cuda(apis[api]) && in_use && cuda_index != g_cuda_index) {
+        fail(CVVDP_ERROR_DEVICE, "device %s, but a context already uses cuda:%d, and only one CUDA "
+             "GPU can be used at a time", name.c_str(), g_cuda_index);
+        return nullptr;
+    }
+    if (api >= 0) {
+        if (!api_available(apis[api], cuda_index)) {
+            if (is_cuda(apis[api]) && cuda_index > 0) {
+                fail(CVVDP_ERROR_DEVICE, "device %s, but there is no CUDA GPU %d", name.c_str(),
+                     cuda_index);
+            } else {
+                fail(CVVDP_ERROR_DEVICE, "device %s, but %s", name.c_str(), apis[api].missing);
+            }
+            return nullptr;
+        }
+    } else if (api == -2) {
+        api = -1;  // the CPU, if no GPU is found
+        for (size_t i = 0; i < apis.size(); i++) {
+            const int index = (is_cuda(apis[i]) && in_use) ? g_cuda_index : 0;
+            if (api_available(apis[i], index)) {
+                api = static_cast<int>(i);
+                cuda_index = index;
+                break;
+            }
+        }
+    }
+
+    cvvdp_context *ctx = new (std::nothrow) cvvdp_context;
+    if (ctx == nullptr) {
+        fail(CVVDP_ERROR_MEMORY, "out of memory");
+        return nullptr;
+    }
+    ctx->api = api;
+    if (api >= 0) {
+        ctx->gpu = apis[api].gpu;
+        ctx->device = gpu_label(apis[api], cuda_index);
+        g_contexts_per_api[api]++;
+        // Keep the memory the pipelines free (every stored stage, every
+        // frame) and hand it back on the next frame's allocations, instead of
+        // really freeing it: freeing GPU memory waits for the GPU to finish,
+        // and allocating it is slow.
+        halide_reuse_device_allocations(nullptr, true);
+    } else {
+        ctx->device = "cpu";
+    }
+    return ctx;
+}
+
+const char *cvvdp_context_device(const cvvdp_context *ctx) {
+    clear_error();
+    if (ctx == nullptr) {
+        fail(CVVDP_ERROR_ARGUMENT, "the context is NULL");
+        return "";
+    }
+    return ctx->device.c_str();
+}
+
+void cvvdp_context_destroy(cvvdp_context *ctx) {
+    clear_error();
+    if (ctx == nullptr) {
+        return;
+    }
+    if (ctx->api >= 0 && --g_contexts_per_api[ctx->api] == 0) {
+        // The last context on this GPU API: free its memory (with the pool's)
+        // and release the device. For Vulkan this also avoids a crash at exit
+        // on Linux with the NVIDIA driver, when Halide's runtime would release
+        // it after the driver's library has shut down.
+        halide_device_release(nullptr, ctx->gpu);
+        if (is_cuda(built_gpu_apis()[ctx->api])) {
+            g_cuda_index = -1;
+        }
+    }
+    delete ctx;
+}
+
+void cvvdp_config_init(cvvdp_config *config) {
+    if (config == nullptr) {
+        return;
+    }
+    config->version = kReleases[0].name;
+    config->display = "standard_4k";
+    config->pix_per_deg = 0.0;
+    config->temporal_padding = CVVDP_PADDING_DEFAULT;
+    config->resize = CVVDP_RESIZE_NONE;
+    config->heatmap = CVVDP_HEATMAP_NONE;
+    config->distogram = 0;
+}
+
+cvvdp_session *cvvdp_session_open(cvvdp_context *ctx, const cvvdp_config *config,
+                                  const cvvdp_format *test_format,
+                                  const cvvdp_format *ref_format) {
+    clear_error();
+    if (ctx == nullptr || test_format == nullptr) {
+        fail(CVVDP_ERROR_ARGUMENT, "the context or the test format is NULL");
+        return nullptr;
+    }
+    cvvdp_config defaults;
+    cvvdp_config_init(&defaults);
+    const cvvdp_config &c = config != nullptr ? *config : defaults;
+    if (ref_format == nullptr) {
+        ref_format = test_format;
+    }
+    if (check_format(test_format, "test") != CVVDP_OK ||
+        check_format(ref_format, "reference") != CVVDP_OK) {
+        return nullptr;
+    }
+    if (test_format->width != ref_format->width || test_format->height != ref_format->height) {
+        fail(CVVDP_ERROR_ARGUMENT, "test is %dx%d but reference is %dx%d", test_format->width,
+             test_format->height, ref_format->width, ref_format->height);
+        return nullptr;
+    }
+    if (test_format->fps != ref_format->fps) {
+        fail(CVVDP_ERROR_ARGUMENT, "test is %g fps but reference is %g fps (see "
+             "cvvdp_get_resample_rate)", test_format->fps, ref_format->fps);
+        return nullptr;
+    }
+
+    // The config.
+    const cvvdp::VersionParams *version =
+        find_release(c.version != nullptr ? c.version : kReleases[0].name);
+    if (version == nullptr) {
+        fail(CVVDP_ERROR_ARGUMENT, "unknown version '%s' (%s)", c.version, cvvdp_versions());
+        return nullptr;
+    }
+    const std::string display_name = c.display != nullptr ? c.display : "standard_4k";
+    const std::optional<cvvdp::DisplayParams> display = cvvdp::display_params(display_name);
+    if (!display) {
+        fail(CVVDP_ERROR_ARGUMENT, "unknown display '%s'. Known displays: %s",
+             display_name.c_str(), cvvdp_displays());
+        return nullptr;
+    }
+    if (c.pix_per_deg < 0.0 || std::isnan(c.pix_per_deg)) {
+        fail(CVVDP_ERROR_ARGUMENT, "pix_per_deg is %g (0: the display's)", c.pix_per_deg);
+        return nullptr;
+    }
+    if (c.temporal_padding < CVVDP_PADDING_DEFAULT || c.temporal_padding > CVVDP_PADDING_SYMMETRIC ||
+        c.resize < CVVDP_RESIZE_NONE || c.resize > CVVDP_RESIZE_AREA ||
+        c.heatmap < CVVDP_HEATMAP_NONE || c.heatmap > CVVDP_HEATMAP_SUPRA_THRESHOLD) {
+        fail(CVVDP_ERROR_ARGUMENT, "the config's temporal_padding, resize or heatmap is unknown");
+        return nullptr;
+    }
+#ifndef CVVDP_HEATMAP
+    if (c.heatmap != CVVDP_HEATMAP_NONE) {
+        fail(CVVDP_ERROR_UNSUPPORTED, "this build has no heatmaps (configure with "
+             "-DCVVDP_HEATMAP=ON)");
+        return nullptr;
+    }
+#endif
+
+    cvvdp_session *s = new (std::nothrow) cvvdp_session;
+    if (s == nullptr) {
+        fail(CVVDP_ERROR_MEMORY, "out of memory");
+        return nullptr;
+    }
+    s->ctx = ctx;
+    s->version = version;
+    s->display_name = display_name;
+    s->display = *display;
+    if (c.pix_per_deg > 0.0) {
+        s->display.ppd = c.pix_per_deg;
+    }
+    s->padding = c.temporal_padding == CVVDP_PADDING_DEFAULT ? version->temporal_padding
+                 : c.temporal_padding == CVVDP_PADDING_SYMMETRIC
+                     ? cvvdp::TemporalPadding::Symmetric
+                     : cvvdp::TemporalPadding::Replicate;
+    s->heatmap = c.heatmap;
+    s->distogram = c.distogram != 0;
+    s->test_format = *test_format;
+    s->ref_format = *ref_format;
+    s->test_colour = colour_pipeline(*test_format, ctx->gpu);
+    s->ref_colour = colour_pipeline(*ref_format, ctx->gpu);
+    // Resizing: the frames are compared at the display's resolution (only if
+    // the video's differs, as the official). CVVDP_RESIZE_NEAREST.. match
+    // cvvdp::ResizeMode's numbers.
+    s->width = test_format->width;
+    s->height = test_format->height;
+    if (c.resize != CVVDP_RESIZE_NONE &&
+        (s->display.width != s->width || s->display.height != s->height)) {
+        s->width = s->display.width;
+        s->height = s->display.height;
+        s->resize_mode = static_cast<int>(c.resize);
+    }
+    s->fps = test_format->fps;
+
+    // Stage 5: the spatial bands, and the model's inputs from them.
+    s->bands = cvvdp::band_frequencies(s->width, s->height, s->display.ppd,
+                                       version->bands_below_min_freq);
+    if (s->bands.empty()) {
+        fail(CVVDP_ERROR_ARGUMENT, "%dx%d is too small to compare", s->width, s->height);
+        delete s;
+        return nullptr;
+    }
+    s->rgb2dkl = cvvdp::rgb2dkl_buffer(s->display);
+    s->csf_curves = cvvdp::csf_curves(s->bands, version->sensitivity_correction);
+    s->masking = cvvdp::masking_params(*version);
+    s->baseband_weight = Halide::Runtime::Buffer<float, 1>(4);
+    for (int i = 0; i < 4; i++) {
+        s->baseband_weight(i) = version->baseband_weight[i];
+    }
+
+    // A video (fps > 0): the frame pipeline for the device, the temporal
+    // filters and the ring buffers. On a GPU the rings live there: the
+    // pipelines write each new frame's slot and read the older slots on the
+    // GPU, so the frames never travel between CPU and GPU memory.
+    if (s->fps > 0.0) {
+        s->fl = cvvdp::temporal_filter_length(s->fps);
+        s->temporal_filters = cvvdp::temporal_filters(s->fps);
+        s->frame_pipeline = cvvdp_frame_cpu;
+#ifdef CVVDP_HEATMAP
+        s->frame_heatmap_pipeline = cvvdp_frame_heatmap_cpu;
+#endif
+#ifdef CVVDP_CUDA
+        if (ctx->gpu == halide_cuda_device_interface()) {
+            s->frame_pipeline = cvvdp_frame_cuda;
+#ifdef CVVDP_HEATMAP
+            s->frame_heatmap_pipeline = cvvdp_frame_heatmap_cuda;
+#endif
+        }
+#endif
+#ifdef CVVDP_METAL
+        if (ctx->gpu == halide_metal_device_interface()) {
+            s->frame_pipeline = cvvdp_frame_metal;
+#ifdef CVVDP_HEATMAP
+            s->frame_heatmap_pipeline = cvvdp_frame_heatmap_metal;
+#endif
+        }
+#endif
+#ifdef CVVDP_VULKAN
+        if (ctx->gpu == halide_vulkan_device_interface()) {
+            s->frame_pipeline = cvvdp_frame_vulkan;
+#ifdef CVVDP_HEATMAP
+            s->frame_heatmap_pipeline = cvvdp_frame_heatmap_vulkan;
+#endif
+        }
+#endif
+        s->rings.emplace(s->width, s->height, s->fl);
+        if (ctx->gpu != nullptr && (s->rings->test.device_malloc(ctx->gpu) != 0 ||
+                                    s->rings->ref.device_malloc(ctx->gpu) != 0)) {
+            pipeline_failed("allocating the ring buffers on the GPU",
+                            halide_error_code_device_malloc_failed);
+            delete s;
+            return nullptr;
+        }
+    }
+    s->info = session_info(*s);
+    return s;
+}
+
+const char *cvvdp_session_info(const cvvdp_session *session) {
+    clear_error();
+    if (session == nullptr) {
+        fail(CVVDP_ERROR_ARGUMENT, "the session is NULL");
+        return "";
+    }
+    return session->info.c_str();
+}
+
+cvvdp_status cvvdp_push_frame(cvvdp_session *session, const cvvdp_frame *test,
+                              const cvvdp_frame *ref) {
+    clear_error();
+    if (session == nullptr) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the session is NULL");
+    }
+    return push_one(*session, test, ref);
+}
+
+cvvdp_status cvvdp_push_frames(cvvdp_session *session, const cvvdp_frame *test,
+                               const cvvdp_frame *ref, size_t count) {
+    clear_error();
+    if (session == nullptr || (count > 0 && (test == nullptr || ref == nullptr))) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the session or the frames are NULL");
+    }
+    for (size_t i = 0; i < count; i++) {
+        const cvvdp_status status = push_one(*session, &test[i], &ref[i]);
+        if (status != CVVDP_OK) {
+            return status;
+        }
+    }
+    return CVVDP_OK;
+}
+
+double cvvdp_session_finish(cvvdp_session *session) {
+    clear_error();
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    if (session == nullptr) {
+        fail(CVVDP_ERROR_ARGUMENT, "the session is NULL");
+        return nan;
+    }
+    cvvdp_session &s = *session;
+    if (s.finished) {
+        fail(CVVDP_ERROR_STATE, "the session is already finished");
+        return nan;
+    }
+    if (s.failed) {
+        fail(CVVDP_ERROR_STATE, "an earlier call on this session failed");
+        return nan;
+    }
+    cvvdp_status status = CVVDP_OK;
+    if (!s.started) {
+        if (s.kept.empty()) {
+            fail(CVVDP_ERROR_STATE, "no frames were pushed");
+            return nan;
+        }
+        // One frame: an image; more (but fewer than fl): a short video.
+        status = s.kept.size() == 1 ? score_image(s) : start_video(s);
+    }
+    if (status != CVVDP_OK) {
+        s.failed = true;
+        return nan;
+    }
+    s.finished = true;
+    s.jod = s.image ? image_jod(s.q_per_frame.front(), *s.version)
+                    : video_jod(s.q_per_frame, *s.version);
+    if (s.image) {
+        s.info += "One frame: scored as an image, as the official does (on the CPU)\n";
+    }
+#ifdef CVVDP_PROFILE
+    // Built with -DCVVDP_PROFILE=ON: prints the time spent in each pipeline
+    // stage (the one place the library prints, in profiling builds only).
+    halide_profiler_report(nullptr);
+#endif
+    return s.jod;
+}
+
+void cvvdp_session_close(cvvdp_session *session) {
+    clear_error();
+    delete session;
+}
+
+cvvdp_status cvvdp_session_frame_q(cvvdp_session *session, const float **q, int *frames) {
+    clear_error();
+    if (session == nullptr || q == nullptr || frames == nullptr) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the session, q or frames is NULL");
+    }
+    if (!session->finished) {
+        return fail(CVVDP_ERROR_STATE, "the frames' Q are only there after cvvdp_session_finish");
+    }
+    *q = session->q_per_frame.data();
+    *frames = static_cast<int>(session->q_per_frame.size());
+    return CVVDP_OK;
+}
+
+double cvvdp_get_resample_rate(double test_fps, double ref_fps, double max_fps) {
+    clear_error();
+    if (!(test_fps > 0.0) || !(ref_fps > 0.0) || test_fps > max_fps || ref_fps > max_fps) {
+        return 0.0;
+    }
+    if (test_fps == std::floor(test_fps) && ref_fps == std::floor(ref_fps)) {
+        const long long a = static_cast<long long>(test_fps);
+        const long long b = static_cast<long long>(ref_fps);
+        const double common = static_cast<double>(a) * static_cast<double>(b) /
+                              static_cast<double>(std::gcd(a, b));
+        return std::min(common, max_fps);
+    }
+    return max_fps;
+}
+
+cvvdp_status cvvdp_receive_heatmap_frame(cvvdp_session *session,
+                                         cvvdp_heatmap_frame *heatmap_frame) {
+    clear_error();
+    if (session == nullptr || heatmap_frame == nullptr) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the session or heatmap_frame is NULL");
+    }
+    cvvdp_session &s = *session;
+    if (s.heatmap == CVVDP_HEATMAP_NONE) {
+        return fail(CVVDP_ERROR_STATE, "the session's config has no heatmap");
+    }
+    s.given = Halide::Runtime::Buffer<uint8_t, 3>();  // the last one handed out is freed
+    if (s.heatmaps.empty()) {
+        return s.finished ? CVVDP_END : CVVDP_AGAIN;
+    }
+    s.given = std::move(s.heatmaps.front());
+    s.heatmaps.pop_front();
+    heatmap_frame->frame = s.heatmaps_received++;
+    heatmap_frame->width = s.given.width();
+    heatmap_frame->height = s.given.height();
+    heatmap_frame->rgb = s.given.data();
+    heatmap_frame->stride = static_cast<ptrdiff_t>(s.given.dim(1).stride());  // bytes: uint8
+    return CVVDP_OK;
+}
+
+cvvdp_status cvvdp_session_distogram(cvvdp_session *session, cvvdp_distogram *distogram) {
+    clear_error();
+    if (session == nullptr || distogram == nullptr) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the session or distogram is NULL");
+    }
+    const cvvdp_session &s = *session;
+    if (!s.distogram) {
+        return fail(CVVDP_ERROR_STATE, "the session's config didn't ask for the distogram");
+    }
+    if (!s.finished) {
+        return fail(CVVDP_ERROR_STATE, "the distogram is only there after cvvdp_session_finish");
+    }
+    distogram->frames = static_cast<int>(s.q_per_frame.size());
+    distogram->channels = s.channels;
+    distogram->bands = static_cast<int>(s.bands.size());
+    distogram->band_frequencies = s.bands.data();
+    distogram->q = s.band_q.data();
+    for (int i = 0; i < 4; i++) {
+        distogram->baseband_weight[i] = s.version->baseband_weight[i];
+    }
+    distogram->ch_chrom_w = cvvdp::kChChromW;
+    distogram->ch_trans_w = s.version->ch_trans_w;
+    distogram->jod_a = s.version->jod_a;
+    distogram->jod_exp = s.version->jod_exp;
+    return CVVDP_OK;
+}

@@ -1,6 +1,6 @@
 # Turns data/cvvdp_versions.json into a C++ header defining
 #   inline constexpr cvvdp::VersionParams kVersions[] = { ... };
-# (VersionParams is declared in src/cvvdp_params.h.) Runs at configure time,
+# (VersionParams is declared in src/lib/cvvdp_params.h.) Runs at configure time,
 # and CMake re-runs it automatically whenever the JSON file changes.
 
 # Appends "/* key */ value," for a single number of version `index`.

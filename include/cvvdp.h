@@ -32,8 +32,10 @@
  *                  every default, so callers set only what they change. One
  *                  config can be used for many sessions.
  *
- *   cvvdp_format   The video's size, frame rate and pixel format (Y'CbCr
+ *   cvvdp_format   A video's size, frame rate and pixel format (Y'CbCr
  *                  4:2:0, 4:2:2, 4:4:4 or RGB; 8-16 bit; BT.709 or BT.2020).
+ *                  Test and reference each have one: the same size and
+ *                  frame rate, but the pixel formats may differ.
  *
  *   cvvdp_session  One test-against-reference comparison. Frames are pushed
  *                  in one pair at a time (streaming: only the last few frames
@@ -45,6 +47,8 @@
  *
  * Outputs:
  *   - the JOD: from cvvdp_session_finish.
+ *   - each frame's quality Q (before pooling over frames): read after
+ *     cvvdp_session_finish.
  *   - distogram data (each frame's quality per channel and spatial band, what
  *     the official distogram is drawn from): read after cvvdp_session_finish.
  *   - heatmap frames (per-pixel maps of the differences): received while the
@@ -86,7 +90,8 @@
  *                                 .layout = CVVDP_YUV420, .bit_depth = 10,
  *                                 .colour_space = CVVDP_BT2020 };
  *
- *     cvvdp_session *session = cvvdp_session_open(ctx, &hdr_config, &hdr_format);
+ *     // NULL reference format: the same as the test's
+ *     cvvdp_session *session = cvvdp_session_open(ctx, &hdr_config, &hdr_format, NULL);
  *
  *     cvvdp_frame test, ref;
  *     cvvdp_heatmap_frame heatmap_frame;
@@ -114,7 +119,7 @@
  *                                 .colour_space = CVVDP_BT709 };
  *
  *     cvvdp_frame test_frames[50], ref_frames[50];      // filled in by the caller
- *     session = cvvdp_session_open(ctx, &sdr_config, &sdr_format);
+ *     session = cvvdp_session_open(ctx, &sdr_config, &sdr_format, NULL);
  *     cvvdp_push_frames(session, test_frames, ref_frames, 50);
  *     jod = cvvdp_session_finish(session);
  *     printf("SDR video JOD: %.4f\n", jod);
@@ -132,12 +137,16 @@
 
 #include <stddef.h> /* ptrdiff_t, size_t */
 
-/* CVVDP_API marks the functions the library exports (needed for a Windows
- * DLL; nothing elsewhere). */
+/* CVVDP_API marks the functions the library exports: a Windows DLL exports
+ * only these; on Linux and macOS the library is built with everything else
+ * hidden, so its Halide runtime can't clash with another one in the same
+ * program (e.g. Python's halide package). */
 #if defined(_WIN32) && defined(CVVDP_BUILDING_SHARED)
 #define CVVDP_API __declspec(dllexport)
 #elif defined(_WIN32) && defined(CVVDP_USING_SHARED)
 #define CVVDP_API __declspec(dllimport)
+#elif defined(__GNUC__) && defined(CVVDP_BUILDING_SHARED)
+#define CVVDP_API __attribute__((visibility("default")))
 #else
 #define CVVDP_API
 #endif
@@ -220,6 +229,16 @@ typedef enum cvvdp_heatmap_type {
     CVVDP_HEATMAP_SUPRA_THRESHOLD    /* 0-3 JOD */
 } cvvdp_heatmap_type;
 
+/* Scaling the frames to the display's resolution before comparing (as the
+ * program's --full-screen-resize), with this filter. */
+typedef enum cvvdp_resize {
+    CVVDP_RESIZE_NONE = 0,     /* compare at the video's own size */
+    CVVDP_RESIZE_NEAREST,
+    CVVDP_RESIZE_BILINEAR,
+    CVVDP_RESIZE_BICUBIC,
+    CVVDP_RESIZE_AREA
+} cvvdp_resize;
+
 /* How to score a comparison. Fill it with cvvdp_config_init, then change
  * only what's needed. The strings are copied when a session is opened, so
  * they only need to live until then. */
@@ -232,6 +251,8 @@ typedef struct cvvdp_config {
     double pix_per_deg;       /* pixels per degree of visual angle instead of the
                                  display's (--pix-per-deg); 0 (default): the display's */
     cvvdp_temporal_padding temporal_padding;  /* --temp-padding; default: the release's */
+    cvvdp_resize resize;      /* default CVVDP_RESIZE_NONE; otherwise frames whose
+                                 size differs from the display's are scaled to it */
 
     /* Extra outputs (they don't change the JOD). */
     cvvdp_heatmap_type heatmap;  /* default CVVDP_HEATMAP_NONE; receive the frames
@@ -259,19 +280,23 @@ typedef enum cvvdp_colour_space {
     CVVDP_BT2020
 } cvvdp_colour_space;
 
-/* A video's format; test and reference must both have it. */
+/* A video's format. Test and reference must have the same width, height and
+ * fps; their layout, bit depth and colour space may differ (e.g. a PNG
+ * sequence against an H.264 video). To compare videos with different frame
+ * rates, see cvvdp_get_resample_rate. */
 typedef struct cvvdp_format {
     int width, height;                /* in pixels */
     double fps;                       /* frames per second; ignored for an image */
     cvvdp_layout layout;
-    int bit_depth;                    /* 8 to 16 */
+    int bit_depth;                    /* Y'CbCr: 8 to 16; RGB: 8 or 16 */
     cvvdp_colour_space colour_space;
 } cvvdp_format;
 
 /* One frame in memory, as a decoder gives it: display-encoded values (not
  * linear), limited range for Y'CbCr, full range for RGB. Samples are 1 byte
- * (bit depth 8) or 2 bytes (9-16 bits, the value in the low bits, as FFmpeg's
- * yuv420p10le etc.), in the machine's byte order.
+ * (bit depth 8) or 2 bytes, in the machine's byte order: for Y'CbCr of 9-16
+ * bits the value in the low bits (as FFmpeg's yuv420p10le etc.); 16-bit RGB
+ * uses the full 0-65535 range (as FFmpeg's rgb48 and 16-bit PNGs).
  *   planes[0..2]   Y', Cb, Cr; for RGB only planes[0] is used
  *   strides[0..2]  bytes from one row of the plane to the next (may be more
  *                  than the row's width, for padding)
@@ -286,14 +311,25 @@ typedef struct cvvdp_frame {
 
 typedef struct cvvdp_session cvvdp_session; /* opaque */
 
-/* Opens a session: one comparison of a test against a reference, both in
- * `format`, scored as `config` says (null: all defaults). Allocates its memory
- * on the context's device (at 4K, its ring buffers alone are about 850 MB).
+/* Opens a session: one comparison of a test (in test_format) against a
+ * reference (in ref_format; NULL: the same as test_format), scored as
+ * `config` says (NULL: all defaults). Allocates its memory on the context's
+ * device (at 4K, its ring buffers alone are about 850 MB).
  * Returns the new session, or NULL if it fails: e.g. an unknown display, out
  * of GPU memory, or (CVVDP_ERROR_UNSUPPORTED) a heatmap asked for when the
  * library was built without them. */
 CVVDP_API cvvdp_session *cvvdp_session_open(cvvdp_context *ctx, const cvvdp_config *config,
-                                            const cvvdp_format *format);
+                                            const cvvdp_format *test_format,
+                                            const cvvdp_format *ref_format);
+
+/* What the session compares, as text, e.g.
+ *   ColorVideoVDP v0.6.0, 75.4 [pix/deg], Lpeak=200, Lblack=0.5979 [cd/m^2], (standard_4k)
+ *   Compared at 3840x2160, 60 fps; temporal filter 17 frames, symmetric padding
+ *   Spatial bands: 9; peaks (cycles/degree): ...
+ * one item per line, for printing (after finish it also says if the session
+ * was scored as an image). Belongs to the session; valid until the next call
+ * on it. */
+CVVDP_API const char *cvvdp_session_info(const cvvdp_session *session);
 
 /* Adds the next test frame and its reference frame. The frames are copied
  * (to the GPU, on a GPU), so the caller can reuse them as soon as this
@@ -319,6 +355,25 @@ CVVDP_API double cvvdp_session_finish(cvvdp_session *session);
 
 /* Frees the session (finished or not), and everything read from it. */
 CVVDP_API void cvvdp_session_close(cvvdp_session *session);
+
+/* Each frame's quality Q, before pooling over frames (the JOD comes from
+ * these), after cvvdp_session_finish: *q points to *frames values (1 for an
+ * image), owned by the session and valid until cvvdp_session_close. */
+CVVDP_API cvvdp_status cvvdp_session_frame_q(cvvdp_session *session, const float **q,
+                                             int *frames);
+
+/* ---- Different frame rates ----------------------------------------------------------- */
+
+/* The rate to compare a test at test_fps with a reference at ref_fps, as the
+ * official --temp-resample chooses it: for whole-number rates the smallest
+ * rate both divide into (test_fps * ref_fps / gcd), at most max_fps (the
+ * official default is 166); otherwise max_fps. Returns 0 if either rate is
+ * above max_fps.
+ * The caller then pushes one pair per step i at that rate R, each side's
+ * frame floor((i + 0.5) * fps / R) (the frame showing at the middle of the
+ * step; frames repeat when R is higher than the video's rate), and sets both
+ * formats' fps to R. */
+CVVDP_API double cvvdp_get_resample_rate(double test_fps, double ref_fps, double max_fps);
 
 /* ---- Heatmaps ------------------------------------------------------------------------ */
 
@@ -367,9 +422,10 @@ CVVDP_API cvvdp_status cvvdp_session_distogram(cvvdp_session *session,
 
 /* ---- Threads ------------------------------------------------------------------------- *
  *
- * A context and its sessions are used by one thread at a time. Two contexts
- * may be used by two threads at once (e.g. one per GPU). The library looks
- * after what the GPU runtime shares across the whole program.
+ * A context and its sessions are used by one thread at a time. For now only
+ * one GPU can be used at once: Halide's CUDA runtime keeps one CUDA context
+ * for the whole program, so creating a context on a second CUDA GPU while
+ * one exists fails (CVVDP_ERROR_DEVICE).
  */
 
 #ifdef __cplusplus

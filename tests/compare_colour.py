@@ -32,14 +32,16 @@ REPO = Path(__file__).resolve().parent.parent
 
 # Displays covering each EOTF used by the official display models, with the
 # largest allowed error relative to each channel's largest value. Halide and
-# PyTorch both compute in float32 and agree to ~1e-6, except for PQ: its
-# pow(V, 1/78.84) then pow(..., 6.28) magnifies float32 rounding, and both
-# implementations are ~6e-5 from a float64 computation (so ~1e-4 apart).
+# PyTorch both compute in float32 and agree to ~1e-6 (~1e-4 for PQ, whose
+# pow(V, 1/78.84) then pow(..., 6.28) magnifies float32 rounding), but the
+# colour pipelines store their output as float16 (the ring buffers' type),
+# which rounds each value by up to 4.9e-4 of itself. So the limit is just
+# above that rounding, for every display.
 DISPLAYS = {
-    "standard_4k": 1e-5,          # sRGB
-    "standard_hdr_pq": 2e-4,      # PQ
-    "standard_hdr_hlg": 1e-5,     # HLG
-    "standard_hdr_linear": 1e-5,  # linear
+    "standard_4k": 1e-3,          # sRGB
+    "standard_hdr_pq": 1e-3,      # PQ
+    "standard_hdr_hlg": 1e-3,     # HLG
+    "standard_hdr_linear": 1e-3,  # linear
 }
 
 # Generated clips: name -> (pixel format, tag as BT.2020?).

@@ -7,17 +7,21 @@
 // image with x varying fastest. Prints how it read the video:
 // "<width> <height> <bit depth> <chroma subsampling x><chroma subsampling y> (1/0) <bt709|bt2020>".
 
+#include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
-#include <limits>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "HalideBuffer.h"
-#include "cvvdp_colour_yuv_u16.h"
-#include "cvvdp_colour_yuv_u8.h"
+#include "HalideRuntime.h"  // halide_float16_bits_to_float
+#include "cvvdp_colour_yuv_cpu_u16.h"
+#include "cvvdp_colour_yuv_cpu_u8.h"
 #include "cvvdp_params.h"  // cvvdp::ResizeMode
 #include "display_model.h"
+#include "temporal.h"      // cvvdp::kRingType
 #include "video_reader.h"
 
 int main(int argc, char **argv) {
@@ -49,19 +53,25 @@ int main(int argc, char **argv) {
 
     Halide::Runtime::Buffer<float, 2> rgb2dkl = cvvdp::rgb2dkl_buffer(*display);
 
-    // A small 3-slot ring, written the way main does it: the output is a slice
-    // (one slot) of the ring. The ring starts as NaN so we can check that
-    // exactly the sliced slot was written.
+    // A small 3-slot ring, written the way the library does it: float16 (as
+    // the colour pipelines output, cvvdp::kRingType), and the output is a
+    // slice (one slot) of the ring. The ring starts as NaN so we can check
+    // that exactly the sliced slot was written. Its samples are read as their
+    // 16-bit patterns (the runtime has no float16 type).
     const int slots = 3;
     const int write_ring_index = 1;
-    Halide::Runtime::Buffer<float, 4> test_ring(reader->width(), reader->height(), 3, slots);
-    test_ring.fill(std::numeric_limits<float>::quiet_NaN());
-    Halide::Runtime::Buffer<float, 3> test_ring_write_slot = test_ring.sliced(3, write_ring_index);
+    Halide::Runtime::Buffer<void, 4> test_ring(cvvdp::kRingType, reader->width(), reader->height(),
+                                               3, slots);
+    uint16_t *ring_bits = static_cast<uint16_t *>(test_ring.data());
+    const size_t slot_size = static_cast<size_t>(reader->width()) * reader->height() * 3;
+    const uint16_t float16_nan = 0x7e00;
+    std::fill(ring_bits, ring_bits + slot_size * slots, float16_nan);
+    Halide::Runtime::Buffer<void, 3> test_ring_write_slot = test_ring.sliced(3, write_ring_index);
     const bool chroma_subsampling_x = reader->chroma_subsampling() != ChromaSubsampling::Yuv444;
     const bool chroma_subsampling_y = reader->chroma_subsampling() == ChromaSubsampling::Yuv420;
     const bool bt2020 = reader->color_matrix() == ColorMatrix::Bt2020;
-    decltype(&cvvdp_colour_yuv_u8) colour =
-        reader->bit_depth() > 8 ? cvvdp_colour_yuv_u16 : cvvdp_colour_yuv_u8;
+    decltype(&cvvdp_colour_yuv_cpu_u8) colour =
+        reader->bit_depth() > 8 ? cvvdp_colour_yuv_cpu_u16 : cvvdp_colour_yuv_cpu_u8;
     const int err = colour(frame.y, frame.u, frame.v, reader->bit_depth(), chroma_subsampling_x,
                            chroma_subsampling_y, bt2020, static_cast<int>(cvvdp::ResizeMode::None),
                            static_cast<int>(display->eotf), display->y_peak, display->y_black,
@@ -72,10 +82,12 @@ int main(int argc, char **argv) {
     }
 
     // The written slot must have no NaNs left, and the others must be untouched.
+    // (A fresh ring is dense, slot last: slot k is slot_size samples from k * slot_size.)
     for (int slot = 0; slot < slots; slot++) {
-        const Halide::Runtime::Buffer<float, 3> view = test_ring.sliced(3, slot);
         int nans = 0;
-        view.for_each_value([&](float v) { nans += std::isnan(v) ? 1 : 0; });
+        for (size_t i = 0; i < slot_size; i++) {
+            nans += std::isnan(halide_float16_bits_to_float(ring_bits[slot * slot_size + i])) ? 1 : 0;
+        }
         const bool expect_written = slot == write_ring_index;
         if ((nans == 0) != expect_written) {
             std::fprintf(stderr, "error: ring slot %d %s\n", slot,
@@ -89,9 +101,12 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "error: can't write '%s'\n", argv[3]);
         return 1;
     }
-    // One slot of a freshly allocated ring is dense in exactly this order (x, y, c).
-    std::fwrite(test_ring_write_slot.data(), sizeof(float),
-                test_ring_write_slot.number_of_elements(), out);
+    // The written slot, in its own order (x, y, c), as float32.
+    std::vector<float> values(slot_size);
+    for (size_t i = 0; i < slot_size; i++) {
+        values[i] = halide_float16_bits_to_float(ring_bits[write_ring_index * slot_size + i]);
+    }
+    std::fwrite(values.data(), sizeof(float), values.size(), out);
     std::fclose(out);
     std::printf("%d %d %d %d%d %s\n", reader->width(), reader->height(), reader->bit_depth(),
                 chroma_subsampling_x ? 1 : 0, chroma_subsampling_y ? 1 : 0,
