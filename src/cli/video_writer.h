@@ -1,12 +1,15 @@
-// VideoWriter: encodes 8-bit RGB frames into an H.264 video (the --heatmap
-// video), as the official writer (pycvvdp/video_writer.py, SDR mode) does:
-// RGB -> Y'CbCr 4:2:0 with the BT.709 matrix, limited range, tagged BT.709
-// primaries and sRGB transfer. Both use libx264 (so FFmpeg must be built with
-// it, which makes it GPL); the official at CRF 10, this at a fixed bitrate of
-// 0.1 bits per pixel per frame, high enough that the compression doesn't hide
-// detail.
+// VideoWriter: encodes 8-bit RGB frames into an MPEG-4 video (the --heatmap
+// video), converted as the official writer (pycvvdp/video_writer.py, SDR
+// mode) does: RGB -> Y'CbCr 4:2:0 with the BT.709 matrix, limited range,
+// tagged BT.709 primaries and sRGB transfer.
 //
-// H.264 4:2:0 needs an even width and height: an odd-sized frame gets its last
+// The encoder is FFmpeg's own MPEG-4 Part 2 encoder ("mpeg4"), not H.264 with
+// libx264 as the official uses: it's part of every FFmpeg build and LGPL like
+// the rest of FFmpeg, whereas libx264 is GPL and makes the whole FFmpeg
+// build GPL. It runs at a fixed quality (kQscale) high enough that the
+// compression doesn't hide detail.
+//
+// 4:2:0 needs an even width and height: an odd-sized frame gets its last
 // column and/or row repeated, so the video is 1 pixel wider/taller.
 //
 // FFmpeg types are only forward-declared, as in video_reader.h.
@@ -32,7 +35,7 @@ class VideoWriter {
 public:
     // Creates `path` (the container from its extension, e.g. .mp4) for
     // width x height frames at `fps`. Returns nullopt (after printing why) if
-    // it can't, e.g. FFmpeg was built without libx264.
+    // it can't, e.g. FFmpeg was built without its mpeg4 encoder.
     static std::optional<VideoWriter> open(const std::string &path, int width, int height,
                                            double fps);
 

@@ -6,7 +6,7 @@
     {
       "name": "ffmpeg",
       "default-features": false,
-      "features": ["avcodec", "avformat", "swscale", "x264"]
+      "features": ["avcodec", "avformat", "swscale"]
     },
     "libpng",
     "libjpeg-turbo"

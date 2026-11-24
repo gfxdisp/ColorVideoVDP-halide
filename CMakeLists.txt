@@ -59,8 +59,9 @@ find_package(Halide 22 REQUIRED)
 # enables formats whose CMake targets exist.
 find_package(PNG REQUIRED)
 find_package(JPEG REQUIRED)
-# FFmpeg (libavformat, libavcodec, libavutil, libswscale, with libx264), for
-# reading and writing videos. Like PNG and JPEG:
+# FFmpeg (libavformat, libavcodec, libavutil, libswscale), for reading videos
+# and writing heatmap videos (with FFmpeg's own mpeg4 encoder, so no GPL parts
+# are needed). Like PNG and JPEG:
 #   Windows: from vcpkg (vcpkg.json; the preset uses it from .vcpkg), with
 #     its FindFFMPEG.
 #   Linux: the distribution's packages (Ubuntu: apt install libavformat-dev

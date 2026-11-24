@@ -112,14 +112,14 @@ The program is `build\Release\cvvdp-halide.exe`. vcpkg copies the DLLs it needs 
 `--parallel` lets MSBuild build several pipelines at once, up to the number of CPU cores (without
 it, it builds them one at a time).
 
-**The first configure (`cmake --preset windows`) is slow**: vcpkg builds FFmpeg (with its libx264
-encoder, to write video heatmaps, as the official does), libpng and libjpeg-turbo, which takes a
+**The first configure (`cmake --preset windows`) is slow**: vcpkg builds FFmpeg, libpng and
+libjpeg-turbo, which takes a
 while. It keeps a copy in its cache (in `%LOCALAPPDATA%\vcpkg`), so other build folders, and later
 clones, reuse them instead of building them again.
 
-> **Licence note:** libx264 is GPL-licensed, so vcpkg builds FFmpeg with its GPL parts. The FFmpeg
-> DLLs, and a program distributed with them, then fall under the GPL; this project's own code is
-> MIT.
+> **Licence note:** vcpkg builds FFmpeg without any GPL parts (no libx264: video heatmaps are
+> written with FFmpeg's own MPEG-4 encoder), so its DLLs are LGPL. This project's own code is
+> MIT; the `cvvdp` library doesn't use FFmpeg at all.
 
 **The first build is slow too.** Halide compiles every pipeline ahead of time, for both 8-bit and
 16-bit input. The CPU pipelines take a few minutes each, and the CUDA ones take much longer (40
@@ -161,7 +161,7 @@ Ubuntu doesn't have, comes from pip, into a venv in the repository folder.
 ### 1. Requirements
 
 - **GCC**, **make** and **CMake 3.28 or newer** (Ubuntu 24.04's CMake is 3.28).
-- **FFmpeg** 6 or newer (with libx264, as Ubuntu's has), **libpng** and **libjpeg** development
+- **FFmpeg** 6 or newer, **libpng** and **libjpeg** development
   packages, found with **pkg-config**.
 - **Python 3.12 or newer** with `venv` (Ubuntu 24.04's Python is 3.12), for Halide 22.1.0.
 - For the GPU version, an NVIDIA GPU and its driver, as on Windows. The CUDA toolkit is *not*
@@ -177,7 +177,7 @@ sudo apt install -y build-essential cmake pkg-config python3-venv \
 
 `build-essential` is the compiler and make; `python3-venv` lets Python make venvs; the `-dev`
 packages are the libraries the program is built with: FFmpeg (to read videos, and write video
-heatmaps with its libx264 encoder), libpng and libjpeg (images). Packages that are already
+heatmaps with its MPEG-4 encoder), libpng and libjpeg (images). Packages that are already
 installed are left as they are.
 
 ### 3. Get the code and make the venv

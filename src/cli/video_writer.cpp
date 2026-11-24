@@ -18,9 +18,10 @@ std::string av_error_string(int err) {
     return buf;
 }
 
-// The bitrate: 0.1 bits per pixel per frame (about 25 Mbit/s for 4K at
-// 30 fps).
-constexpr double kBitsPerPixel = 0.1;
+// The encoder's fixed quality: MPEG-4's quantiser scale, 1 (best) to 31.
+// 2 keeps the heatmap's detail (FFmpeg's default, a 200 kbit/s bitrate,
+// would blur it into blocks).
+constexpr int kQscale = 2;
 
 }  // namespace
 
@@ -54,12 +55,11 @@ std::optional<VideoWriter> VideoWriter::open(const std::string &path, int width,
     }
     writer.format_.reset(format);
 
-    // The encoder: H.264 with libx264, as the official (vcpkg: ffmpeg with its
-    // x264 feature; Linux distributions' FFmpeg has it).
-    const AVCodec *codec = avcodec_find_encoder_by_name("libx264");
+    // The encoder: FFmpeg's own MPEG-4 Part 2 encoder (see video_writer.h for
+    // why not H.264).
+    const AVCodec *codec = avcodec_find_encoder_by_name("mpeg4");
     if (codec == nullptr) {
-        std::fprintf(stderr, "error: this FFmpeg has no libx264 encoder (vcpkg: install "
-                     "ffmpeg[x264])\n");
+        std::fprintf(stderr, "error: this FFmpeg has no mpeg4 encoder\n");
         return std::nullopt;
     }
     writer.codec_.reset(avcodec_alloc_context3(codec));
@@ -68,10 +68,13 @@ std::optional<VideoWriter> VideoWriter::open(const std::string &path, int width,
     c->height = writer.coded_height_;
     c->pix_fmt = AV_PIX_FMT_YUV420P;
     // The frame rate as a fraction (e.g. 30000/1001), and one time unit per
-    // frame.
-    c->framerate = av_d2q(fps, 1000000);
+    // frame. (MPEG-4 allows a time base denominator of at most 65535.)
+    c->framerate = av_d2q(fps, 65535);
     c->time_base = av_inv_q(c->framerate);
-    c->bit_rate = static_cast<int64_t>(kBitsPerPixel * width * height * fps);
+    // Fixed quality instead of a bitrate (each frame's quality is set to it
+    // too, in write_frame: the encoder reads it from there).
+    c->flags |= AV_CODEC_FLAG_QSCALE;
+    c->global_quality = FF_QP2LAMBDA * kQscale;
     // The official's tags: BT.709 primaries and matrix, sRGB transfer,
     // limited range.
     c->color_primaries = AVCOL_PRI_BT709;
@@ -81,11 +84,9 @@ std::optional<VideoWriter> VideoWriter::open(const std::string &path, int width,
     if (writer.format_->oformat->flags & AVFMT_GLOBALHEADER) {
         c->flags |= AV_CODEC_FLAG_GLOBAL_HEADER;
     }
-    // (libx264 never drops frames to meet the bitrate: every frame of the
-    // heatmap is kept.)
     err = avcodec_open2(c, codec, nullptr);
     if (err < 0) {
-        std::fprintf(stderr, "error: can't start the H.264 encoder: %s\n",
+        std::fprintf(stderr, "error: can't start the MPEG-4 encoder: %s\n",
                      av_error_string(err).c_str());
         return std::nullopt;
     }
@@ -167,6 +168,7 @@ bool VideoWriter::write_frame(const Halide::Runtime::Buffer<uint8_t, 3> &rgb) {
     sws_scale(scaler_.get(), source, source_stride, 0, coded_height_, frame_->data,
               frame_->linesize);
     frame_->pts = next_pts_++;
+    frame_->quality = codec_->global_quality;  // the fixed quality (see open)
     return encode(frame_.get());
 }
 
