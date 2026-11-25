@@ -1,5 +1,5 @@
 {
-    "__comment": "ColorVideoVDP parameters that differ between the supported versions, copied from the official cvvdp_parameters.json (0.6.0) and cvvdp_parameters-0_5_6.json (dev_0_6_0 branch). Parameters that are the same in both versions are fixed in src/lib/cvvdp_params.h. Two fields are not in the official files, because they describe differences in the official code: bands_below_min_freq (how many spatial bands at or below 0.2 cycles/degree each version's lpyr_dec keeps) and csf_extrapolate (whether the CSF lookup extrapolates above the table's 10000 cd/m^2, as 0.6.0's interp1d_equally_spaced does, or holds the top value, as 0.5.6's interp1q does). CMake turns this file into build/generated/cvvdp_versions.h; the first entry is the default version.",
+    "__comment": "ColorVideoVDP parameters that differ between the supported versions, copied from the official cvvdp_parameters.json (0.6.0) and cvvdp_parameters-0_5_6.json (dev_0_6_0 branch). Parameters that are the same in both versions are fixed in src/lib/cvvdp_params.h. old_band_peaks is the official's (true in cvvdp_parameters-0_5_6.json; 0.6.0's file leaves it out, which means false): whether the spatial bands' peak frequencies come from the original paper's formula or from 0.6.0's table of measured peaks. Two fields are not in the official files, because they describe differences in the official code: bands_below_min_freq (how many spatial bands at or below 0.2 cycles/degree each version's lpyr_dec keeps) and csf_extrapolate (whether the CSF lookup extrapolates above the table's 10000 cd/m^2, as 0.6.0's interp1d_equally_spaced does, or holds the top value, as 0.5.6's interp1q does). CMake turns this file into build/generated/cvvdp_versions.h; the first entry is the default version.",
     "versions": [
         {
             "version": "0.6.0",
@@ -43,7 +43,8 @@
             "lum_adapt_reference": false,
             "temporal_padding": "symmetric",
             "bands_below_min_freq": 0,
-            "csf_extrapolate": true
+            "csf_extrapolate": true,
+            "old_band_peaks": false
         },
         {
             "version": "0.5.6",
@@ -87,7 +88,8 @@
             "lum_adapt_reference": true,
             "temporal_padding": "repeat",
             "bands_below_min_freq": 2,
-            "csf_extrapolate": false
+            "csf_extrapolate": false,
+            "old_band_peaks": true
         }
     ]
 }

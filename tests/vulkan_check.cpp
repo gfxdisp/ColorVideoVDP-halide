@@ -178,7 +178,8 @@ int main(int argc, char **argv) {
     // ---- C: the frame pipeline on CPU-filled rings. ----
     const cvvdp::VersionParams &version = cvvdp::kVersions[0];
     const std::vector<double> bands =
-        cvvdp::band_frequencies(width, height, display->ppd, version.bands_below_min_freq);
+        cvvdp::band_frequencies(width, height, display->ppd, version.bands_below_min_freq,
+                                version.old_band_peaks);
     Halide::Runtime::Buffer<float, 3> csf_curves =
         cvvdp::csf_curves(bands, version.sensitivity_correction);
     cvvdp::MaskingParams masking = cvvdp::masking_params(version);

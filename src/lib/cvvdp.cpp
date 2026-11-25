@@ -1254,7 +1254,7 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
 
     // Stage 5: the spatial bands, and the model's inputs from them.
     s->bands = cvvdp::band_frequencies(s->width, s->height, s->display.ppd,
-                                       version->bands_below_min_freq);
+                                       version->bands_below_min_freq, version->old_band_peaks);
     if (s->bands.empty()) {
         fail(CVVDP_ERROR_ARGUMENT, "%dx%d is too small to compare", s->width, s->height);
         destroy_session(s);

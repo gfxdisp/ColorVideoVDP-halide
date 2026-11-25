@@ -90,7 +90,8 @@ int main(int argc, char **argv) {
     const int height = test->height();
     const int fl = cvvdp::temporal_filter_length(test->frames_per_second());
     const std::vector<double> bands =
-        cvvdp::band_frequencies(width, height, display->ppd, version->bands_below_min_freq);
+        cvvdp::band_frequencies(width, height, display->ppd, version->bands_below_min_freq,
+                                version->old_band_peaks);
     if (bands.empty()) {
         std::fprintf(stderr, "error: the video is too small for any spatial bands\n");
         return 1;

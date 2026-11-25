@@ -27,7 +27,7 @@ OFFICIAL_DIR = REPO / "build" / "official"
 OFFICIAL = {
     "0.5.7": "cvvdp==0.5.7",
     "0.6.0": "git+https://github.com/gfxdisp/ColorVideoVDP.git"
-             "@e18dd6e8623283413786dfe183547fa9d8cc08bb",  # dev_0_6_0, 1 Nov 2026
+             "@925b23e4335d7dd5b97260bfe71caf24698856aa",  # dev_0_6_0, 21 Nov 2026 (the measured band peaks)
 }
 
 

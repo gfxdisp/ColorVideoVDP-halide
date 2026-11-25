@@ -37,7 +37,7 @@ int main(int argc, char **argv) {
             const int width = std::atoi(argv[i]);
             const int height = std::atoi(argv[i + 1]);
             const std::vector<double> frequencies = cvvdp::band_frequencies(
-                width, height, params->ppd, version->bands_below_min_freq);
+                width, height, params->ppd, version->bands_below_min_freq, version->old_band_peaks);
             std::printf("%s %d %d %.17g %zu", model.name, width, height, params->ppd,
                         frequencies.size());
             for (double frequency : frequencies) {

@@ -68,6 +68,10 @@ struct VersionParams {
     // the last segment (0.6.0's interp1d_equally_spaced); false: hold the
     // top value (0.5.6's interp1q). Not in the official parameter files.
     bool csf_extrapolate;
+    // The spatial bands' peak frequencies (the official's old_band_peaks):
+    // true: the original paper's formula (0.5.6); false: 0.6.0's table of
+    // measured peaks. See band_frequencies() in bands.h.
+    bool old_band_peaks;
 };
 
 // Parameters shared by both versions.
