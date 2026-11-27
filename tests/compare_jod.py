@@ -6,15 +6,15 @@ with the official code. Images have one Q, before image_int. A case passes
 when its JOD is within --jod-tolerance of the official JOD; the largest
 per-frame Q difference is printed but doesn't decide pass/fail.
 
-The official code: our version 0.5.6 is checked against the official release
-0.5.7 (the same model parameters; 0.5.7 only renamed it), and 0.6.0 against
-the official dev_0_6_0 branch, both installed into build/official/ by
-tests/install_official.py. Each case runs in its own process
-(tests/run_official.py) with that version's folder on PYTHONPATH, since both
-are the package pycvvdp. Each uses its own parameters and temporal padding
-(0.5.7 replicate, 0.6.0 symmetric). 0.5.7's gausspyr_reduce is patched in
-memory to use the correct mirrored right edge, which we use (see
-compare_pyramid.py); the 0.6.0 branch has it fixed already.
+The official code: our version 0.5.6 is checked against the official 0.5.7
+(the same model parameters; 0.5.7 only renamed it), and 0.6.0 against the
+official dev_0_6_0 branch, both installed into build/official/ by
+tests/install_official.py. The 0.5.7 there is the official main branch, not
+the release on PyPI: main has the fix for the release's pyramid right-edge
+bug (see compare_pyramid.py), as the 0.6.0 branch does, so neither is
+patched. Each case runs in its own process (tests/run_official.py) with that
+version's folder on PYTHONPATH, since both are the package pycvvdp. Each uses
+its own parameters and temporal padding (0.5.7 replicate, 0.6.0 symmetric).
 Videos are read with the official video_source_file (FFmpeg), so the official
 decodes them its own way; it needs ffmpeg/ffprobe (--ffmpeg-dir).
 
@@ -75,7 +75,7 @@ import numpy as np
 REPO = Path(__file__).resolve().parent.parent
 OFFICIAL_DIR = REPO / "build" / "official"
 # Our version -> (official folder in OFFICIAL_DIR, patch its pyramid edge bug).
-OFFICIAL = {"0.5.6": ("0.5.7", True), "0.6.0": ("0.6.0", False)}
+OFFICIAL = {"0.5.6": ("0.5.7", False), "0.6.0": ("0.6.0", False)}
 DEFAULT_FFMPEG_DIR = Path.home() / "miniconda3" / "envs" / "cvvdp" / "Library" / "bin"
 
 # ---- The cases -----------------------------------------------------------------

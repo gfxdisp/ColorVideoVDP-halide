@@ -7,9 +7,13 @@ environment side by side. Each is installed without its dependencies
 tests/requirements.txt). compare_jod.py runs each one in its own process,
 with its folder first on the search path (tests/run_official.py).
 
-    0.5.7  the release on PyPI (package cvvdp)
+    0.5.7  the official repository's main branch, at a fixed commit: the 0.5.7
+           release (still its version number) plus fixes since, among them the
+           pyramid's right-edge bug (see compare_pyramid.py), which the
+           release on PyPI still has
     0.6.0  not released yet: the official repository's dev_0_6_0 branch, at a
-           fixed commit so the results don't change under us
+           fixed commit
+Each is pinned to a commit so the results don't change under us.
 
 Usage (once, or again to reinstall):
     .venv\\Scripts\\python tests/install_official.py
@@ -25,7 +29,8 @@ OFFICIAL_DIR = REPO / "build" / "official"
 
 # Folder name -> what pip installs.
 OFFICIAL = {
-    "0.5.7": "cvvdp==0.5.7",
+    "0.5.7": "git+https://github.com/gfxdisp/ColorVideoVDP.git"
+             "@5dc1e27af6e8d2d21616e801afcf7c77b9dd1999",  # main, 20 Nov 2026
     "0.6.0": "git+https://github.com/gfxdisp/ColorVideoVDP.git"
              "@925b23e4335d7dd5b97260bfe71caf24698856aa",  # dev_0_6_0, 21 Nov 2026 (the measured band peaks)
 }

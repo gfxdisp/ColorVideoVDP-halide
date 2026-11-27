@@ -10,7 +10,8 @@ meant to be run by hand, but it can be:
     .venv\\Scripts\\python tests/run_official.py --test T --ref R --display standard_4k
 
 --fix-pyramid patches gausspyr_reduce's right-edge bug, in memory only (see
-compare_pyramid.py): 0.5.7 has the bug, the 0.6.0 branch has it fixed.
+compare_pyramid.py): the 0.5.7 release on PyPI has the bug; the official
+main branch (build/official/0.5.7) and the 0.6.0 branch have it fixed.
 """
 
 import argparse
