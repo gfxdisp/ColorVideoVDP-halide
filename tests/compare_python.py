@@ -1,0 +1,339 @@
+"""Check the Python bindings (python/cvvdp_halide) against the official
+PyTorch ColorVideoVDP.
+
+Each case is a test/reference pair of arrays in memory. The bindings score it
+(cvvdp_halide.predict, and for videos also frame by frame with push()), and
+the official scores the same pixels with its predict() on arrays: our 0.5.6
+against the official main branch, 0.6.0 against dev_0_6_0, both installed in
+build/official/ by tests/install_official.py. The official runs in its own
+process per version (both are the package pycvvdp), with the arrays passed as
+.npy files in --work-dir.
+
+What's covered: uint8, uint16, float16 and float32 frames; numpy H x W x C and
+torch C x H x W (planar: the library copies it into interleaved order) and a
+flipped view (negative strides); test and reference in different types and
+layouts; float display-encoded values on SDR and PQ displays, and linear
+values (cd/m^2) on standard_hdr_linear; OpenEXR files read by the program
+(cvvdp-halide, half and float EXR) against the official reading them with
+pyexr; a short video, streamed and all at once, also from a GPU tensor; and a
+display read from a --config-paths folder.
+
+Usage:
+    python tests/compare_python.py build/Release/cvvdp.dll [--exe build/Release/cvvdp-halide.exe]
+"""
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+OFFICIAL_DIR = REPO / "build" / "official"
+# Our version -> the official's folder in OFFICIAL_DIR.
+OFFICIAL = {"0.5.6": "0.5.7", "0.6.0": "0.6.0"}
+# Our version -> the release name the library takes.
+RELEASE = {"0.5.6": "0.5.7", "0.6.0": "0.6.0"}
+
+
+# ---- The official, in its own process ---------------------------------------------------
+
+def official_worker(cases_file):
+    """Runs every case in cases_file (JSON) with the official pycvvdp first
+    on sys.path, and prints the JODs as JSON."""
+    import numpy as np
+    import torch
+    import pycvvdp
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    metrics = {}
+    results = {}
+    for case in json.loads(Path(cases_file).read_text()):
+        display = case["display"]
+        if display not in metrics:
+            metrics[display] = pycvvdp.cvvdp(display_name=display, device=device, quiet=True)
+        test = np.load(case["test"])
+        ref = np.load(case["ref"])
+        with torch.no_grad():
+            jod, _ = metrics[display].predict(test, ref, dim_order=case["dims"],
+                                              frames_per_second=case["fps"])
+        results[case["name"]] = float(jod)
+    print(json.dumps({"pycvvdp": pycvvdp.__file__, "results": results}))
+
+
+def run_official(version, cases, work_dir):
+    """The official's JOD for each case (a dict by name)."""
+    cases_file = work_dir / f"official_cases_{version}.json"
+    cases_file.write_text(json.dumps(cases))
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(OFFICIAL_DIR / OFFICIAL[version])
+    result = subprocess.run([sys.executable, __file__, "--official-worker", str(cases_file)],
+                            capture_output=True, text=True, env=env)
+    if result.returncode != 0:
+        sys.exit(f"the official {version} failed:\n{result.stderr}")
+    output = json.loads(result.stdout.strip().splitlines()[-1])
+    folder = str(OFFICIAL_DIR / OFFICIAL[version])
+    if not output["pycvvdp"].startswith(folder):
+        sys.exit(f"the official {version} came from {output['pycvvdp']}, not {folder}")
+    return output["results"]
+
+
+# ---- The cases -------------------------------------------------------------------------
+
+def srgb_to_linear(v):
+    import numpy as np
+    return np.where(v > 0.04045, ((v + 0.055) / 1.055) ** 2.4, v / 12.92)
+
+
+def make_cases(work_dir):
+    """The cases: (name, version, display, fps, test, ref, test dims, ref dims, official arrays
+    and dims). Each test/ref is what the bindings get; the official gets the
+    HWC (FHWC) numpy arrays saved for it."""
+    import numpy as np
+    import torch
+    from PIL import Image, ImageEnhance
+
+    rng = np.random.default_rng(0)
+    parrot_image = Image.open(REPO / "images" / "parrot.jpg").convert("RGB")
+    parrot = np.asarray(parrot_image)
+    noisy = np.clip(parrot.astype(np.float32) + rng.normal(0, 8, parrot.shape), 0, 255)
+    noisy = np.rint(noisy).astype(np.uint8)
+    desaturated = np.asarray(ImageEnhance.Color(parrot_image).enhance(0.5))
+
+    cases = []
+
+    def add(name, version, display, test, ref, test_dims, ref_dims, official_test,
+            official_ref, official_dims, fps=0):
+        cases.append(dict(name=name, version=version, display=display, fps=fps, test=test,
+                          ref=ref, test_dims=test_dims, ref_dims=ref_dims,
+                          official_test=official_test, official_ref=official_ref,
+                          official_dims=official_dims))
+
+    for version in ("0.5.6", "0.6.0"):
+        v = version
+        # Integer images, numpy HWC.
+        add(f"uint8-HWC-v{v}", v, "standard_4k", noisy, parrot, "HWC", "HWC", noisy, parrot, "HWC")
+        add(f"uint16-HWC-v{v}", v, "standard_4k", noisy.astype(np.uint16) * 257,
+            parrot.astype(np.uint16) * 257, "HWC", "HWC", noisy.astype(np.uint16) * 257,
+            parrot.astype(np.uint16) * 257, "HWC")
+        # Float display-encoded (0..1).
+        t32 = noisy.astype(np.float32) / 255
+        r32 = parrot.astype(np.float32) / 255
+        add(f"float32-HWC-v{v}", v, "standard_4k", t32, r32, "HWC", "HWC", t32, r32, "HWC")
+        add(f"float16-HWC-v{v}", v, "standard_4k", t32.astype(np.float16), r32.astype(np.float16),
+            "HWC", "HWC", t32.astype(np.float16), r32.astype(np.float16), "HWC")
+        # torch C x H x W (planar), and a mix: uint8 HWC test vs float32 CHW ref.
+        tc = torch.from_numpy(np.ascontiguousarray(t32.transpose(2, 0, 1)))
+        rc = torch.from_numpy(np.ascontiguousarray(r32.transpose(2, 0, 1)))
+        add(f"torch-CHW-v{v}", v, "standard_4k", tc, rc, "CHW", "CHW", t32, r32, "HWC")
+        add(f"mixed-uint8HWC-float32CHW-v{v}", v, "standard_4k", noisy, rc, "HWC", "CHW",
+            noisy, r32, "HWC")
+        # A flipped view (negative row stride): the official gets the flipped pixels.
+        add(f"flipped-view-v{v}", v, "standard_4k", desaturated[::-1], parrot[::-1], "HWC",
+            "HWC", np.ascontiguousarray(desaturated[::-1]), np.ascontiguousarray(parrot[::-1]),
+            "HWC")
+        # HDR: PQ-encoded floats, and linear cd/m^2 floats.
+        add(f"float32-PQ-v{v}", v, "standard_hdr_pq", t32 * 0.75, r32 * 0.75, "HWC", "HWC",
+            t32 * 0.75, r32 * 0.75, "HWC")
+        lt = (srgb_to_linear(t32) * 800 + 0.01).astype(np.float32)
+        lr = (srgb_to_linear(r32) * 800 + 0.01).astype(np.float32)
+        add(f"float32-linear-v{v}", v, "standard_hdr_linear", lt, lr, "HWC", "HWC", lt, lr, "HWC")
+
+        # A short video (12 frames, 30 fps): each frame's noise differs.
+        frames = 12
+        crop = parrot[:160, :192]
+        video_ref = np.stack([crop] * frames)
+        video_test = np.clip(video_ref.astype(np.float32) +
+                             rng.normal(0, 6, video_ref.shape), 0, 255)
+        video_test = np.rint(video_test).astype(np.uint8)
+        add(f"video-uint8-FHWC-v{v}", v, "standard_4k", video_test, video_ref, "FHWC", "FHWC",
+            video_test, video_ref, "FHWC", fps=30)
+        vt32 = video_test.astype(np.float32) / 255
+        vr32 = video_ref.astype(np.float32) / 255
+        tensor_t = torch.from_numpy(np.ascontiguousarray(vt32.transpose(0, 3, 1, 2)))
+        tensor_r = torch.from_numpy(np.ascontiguousarray(vr32.transpose(0, 3, 1, 2)))
+        if torch.cuda.is_available():
+            tensor_t = tensor_t.cuda()  # a GPU tensor: copied to the CPU by the bindings
+            tensor_r = tensor_r.cuda()
+        add(f"video-torch-FCHW-v{v}", v, "standard_4k", tensor_t, tensor_r, "FCHW", "FCHW",
+            vt32, vr32, "FHWC", fps=30)
+
+    # Save the official's arrays.
+    for i, case in enumerate(cases):
+        for side in ("test", "ref"):
+            path = work_dir / f"case{i}_{side}.npy"
+            np.save(path, case[f"official_{side}"])
+            case[f"official_{side}_path"] = str(path)
+    return cases
+
+
+def format_for(cv, array, dims):
+    """The bindings' Format for an array (numpy or torch) laid out as dims."""
+    shape = dict(zip(dims, array.shape))
+    dtype = str(array.dtype).replace("torch.", "")
+    sample_type, bits = {"uint8": (cv.UINT, 8), "uint16": (cv.UINT, 16),
+                         "float16": (cv.FLOAT, 16), "float32": (cv.FLOAT, 32)}[dtype]
+    return cv.Format(dims, shape["W"], shape["H"], sample_type, bits)
+
+
+# ---- The checks --------------------------------------------------------------------------
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--official-worker":
+        official_worker(sys.argv[2])
+        return 0
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("library", type=Path, help="the cvvdp library (e.g. build/Release/cvvdp.dll)")
+    parser.add_argument("--exe", type=Path, default=None,
+                        help="cvvdp-halide, for the OpenEXR cases (default: next to the library)")
+    parser.add_argument("--work-dir", type=Path, default=REPO / "build" / "python_cases")
+    parser.add_argument("--tolerance", type=float, default=1e-3,
+                        help="largest allowed JOD difference from the official (default 0.001)")
+    args = parser.parse_args()
+
+    os.environ["CVVDP_LIBRARY"] = str(args.library.resolve())
+    sys.path.insert(0, str(REPO / "python"))
+    import numpy as np
+    import cvvdp_halide as cv
+
+    args.work_dir.mkdir(parents=True, exist_ok=True)
+    exe = args.exe or args.library.resolve().parent / "cvvdp-halide.exe"
+    if not exe.exists():
+        exe = args.library.resolve().parent / "cvvdp-halide"
+    failures = 0
+
+    def report(name, ours, official, extra=""):
+        nonlocal failures
+        diff = ours - official
+        ok = abs(diff) <= args.tolerance
+        failures += not ok
+        print(f"{name:<36} {ours:>9.4f} {official:>9.4f} {diff:>+10.5f}  {'ok' if ok else 'FAIL'}"
+              f"{extra}")
+
+    cases = make_cases(args.work_dir)
+    official = {}
+    for version in ("0.5.6", "0.6.0"):
+        official.update(run_official(version, [
+            dict(name=c["name"], display=c["display"], fps=c["fps"], test=c["official_test_path"],
+                 ref=c["official_ref_path"], dims=c["official_dims"])
+            for c in cases if c["version"] == version], args.work_dir))
+
+    print(f"Library: {args.library}; devices: {' '.join(cv.devices())}")
+    print(f"{'case':<36} {'bindings':>9} {'official':>9} {'diff':>10}")
+    for case in cases:
+        tf = format_for(cv, case["test"], case["test_dims"])
+        rf = format_for(cv, case["ref"], case["ref_dims"])
+        jod, stats = cv.predict(case["test"], case["ref"], tf, rf, fps=case["fps"],
+                                display=case["display"], version=RELEASE[case["version"]])
+        extra = ""
+        if case["fps"] > 0:
+            # The same video pushed frame by frame must give the same JOD.
+            frame_tf = cv.Format(tf.dims.replace("F", ""), tf.width, tf.height, tf.sample_type,
+                                 tf.bit_depth)
+            frame_rf = cv.Format(rf.dims.replace("F", ""), rf.width, rf.height, rf.sample_type,
+                                 rf.bit_depth)
+            with cv.Session(frame_tf, frame_rf, fps=case["fps"], display=case["display"],
+                            version=RELEASE[case["version"]]) as session:
+                for f in range(case["test"].shape[0]):
+                    session.push(case["test"][f], case["ref"][f])
+                streamed, _ = session.finish()
+                device = session.device
+            same = abs(streamed - jod) < 1e-9
+            failures += not same
+            extra = f"  (pushed one by one on {device}: {streamed:.6f}{'' if same else ' DIFFERS'})"
+        if len(stats["Q_per_ch"][0]) != stats["N_frames"] or len(stats["frame_q"]) != stats["N_frames"]:
+            failures += 1
+            extra += "  stats: wrong frame count"
+        report(case["name"], jod, official[case["name"]], extra)
+
+    # OpenEXR files: the program reads them (half and float), the official
+    # reads them with pyexr, as its own image loader does.
+    import pyexr
+    exr_cases = []
+    linear_cases = [c for c in cases if c["name"].startswith("float32-linear")]
+    for case in linear_cases:
+        for precision_name, precision in (("half", pyexr.HALF), ("float", pyexr.FLOAT)):
+            name = f"exr-{precision_name}-{case['name']}"
+            paths = []
+            for side in ("test", "ref"):
+                path = args.work_dir / f"{name}_{side}.exr"
+                pyexr.write(str(path), case[f"official_{side}"], precision=precision)
+                paths.append(path)
+            exr_cases.append((name, case, paths))
+    exr_official = {}
+    for version in ("0.5.6", "0.6.0"):
+        official_cases = []
+        for name, case, paths in exr_cases:
+            if case["version"] != version:
+                continue
+            arrays = []
+            for path in paths:
+                exr = pyexr.open(str(path))
+                array = pyexr.read(str(path), precision=exr.precisions[0])
+                npy = path.with_suffix(".npy")
+                np.save(npy, array)
+                arrays.append(str(npy))
+            official_cases.append(dict(name=name, display=case["display"], fps=0, test=arrays[0],
+                                       ref=arrays[1], dims="HWC"))
+        exr_official.update(run_official(version, official_cases, args.work_dir))
+    for name, case, paths in exr_cases:
+        result = subprocess.run([str(exe), "--test", str(paths[0]), "--ref", str(paths[1]),
+                                 "--display", case["display"], "--metric",
+                                 RELEASE[case["version"]]], capture_output=True, text=True)
+        if result.returncode != 0:
+            failures += 1
+            print(f"{name:<36} FAIL: {result.stderr.strip()}")
+            continue
+        jod = float(next(line.split()[1] for line in result.stdout.splitlines()
+                         if line.startswith("JOD:")))
+        report(name + " (program)", jod, exr_official[name])
+
+    # A display from a --config-paths folder: standard_4k at 1000 cd/m^2,
+    # named my_display, must score as DisplayModel("standard_4k") with
+    # max_luminance 1000.
+    folder = args.work_dir / "config"
+    folder.mkdir(exist_ok=True)
+    models = json.loads((REPO / "data" / "display_models.json").read_text())
+    mine = dict(models["standard_4k"])
+    mine["max_luminance"] = 1000
+    (folder / "display_models.json").write_text(json.dumps({"my_display": mine}))
+    case = cases[0]
+    fmt = format_for(cv, case["test"], "HWC")
+    from_file, _ = cv.predict(case["test"], case["ref"], fmt, fmt, display=cv.DisplayModel(
+        "my_display", config_paths=[folder]))
+    changed = cv.DisplayModel("standard_4k")
+    changed.max_luminance = 1000
+    from_struct, _ = cv.predict(case["test"], case["ref"], fmt, fmt, display=changed)
+    default, _ = cv.predict(case["test"], case["ref"], fmt, fmt)
+    ok = abs(from_file - from_struct) < 1e-9 and abs(from_file - default) > 1e-3
+    failures += not ok
+    print(f"config_paths display: {from_file:.6f}, changed struct {from_struct:.6f}, "
+          f"standard_4k {default:.6f}  {'ok' if ok else 'FAIL'}")
+    ok = "my_display" in cv.displays([folder]) and "my_display" not in cv.displays()
+    failures += not ok
+    print(f"displays() with and without config_paths  {'ok' if ok else 'FAIL'}")
+
+    # Errors come back as CvvdpError with the library's message.
+    try:
+        cv.DisplayModel("no_such_display")
+        failures += 1
+        print("unknown display: no error  FAIL")
+    except cv.CvvdpError as e:
+        ok = "no_such_display" in str(e) and e.status == "ERROR_ARGUMENT"
+        failures += not ok
+        print(f"unknown display: CvvdpError {e.status}  {'ok' if ok else 'FAIL'}")
+    try:
+        cv.predict(case["test"], case["ref"], cv.Format("HWC", fmt.width, fmt.height, cv.UINT, 16),
+                   fmt)
+        failures += 1
+        print("wrong sample type: no error  FAIL")
+    except TypeError as e:
+        print(f"wrong sample type: TypeError ({e})  ok")
+
+    print(f"\n{'all passed' if failures == 0 else f'{failures} FAILED'}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

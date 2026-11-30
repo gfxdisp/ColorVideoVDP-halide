@@ -5,8 +5,9 @@
 //                       4:2:0, 4:2:2 or 4:4:4 format).
 //   cvvdp_colour_rgb_*  An image, or a frame of an RGB video or an image
 //                       sequence, as interleaved R'G'B' (RGBRGB...).
-// Each is built for 8-bit (_u8) and 16-bit (_u16) samples, because the type
-// of a Halide input is fixed when the pipeline is compiled.
+// Each is built for 8-bit (_u8) and 16-bit (_u16) samples, and the RGB one
+// also for float16 (_f16) and float32 (_f32) samples, because the type of a
+// Halide input is fixed when the pipeline is compiled.
 //
 // Stages: 1 input -> display-encoded R'G'B' (0..1); 1b the optional
 // full-screen resize (--full-screen-resize); 2 the display model -> linear
@@ -34,6 +35,7 @@
 #include <functional>
 #include <limits>
 #include <string>
+#include <type_traits>
 
 #include "cvvdp_params.h"     // cvvdp::ResizeMode
 #include "eotf.h"             // cvvdp::Eotf: the values of the eotf input
@@ -202,7 +204,8 @@ Expr resize_1d(const Expr &mode, const Expr &o, const Expr &in_size, const Expr 
 }
 
 // Images and RGB frames: integer RGB -> 0..1 (value / 255 for 8-bit, / 65535
-// for 16-bit), as the official does for uint8/uint16 input.
+// for 16-bit), as the official does for uint8/uint16 input; float RGB is
+// used as it is (max_value 1), as the official does for float arrays.
 template<typename Image>
 Func image_to_rgb(const Image &image, float max_value, const std::string &name) {
     Var x("x"), y("y"), c("c");
@@ -222,10 +225,14 @@ struct VideoRgb {
 
 // unclamped: stage 1's R'G'B' before its clamp to 0..1, at in_width x
 // in_height (from yuv_to_rgb with clamp_result false, or image_to_rgb, whose
-// values are already in 0..1).
+// integer values are already in 0..1).
+// clamp_result: false leaves out the clamp to 0..1, for float input: linear
+// values (cd/m^2) must reach the display model as they are, as in the
+// official (which only clamps inside the display model, for the EOTFs that
+// take 0..1).
 VideoRgb resized_rgb(const Func &unclamped, const Expr &in_width, const Expr &in_height,
                      const Expr &resize_mode, const Expr &out_width, const Expr &out_height,
-                     const std::string &name) {
+                     const std::string &name, bool clamp_result = true) {
     Var x("x"), y("y"), c("c");
 
     // Along x, then along y (the schedule decides where along_x is computed).
@@ -242,7 +249,11 @@ VideoRgb resized_rgb(const Func &unclamped, const Expr &in_width, const Expr &in
     out.resized(x, y, c) = select(resize_mode == static_cast<int>(cvvdp::ResizeMode::None),
                                   unclamped(x, y, c), along_y);
     out.rgb = Func(name + "_rgb_clamped");
-    out.rgb(x, y, c) = clamp(out.resized(x, y, c), 0.0f, 1.0f);
+    if (clamp_result) {
+        out.rgb(x, y, c) = clamp(out.resized(x, y, c), 0.0f, 1.0f);
+    } else {
+        out.rgb(x, y, c) = out.resized(x, y, c);
+    }
     return out;
 }
 
@@ -548,10 +559,14 @@ public:
 
     void generate() {
         const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma};
-        const float max_value = static_cast<float>(std::numeric_limits<T>::max());
+        // Integers are scaled to 0..1 and clamped; floats are used as they are.
+        const bool is_float =
+            std::is_same<T, float>::value || std::is_same<T, Halide::float16_t>::value;
+        const float max_value =
+            is_float ? 1.0f : static_cast<float>(std::numeric_limits<T>::max());
         Func unclamped = image_to_rgb(rgb, max_value, "frame");
         frame_rgb = resized_rgb(unclamped, rgb.dim(0).extent(), rgb.dim(1).extent(), resize_mode,
-                                dkl.dim(0).extent(), dkl.dim(1).extent(), "frame");
+                                dkl.dim(0).extent(), dkl.dim(1).extent(), "frame", !is_float);
         Func colour = rgb_to_dkl(display_model(frame_rgb.rgb, dm, "frame"), rgb2dkl, "frame");
         dkl(x, y, c) = cast(dkl.type(), colour(x, y, c));
     }
@@ -574,12 +589,14 @@ private:
     VideoRgb frame_rgb;
 };
 
-// The 8- and 16-bit versions. (Type aliases, because the registration macro
-// can't take a name containing < >.)
+// The 8- and 16-bit versions, and RGB's float16 and float32 ones. (Type
+// aliases, because the registration macro can't take a name containing < >.)
 using CvvdpColourYuvU8 = CvvdpColourYuv<uint8_t>;
 using CvvdpColourYuvU16 = CvvdpColourYuv<uint16_t>;
 using CvvdpColourRgbU8 = CvvdpColourRgb<uint8_t>;
 using CvvdpColourRgbU16 = CvvdpColourRgb<uint16_t>;
+using CvvdpColourRgbF16 = CvvdpColourRgb<Halide::float16_t>;
+using CvvdpColourRgbF32 = CvvdpColourRgb<float>;
 
 }  // namespace
 
@@ -587,3 +604,5 @@ HALIDE_REGISTER_GENERATOR(CvvdpColourYuvU8, cvvdp_colour_yuv_u8)
 HALIDE_REGISTER_GENERATOR(CvvdpColourYuvU16, cvvdp_colour_yuv_u16)
 HALIDE_REGISTER_GENERATOR(CvvdpColourRgbU8, cvvdp_colour_rgb_u8)
 HALIDE_REGISTER_GENERATOR(CvvdpColourRgbU16, cvvdp_colour_rgb_u16)
+HALIDE_REGISTER_GENERATOR(CvvdpColourRgbF16, cvvdp_colour_rgb_f16)
+HALIDE_REGISTER_GENERATOR(CvvdpColourRgbF32, cvvdp_colour_rgb_f32)

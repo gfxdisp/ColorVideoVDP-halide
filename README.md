@@ -4,7 +4,9 @@ A port of [ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP) to [Halide](
 ColorVideoVDP is a full-reference metric of image and video quality. It predicts how visible the
 differences between a test and a reference video are, in JOD units (just-objectionable differences;
 10 means no visible difference). This port is a single command-line program, `cvvdp-halide`, that
-gives the same JOD scores as the official PyTorch code (model versions 0.5.6 and 0.6.0). It runs on
+gives the same JOD scores as PyCvvdp, the PyTorch version
+([gfxdisp/ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP), model versions 0.5.6 and
+0.6.0). It runs on
 the CPU or on an NVIDIA GPU.
 
 ## Performance
@@ -112,17 +114,16 @@ The program is `build\Release\cvvdp-halide.exe`. vcpkg copies the DLLs it needs 
 `--parallel` lets MSBuild build several pipelines at once, up to the number of CPU cores (without
 it, it builds them one at a time).
 
-**The first configure (`cmake --preset windows`) is slow**: vcpkg builds FFmpeg, libpng and
-libjpeg-turbo, which takes a
-while. It keeps a copy in its cache (in `%LOCALAPPDATA%\vcpkg`), so other build folders, and later
+**The first configure (`cmake --preset windows`) is slow**: vcpkg builds FFmpeg, libpng,
+libjpeg-turbo and OpenEXR, which takes a while. It keeps a copy in its cache (in `%LOCALAPPDATA%\vcpkg`), so other build folders, and later
 clones, reuse them instead of building them again.
 
 > **Licence note:** vcpkg builds FFmpeg without any GPL parts (no libx264: video heatmaps are
 > written with FFmpeg's own MPEG-4 encoder), so its DLLs are LGPL. This project's own code is
 > MIT; the `cvvdp` library doesn't use FFmpeg at all.
 
-**The first build is slow too.** Halide compiles every pipeline ahead of time, for both 8-bit and
-16-bit input. The CPU pipelines take a few minutes each, and the CUDA ones take much longer (40
+**The first build is slow too.** Halide compiles every pipeline ahead of time, for 8-bit and
+16-bit input (and for RGB, float16 and float32 input too). The CPU pipelines take a few minutes each, and the CUDA ones take much longer (40
 minutes or more each). Later builds only rebuild the pipelines when the generators
 (`src/generators/`) change.
 
@@ -172,12 +173,13 @@ Ubuntu doesn't have, comes from pip, into a venv in the repository folder.
 ```bash
 sudo apt update
 sudo apt install -y build-essential cmake pkg-config python3-venv \
-    libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libpng-dev libjpeg-dev
+    libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libpng-dev libjpeg-dev \
+    libopenexr-dev
 ```
 
 `build-essential` is the compiler and make; `python3-venv` lets Python make venvs; the `-dev`
 packages are the libraries the program is built with: FFmpeg (to read videos, and write video
-heatmaps with its MPEG-4 encoder), libpng and libjpeg (images). Packages that are already
+heatmaps with its MPEG-4 encoder), libpng and libjpeg (images), OpenEXR (`.exr` images). Packages that are already
 installed are left as they are.
 
 ### 3. Get the code and make the venv
@@ -239,7 +241,7 @@ versions of the pipelines; CUDA is off by default.
 
 ```bash
 xcode-select --install
-brew install cmake pkg-config ffmpeg libpng jpeg-turbo python@3.12
+brew install cmake pkg-config ffmpeg libpng jpeg-turbo openexr python@3.12
 ```
 
 `xcode-select --install` installs Apple's compiler (skip it if it says it's already installed).
@@ -272,12 +274,14 @@ cvvdp-halide -t <test file>... -r <reference file>... [options]
 cvvdp-halide -i      (read command lines from the input, one per line)
 ```
 
-Each pair is two images (`.png`, `.jpg`) or two videos: video files (anything FFmpeg can read,
-Y'CbCr or RGB) or image sequences, in any mix. A one-frame video is scored as an image, as the
-official does. `cvvdp-halide --help` lists every option; they're all described
+Each pair is two images (`.png`, `.jpg`, `.exr`) or two videos: video files (anything FFmpeg can
+read, Y'CbCr or RGB) or image sequences, in any mix. OpenEXR images hold linear values in cd/m^2,
+as PyCvvdp reads them: compare them on a display with a linear EOTF, e.g.
+`-d standard_hdr_linear`. A one-frame video is scored as an image, as
+PyCvvdp does. `cvvdp-halide --help` lists every option; they're all described
 [below](#all-options).
 
-For each pair it prints where it ran, the metric's set-up (in the official's format), the result
+For each pair it prints where it ran, the metric's set-up (in PyCvvdp's format), the result
 and the time taken; e.g. for the example images in `images/`:
 
 ```
@@ -344,8 +348,9 @@ cvvdp-halide -t test.mp4 -r ref.mp4 --device cuda:1
 
 | Option | What it does |
 |--------|--------------|
-| `--metric M` | The official ColorVideoVDP release to compute: `0.5.7` (default; the release on PyPI, which implements model version 0.5.6) or `0.6.0`. The output's `ColorVideoVDP v…` line shows the model version. |
-| `-d`, `--display NAME` | The display model, from `data/display_models.json` (default `standard_4k`); `-d ?` lists them. |
+| `--metric M` | The PyCvvdp release to compute: `0.5.7` (default; the release on PyPI, which implements model version 0.5.6) or `0.6.0`. The output's `ColorVideoVDP v…` line shows the model version. |
+| `-d`, `--display NAME` | The display model (default `standard_4k`); `-d ?` lists them. The displays are read when the program runs from `display_models.json` and `color_spaces.json` next to the library (copies of PyCvvdp's, from `data/`), in PyCvvdp's format. |
+| `--config-paths DIR...` | Folders with their own `display_models.json` and/or `color_spaces.json` (PyCvvdp's format), read before the library's: to add displays, or replace ones of the same name. |
 | `--pix-per-deg PPD` | Use this many pixels per degree instead of the display's. |
 
 **Where it runs**
@@ -366,11 +371,11 @@ Videos run on the CPU or a GPU, chosen with `--device D`. Images always run on t
 
 | Option | What it does |
 |--------|--------------|
-| `-q`, `--quiet` | Print only each pair's JOD (to 4 decimals, as the official). Warnings and errors still print. |
+| `-q`, `--quiet` | Print only each pair's JOD (to 4 decimals, as PyCvvdp). Warnings and errors still print. |
 | `-v`, `--verbose` | Also print the details (the inputs, the temporal filter, the spatial bands) and, for videos, where the time goes: set-up, padding, and each frame's decoding, pipeline call and GPU wait. |
-| `--result FILE` | Also write the JODs to a CSV file, as the official: a row per pair (`test, reference, cvvdp`). |
+| `--result FILE` | Also write the JODs to a CSV file, as PyCvvdp: a row per pair (`test, reference, cvvdp`). |
 | `--heatmap TYPE` | Also save a per-pixel heatmap of the differences: `raw`, `threshold` (0–1 JOD) or `supra-threshold` (0–3 JOD); `none` (default) saves none. A `.png` for images, an `.mp4` for videos, named `<test name>_heatmap`. Needs a build with `CVVDP_HEATMAP` on (the default). |
-| `-g`, `--distogram` | Also save each frame's quality per band and channel (the data the official draws its distogram from) as `<test name>_distogram.json`. Draw it with `python scripts/plot_distogram.py <test name>_distogram.json` (needs numpy and matplotlib; `--jod-max` sets the colour scale's top, default 10). |
+| `-g`, `--distogram` | Also save each frame's quality per band and channel (the data PyCvvdp draws its distogram from) as `<test name>_distogram.json`. Draw it with `python scripts/plot_distogram.py <test name>_distogram.json` (needs numpy and matplotlib; `--jod-max` sets the colour scale's top, default 10). |
 | `-o`, `--output-dir DIR` | Where heatmaps and distograms are saved (default: the current folder; created if missing). |
 | `--frame-q FILE` | Also save each frame's quality (before pooling over frames) to FILE, one value per line. |
 
@@ -394,6 +399,139 @@ Videos run on the CPU or a GPU, chosen with `--device D`. Images always run on t
 An image sequence is a file name with a frame number in it, e.g. `frames/test_%04d.png`: frames 0,
 1, 2, … until one is missing (or the ones `--frames` picks). It needs `--fps`.
 
+## Python
+
+`python/cvvdp_halide` is a Python interface to the library. It needs no other package: numpy
+arrays, torch tensors and Pillow images are read through their own descriptions of their memory, and the library is called through `ctypes`.
+It loads the library from its own folder, or from the file the `CVVDP_LIBRARY` environment variable names. To
+use a build:
+
+```bat
+set CVVDP_LIBRARY=build\Release\cvvdp.dll
+set PYTHONPATH=python
+```
+
+It isn't a copy of PyCvvdp's Python interface: it follows the C API.
+
+**Formats.** Each side's frames are described by a `Format`, with every field given:
+
+```python
+import cvvdp_halide as cv
+
+# dims: what each array dimension is (H height, W width, C channel, F frame, B batch of 1)
+test_format = cv.Format("HWC", 1920, 1080, cv.UINT, 8)      # numpy / Pillow images
+ref_format = cv.Format("CHW", 1920, 1080, cv.FLOAT, 32)     # torch, float32 0..1
+```
+
+The sample types are `cv.UINT` (8 or 16 bits, display-encoded, full range) and `cv.FLOAT` (16 or
+32 bits: display-encoded 0 to 1, or linear cd/m^2 for a display with a linear EOTF, as
+PyCvvdp takes floats). Test and reference may differ in dims and sample type. Frames that
+aren't interleaved RGB (e.g. C x H x W) are copied into interleaved order by the library; GPU
+tensors are copied to the CPU first.
+
+**Whole images or videos in memory:** `predict()` compares a test against a reference and
+returns the score:
+
+```python
+jod, stats = cv.predict(test, ref, test_format, ref_format)
+```
+
+`jod` is the score, a float: 10 means no visible difference, and lower means more visible.
+`stats` holds the details behind it ([below](#the-details-stats)).
+
+For a video, the arrays have a frame dimension: put F in the formats' dims (e.g. `"FHWC"`), and
+give the frame rate, e.g. `cv.predict(test, ref, test_format, ref_format, fps=30)`.
+
+**Streaming, one frame pair at a time:** for videos that don't fit in memory, a `Session`
+is one comparison, fed a frame pair at a time (each array one frame, as `test_format` and
+`ref_format` describe):
+
+```python
+with cv.Session(test_format, ref_format, fps=30) as session:
+    for test_frame, ref_frame in pairs:      # e.g. from a video decoder
+        session.push(test_frame, ref_frame)
+    jod, stats = session.finish()
+```
+
+The arrays can be reused as soon as `push()` returns.
+
+**Options.** `predict()` and `Session()` take the same keyword arguments:
+
+| Argument | Values | Default |
+|----------|--------|---------|
+| `fps` | frames per second; `0` for an image | `0` |
+| `display` | a display name (`cv.displays()` lists them), or a `DisplayModel` (see [Display models](#display-models)) | `"standard_4k"` |
+| `version` | the PyCvvdp release to compute: `"0.5.7"` (model version 0.5.6) or `"0.6.0"` | `"0.5.7"` |
+| `device` | `"auto"` (a GPU if there is one, else the CPU), `"cpu"`, `"cuda"`, `"cuda:N"` (NVIDIA GPU number N), `"metal"`, `"vulkan"`; `cv.devices()` lists this machine's. Images always run on the CPU. | `"auto"` |
+| `heatmap` | `None`, `"raw"`, `"threshold"` (0-1 JOD) or `"supra-threshold"` (0-3 JOD) | `None` |
+| `temporal_padding` | how the frames before the first are filled: `None` (the release's), `"replicate"` or `"symmetric"` | `None` |
+| `resize` | scale the frames to the display's resolution with this filter: `None`, `"nearest"`, `"bilinear"`, `"bicubic"` or `"area"` | `None` |
+| `config_paths` | folders with their own `display_models.json` / `color_spaces.json`, read before the library's, when `display` is a name | `None` |
+
+For example, a 60 fps video on an HDR display, with PyCvvdp 0.6.0, on the second NVIDIA GPU:
+
+```python
+jod, stats = cv.predict(test, ref, test_format, ref_format, fps=60,
+                        display="standard_hdr_pq", version="0.6.0", device="cuda:1")
+```
+
+#### The details: stats
+
+`stats` is a dict with PyCvvdp's keys, as plain lists (`np.asarray()` works on them):
+
+| key | what it is |
+|-----|------------|
+| `Q_per_ch` | each frame's quality per channel and spatial band, `[channel][frame][band]` (channels: A-sustained, RG, YV, and for videos A-transient) |
+| `rho_band` | each band's peak frequency, in cycles per degree |
+| `frame_q` | each frame's quality Q, before pooling over frames |
+| `frames_per_second`, `width`, `height`, `N_frames` | what was compared |
+| `heatmap` | with a heatmap only: heatmap frames, a list of `HeatmapFrame` (from `predict()`, all of them; from `finish()`, the last few, see below) |
+
+**Streaming the heatmap back:** with `heatmap=...`, each `push()` returns the heatmap frames that
+have become ready, so they can be saved as they come and the whole video's heatmap is never in
+memory. Each is a `HeatmapFrame`: `frame` (its number, from 0), `width`, `height`, and `rgb`, the
+8-bit RGB pixels (height x width x 3 bytes). Here each one is saved as a PNG with Pillow:
+
+```python
+from PIL import Image
+
+def save(h):
+    Image.frombytes("RGB", (h.width, h.height), h.rgb).save(f"heatmap_{h.frame:04d}.png")
+
+with cv.Session(test_format, ref_format, fps=30, heatmap="threshold") as session:
+    for test_frame, ref_frame in pairs:
+        for h in session.push(test_frame, ref_frame):  # the frames that became ready (maybe none)
+            save(h)
+    jod, stats = session.finish()
+    for h in stats["heatmap"]:                   # the last ones, ready only at the end
+        save(h)
+```
+
+They come back in frame order. The first few pushes return none: the temporal filter needs
+`2 * ceil(fps / 8) + 1` frames (9 at 30 fps) before the first can be scored. Then those come back
+together, and after that one per push. Heatmaps need a build with `CVVDP_HEATMAP` on (the
+default); otherwise opening the session raises `CvvdpError`.
+
+#### Display models
+
+Display models mirror the C API's struct, with PyCvvdp's field names:
+
+```python
+d = cv.DisplayModel("standard_hdr_pq")              # or DisplayModel(name, config_paths=[...])
+d.max_luminance = 4000
+d.E_ambient = 50
+jod, stats = cv.predict(test, ref, test_format, ref_format, display=d)
+cv.displays()      # the display names; cv.versions(), cv.devices()
+```
+
+Errors from the library raise `cv.CvvdpError`, with the library's message and its `status`
+(e.g. `"ERROR_ARGUMENT"`).
+
+`tests/compare_python.py build/Release/cvvdp.dll` checks the interface against PyCvvdp, for
+every sample type and layout, linear HDR (and `.exr` files through the program), videos streamed
+and all at once, and displays from `config_paths`.
+
 ## License
 
-MIT; see [LICENSE](LICENSE).
+MIT; see [LICENSE](LICENSE). `third_party/nlohmann/json.hpp` (the library's JSON reader) is
+nlohmann/json 3.12.0, also MIT ([its licence](third_party/nlohmann/LICENSE.MIT)).

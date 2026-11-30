@@ -105,6 +105,9 @@ struct Options {
     std::string metric;
     std::string display = "standard_4k";
     bool list_displays = false;  // -d ?
+    // --config-paths: folders whose display_models.json and color_spaces.json
+    // are read before the library's own (as the official's --config-paths).
+    std::vector<std::string> config_paths;
     // --heatmap: written as <output_dir>/<test file name>_heatmap.png (images)
     // or .mp4 (videos).
     cvvdp_heatmap_type heatmap = CVVDP_HEATMAP_NONE;
@@ -144,7 +147,7 @@ void print_usage() {
                  "       cvvdp-halide -i      (read command lines from the input)\n"
                  "\n"
                  "Compares test images or videos against references with ColorVideoVDP.\n"
-                 "Each pair is two images (.png, .jpg), or two videos: video files\n"
+                 "Each pair is two images (.png, .jpg, .exr), or two videos: video files\n"
                  "(Y'CbCr or RGB) or image sequences, in any mix. An image sequence is\n"
                  "a file name with a frame number, e.g. frames/test_%%04d.png (frames\n"
                  "0, 1, 2, ... until one is missing, or those --frames picks), and\n"
@@ -162,8 +165,12 @@ void print_usage() {
                  "                   (default %s; release 0.5.7 is model version 0.5.6)\n",
                  cvvdp_versions(), defaults.version);
     std::fprintf(stderr,
-                 "  -d, --display NAME  display model from data/display_models.json\n"
-                 "                   (default standard_4k); '?' lists them\n"
+                 "  -d, --display NAME  display model from display_models.json (next to\n"
+                 "                   the library, or in --config-paths) (default\n"
+                 "                   standard_4k); '?' lists them\n"
+                 "  --config-paths DIR...  folders with their own display_models.json\n"
+                 "                   and/or color_spaces.json, read before the library's\n"
+                 "                   (adding displays, or replacing ones of the same name)\n"
                  "  --pix-per-deg PPD  use this many pixels per degree instead of the\n"
                  "                   display's\n"
                  "  --heatmap TYPE   also save a per-pixel difference heatmap: none, raw,\n"
@@ -303,6 +310,17 @@ std::optional<FrameRange> parse_frame_range(const std::string &text) {
     return range;
 }
 
+// --config-paths as the library takes them: a NULL-terminated list of the
+// folders (pointing into `options`, so valid while it is).
+std::vector<const char *> config_path_list(const Options &options) {
+    std::vector<const char *> list;
+    for (const std::string &path : options.config_paths) {
+        list.push_back(path.c_str());
+    }
+    list.push_back(nullptr);
+    return list;
+}
+
 // Returns nullopt (after printing why) if the arguments are invalid. args:
 // the arguments without the program name.
 std::optional<Options> parse_args(const std::vector<std::string> &args) {
@@ -353,10 +371,13 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
             options.temp_resample_max_fps = max_fps;
             continue;
         }
-        // Options with one or more files.
-        if (arg == "-t" || arg == "--test" || arg == "-r" || arg == "--ref") {
+        // Options with one or more files (or folders).
+        if (arg == "-t" || arg == "--test" || arg == "-r" || arg == "--ref" ||
+            arg == "--config-paths") {
             std::vector<std::string> &paths =
-                (arg == "-t" || arg == "--test") ? options.test_paths : options.ref_paths;
+                (arg == "-t" || arg == "--test")   ? options.test_paths
+                : (arg == "-r" || arg == "--ref") ? options.ref_paths
+                                                  : options.config_paths;
             // Every following argument up to the next option.
             while (i + 1 < count && !(args[i + 1].size() > 1 && args[i + 1][0] == '-')) {
                 paths.push_back(args[++i]);
@@ -522,9 +543,12 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
                      "be used with all reference sources).\n");
         return std::nullopt;
     }
-    if (!in_list(cvvdp_displays(), options.display)) {
-        std::fprintf(stderr, "error: unknown display '%s'. Known displays: %s\n",
-                     options.display.c_str(), cvvdp_displays());
+    // The display, read now so a bad name or file is reported before
+    // anything is loaded.
+    cvvdp_display_model display;
+    if (cvvdp_display_model_init(&display, options.display.c_str(),
+                                 config_path_list(options).data()) != CVVDP_OK) {
+        std::fprintf(stderr, "error: %s\n", cvvdp_last_error());
         return std::nullopt;
     }
     return options;
@@ -533,7 +557,8 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
 // The library's config for the options. `display` is filled in too (the
 // config points to it, so it must live until the session is opened).
 cvvdp_config make_config(const Options &options, cvvdp_display_model &display) {
-    cvvdp_display_model_init(&display, options.display.c_str());  // checked by parse_args
+    cvvdp_display_model_init(&display, options.display.c_str(),
+                             config_path_list(options).data());  // checked by parse_args
     if (options.pix_per_deg > 0.0) {
         display.pixels_per_degree = options.pix_per_deg;
     }
@@ -589,8 +614,9 @@ const char *chroma_name(ChromaSubsampling chroma) {
 std::string describe_source(const FrameSource &source) {
     char text[160];
     if (source.is_rgb()) {
-        std::snprintf(text, sizeof(text), "%dx%d, %g fps, %d-bit RGB", source.width(),
-                      source.height(), source.frames_per_second(), source.bit_depth());
+        std::snprintf(text, sizeof(text), "%dx%d, %g fps, %d-bit %sRGB", source.width(),
+                      source.height(), source.frames_per_second(), source.bit_depth(),
+                      source.is_float() ? "float " : "");
     } else {
         std::snprintf(text, sizeof(text), "%dx%d, %g fps, %d-bit %s %s", source.width(),
                       source.height(), source.frames_per_second(), source.bit_depth(),
@@ -608,7 +634,12 @@ cvvdp_format source_format(const FrameSource &source, double fps) {
     format.width = source.width();
     format.height = source.height();
     format.fps = fps;
-    if (source.is_rgb()) {
+    format.sample_type = CVVDP_SAMPLES_UINT;
+    if (source.is_float()) {
+        format.layout = CVVDP_RGB;
+        format.bit_depth = 32;
+        format.sample_type = CVVDP_SAMPLES_FLOAT;
+    } else if (source.is_rgb()) {
         format.layout = CVVDP_RGB;
         format.bit_depth = source.bit_depth() > 8 ? 16 : 8;
     } else {
@@ -635,14 +666,14 @@ cvvdp_frame library_frame(const VideoFrame &frame) {
     cvvdp_frame out{};
     if (frame.is_rgb) {
         out.planes[0] = frame.rgb.data();
-        out.strides[0] = row_stride_bytes(frame.rgb);
+        out.row_strides[0] = row_stride_bytes(frame.rgb);  // pixel, channel stride 0: interleaved
     } else {
         out.planes[0] = frame.y.data();
         out.planes[1] = frame.u.data();
         out.planes[2] = frame.v.data();
-        out.strides[0] = row_stride_bytes(frame.y);
-        out.strides[1] = row_stride_bytes(frame.u);
-        out.strides[2] = row_stride_bytes(frame.v);
+        out.row_strides[0] = row_stride_bytes(frame.y);
+        out.row_strides[1] = row_stride_bytes(frame.u);
+        out.row_strides[2] = row_stride_bytes(frame.v);
     }
     return out;
 }
@@ -1065,8 +1096,9 @@ std::optional<double> score(const Options &options, const cvvdp_format &test_for
 
 // ---- Images ----------------------------------------------------------------------
 
-// A single image pair: loads both (8- or 16-bit RGB) and scores them as a
-// one-frame session, on the CPU. nullopt on error.
+// A single image pair: loads both (8- or 16-bit RGB, or float32 RGB from
+// OpenEXR) and scores them as a one-frame session, on the CPU. nullopt on
+// error.
 std::optional<double> run_images(const Options &options) {
     if (options.resize != CVVDP_RESIZE_NONE) {
         std::fprintf(stderr, "error: --full-screen-resize is only for videos (the official "
@@ -1081,13 +1113,17 @@ std::optional<double> run_images(const Options &options) {
     if (!test || !ref) {
         return std::nullopt;
     }
-    const int test_bits = test->type() == halide_type_of<uint16_t>() ? 16 : 8;
-    const int ref_bits = ref->type() == halide_type_of<uint16_t>() ? 16 : 8;
-    if (test_bits == ref_bits) {
-        detail("Images: %dx%d, %d-bit\n", test->width(), test->height(), test_bits);
+    const ImageSamples test_samples = image_samples(*test);
+    const ImageSamples ref_samples = image_samples(*ref);
+    const char *test_kind = test_samples.is_float ? " float" : "";
+    const char *ref_kind = ref_samples.is_float ? " float" : "";
+    if (test_samples.bit_depth == ref_samples.bit_depth &&
+        test_samples.is_float == ref_samples.is_float) {
+        detail("Images: %dx%d, %d-bit%s\n", test->width(), test->height(), test_samples.bit_depth,
+               test_kind);
     } else {
-        detail("Images: %dx%d, test %d-bit, reference %d-bit\n", test->width(), test->height(),
-               test_bits, ref_bits);
+        detail("Images: %dx%d, test %d-bit%s, reference %d-bit%s\n", test->width(),
+               test->height(), test_samples.bit_depth, test_kind, ref_samples.bit_depth, ref_kind);
     }
     // One frame each, interleaved RGB (as the library takes it), fps 0.
     FramePair images;
@@ -1095,10 +1131,12 @@ std::optional<double> run_images(const Options &options) {
     images.test.rgb = interleaved_copy(*test);
     images.ref.is_rgb = true;
     images.ref.rgb = interleaved_copy(*ref);
-    const cvvdp_format test_format = {test->width(), test->height(), 0.0, CVVDP_RGB, test_bits,
-                                      CVVDP_BT709};
-    const cvvdp_format ref_format = {ref->width(), ref->height(), 0.0, CVVDP_RGB, ref_bits,
-                                     CVVDP_BT709};
+    const cvvdp_format test_format = {
+        test->width(), test->height(), 0.0, CVVDP_RGB, test_samples.bit_depth, CVVDP_BT709,
+        test_samples.is_float ? CVVDP_SAMPLES_FLOAT : CVVDP_SAMPLES_UINT};
+    const cvvdp_format ref_format = {
+        ref->width(), ref->height(), 0.0, CVVDP_RGB, ref_samples.bit_depth, CVVDP_BT709,
+        ref_samples.is_float ? CVVDP_SAMPLES_FLOAT : CVVDP_SAMPLES_UINT};
     bool given = false;
     return score(options, test_format, ref_format, [&](FramePair &pair) {
         if (given) {
@@ -1243,7 +1281,12 @@ std::optional<double> run_pair(const Options &options) {
 // pair. Returns the exit code: 0, or 1 if any pair failed.
 int run_command(Options options) {
     if (options.list_displays) {
-        std::printf("Displays: %s\n", cvvdp_displays());
+        const char *names = cvvdp_displays(config_path_list(options).data());
+        if (cvvdp_last_status() != CVVDP_OK) {
+            std::fprintf(stderr, "error: %s\n", cvvdp_last_error());
+            return 1;
+        }
+        std::printf("Displays: %s\n", names);
         return 0;
     }
     if (options.list_devices) {

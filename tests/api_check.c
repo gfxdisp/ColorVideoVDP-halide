@@ -112,13 +112,13 @@ static int write_y4m(const char *path, const yuv_frame *frames, int count) {
 
 /* Frame f as the library takes it. */
 static cvvdp_frame as_frame(const yuv_frame *frame) {
-    cvvdp_frame out;
+    cvvdp_frame out = {0};
     out.planes[0] = frame->y;
     out.planes[1] = frame->u;
     out.planes[2] = frame->v;
-    out.strides[0] = WIDTH;
-    out.strides[1] = WIDTH / 2;
-    out.strides[2] = WIDTH / 2;
+    out.row_strides[0] = WIDTH;
+    out.row_strides[1] = WIDTH / 2;
+    out.row_strides[2] = WIDTH / 2;
     return out;
 }
 
@@ -153,13 +153,14 @@ static double program_jod(const char *exe, const char *test, const char *ref, co
 /* ---- The checks ------------------------------------------------------------ */
 
 static cvvdp_format video_format(double fps) {
-    cvvdp_format format;
+    cvvdp_format format = {0};
     format.width = WIDTH;
     format.height = HEIGHT;
     format.fps = fps;
     format.layout = CVVDP_YUV420;
     format.bit_depth = 8;
     format.colour_space = CVVDP_BT709;
+    format.sample_type = CVVDP_SAMPLES_UINT;
     return format;
 }
 
@@ -332,7 +333,7 @@ int main(int argc, char **argv) {
     printf("Display model\n");
     const cvvdp_format format = video_format(FPS);
     cvvdp_display_model display;
-    check(cvvdp_display_model_init(&display, NULL) == CVVDP_OK &&
+    check(cvvdp_display_model_init(&display, NULL, NULL) == CVVDP_OK &&
               strcmp(display.name, "standard_4k") == 0 && display.max_luminance == 200.0,
           "init with NULL: standard_4k, 200 cd/m^2");
     display.max_luminance = 1000.0;
@@ -364,7 +365,7 @@ int main(int argc, char **argv) {
     /* The errors: NULL (or a status) with the status and a message. */
     printf("\nErrors\n");
     cvvdp_display_model unknown;
-    check(cvvdp_display_model_init(&unknown, "no_such_display") == CVVDP_ERROR_ARGUMENT &&
+    check(cvvdp_display_model_init(&unknown, "no_such_display", NULL) == CVVDP_ERROR_ARGUMENT &&
               strstr(cvvdp_last_error(), "no_such_display") != NULL,
           "an unknown display: CVVDP_ERROR_ARGUMENT, a message naming it");
     display.contrast = 0.0;

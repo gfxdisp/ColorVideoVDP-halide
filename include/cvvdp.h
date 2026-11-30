@@ -34,7 +34,8 @@
  *                  config can be used for many sessions.
  *
  *   cvvdp_format   A video's size, frame rate and pixel format (Y'CbCr
- *                  4:2:0, 4:2:2, 4:4:4 or RGB; 8-16 bit; BT.709 or BT.2020).
+ *                  4:2:0, 4:2:2, 4:4:4 or RGB; 8-16 bit integers, or for
+ *                  RGB also 16 or 32-bit floats; BT.709 or BT.2020).
  *                  Test and reference each have one: the same size and
  *                  frame rate, but the pixel formats may differ.
  *
@@ -81,7 +82,7 @@
  *     // ---- Session 1: a 4K HDR video, streamed frame by frame, with a heatmap ----
  *
  *     cvvdp_display_model hdr_display;
- *     cvvdp_display_model_init(&hdr_display, "standard_hdr_pq");
+ *     cvvdp_display_model_init(&hdr_display, "standard_hdr_pq", NULL);
  *     hdr_display.max_luminance = 4000;                 // a brighter TV
  *     hdr_display.E_ambient = 50;                       // in a lit room
  *
@@ -190,9 +191,15 @@ CVVDP_API cvvdp_status cvvdp_last_status(void);
 
 /* ---- Lists (for help text and checking names) ---------------------------------------- */
 
-/* Space-separated names, e.g. "0.5.7 0.6.0". Static strings: don't free them. */
-CVVDP_API const char *cvvdp_versions(void);   /* the official releases */
-CVVDP_API const char *cvvdp_displays(void);   /* the display models */
+/* The official releases, space-separated, e.g. "0.5.7 0.6.0". A static
+ * string: don't free it. */
+CVVDP_API const char *cvvdp_versions(void);
+
+/* The display models, space-separated: those in the display_models.json
+ * next to the library, and in each folder of config_paths (see Display
+ * models below; NULL: none). Valid until the next call of cvvdp_displays in
+ * the same thread; "" if a file can't be read (cvvdp_last_error says why). */
+CVVDP_API const char *cvvdp_displays(const char *const *config_paths);
 
 /* The devices this build can use on this machine, e.g. "cpu cuda:0 cuda:1".
  * Probes the GPUs the first time it's called. */
@@ -243,10 +250,22 @@ typedef struct cvvdp_display_model {
                                        program's --pix-per-deg); 0: from it */
 } cvvdp_display_model;
 
-/* Fills `display` with a named display's values: one of cvvdp_displays()
- * (NULL: "standard_4k"). Returns CVVDP_ERROR_ARGUMENT, and leaves `display`
- * as it was, if there is no such display. */
-CVVDP_API cvvdp_status cvvdp_display_model_init(cvvdp_display_model *display, const char *name);
+/* Fills `display` with a named display's values (NULL: "standard_4k").
+ *
+ * The displays are read from JSON files when this is called, as the
+ * official reads them: display_models.json, with color_spaces.json for the
+ * colour space names (both in the official's format; copies of the
+ * official's are installed next to the library). config_paths is NULL, or a
+ * NULL-terminated list of folders (the official's --config-paths): each
+ * folder's display_models.json and color_spaces.json, where it has them,
+ * are read before the library's own, so their displays and colour spaces
+ * are found first (adding new ones, or replacing ones of the same name).
+ *
+ * Returns CVVDP_ERROR_ARGUMENT, and leaves `display` as it was, if there is
+ * no such display or a file can't be read (cvvdp_last_error says which).
+ * display->name stays valid for the whole program. */
+CVVDP_API cvvdp_status cvvdp_display_model_init(cvvdp_display_model *display, const char *name,
+                                                const char *const *config_paths);
 
 /* ---- The config ---------------------------------------------------------------------- */
 
@@ -293,7 +312,8 @@ typedef struct cvvdp_config {
     /* The model. */
     const char *version;      /* official release: "0.5.7" (model 0.5.6) or "0.6.0";
                                  default "0.5.7" (as the program's --metric) */
-    const cvvdp_display_model *display;  /* NULL (default): "standard_4k" */
+    const cvvdp_display_model *display;  /* NULL (default): "standard_4k" (read from the
+                                            library's display_models.json) */
     cvvdp_temporal_padding temporal_padding;  /* --temp-padding; default: the release's */
     cvvdp_resize resize;      /* default CVVDP_RESIZE_NONE; otherwise frames whose
                                  size differs from the display's are scaled to it */
@@ -318,31 +338,58 @@ typedef enum cvvdp_layout {
     CVVDP_RGB      /* R'G'B', 1 plane, interleaved (R, G, B, R, G, B, ...) */
 } cvvdp_layout;
 
+/* What a frame's samples are. */
+typedef enum cvvdp_sample_type {
+    CVVDP_SAMPLES_UINT = 0,  /* unsigned integers (the default) */
+    CVVDP_SAMPLES_FLOAT      /* IEEE floats: RGB only */
+} cvvdp_sample_type;
+
 /* A video's format. Test and reference must have the same width, height and
- * fps; their layout, bit depth and colour space may differ (e.g. a PNG
- * sequence against an H.264 video). To compare videos with different frame
- * rates, see cvvdp_get_resample_rate. */
+ * fps; their layout, sample type, bit depth and colour space may differ
+ * (e.g. a PNG sequence against an H.264 video). To compare videos with
+ * different frame rates, see cvvdp_get_resample_rate. */
 typedef struct cvvdp_format {
     int width, height;                /* in pixels */
     double fps;                       /* frames per second; ignored for an image */
     cvvdp_layout layout;
-    int bit_depth;                    /* Y'CbCr: 8 to 16; RGB: 8 or 16 */
-    cvvdp_colour_space colour_space;
+    int bit_depth;                    /* bits per sample: Y'CbCr 8 to 16; RGB 8 or 16
+                                         (unsigned), or 16 or 32 (float) */
+    cvvdp_colour_space colour_space;  /* Y'CbCr: its matrix; unused for RGB (the
+                                         display's primaries are used) */
+    cvvdp_sample_type sample_type;    /* default (0) CVVDP_SAMPLES_UINT */
 } cvvdp_format;
 
 /* One frame in memory, as a decoder gives it: display-encoded values (not
- * linear), limited range for Y'CbCr, full range for RGB. Samples are 1 byte
- * (bit depth 8) or 2 bytes, in the machine's byte order: for Y'CbCr of 9-16
- * bits the value in the low bits (as FFmpeg's yuv420p10le etc.); 16-bit RGB
- * uses the full 0-65535 range (as FFmpeg's rgb48 and 16-bit PNGs).
- *   planes[0..2]   Y', Cb, Cr; for RGB only planes[0] is used
- *   strides[0..2]  bytes from one row of the plane to the next (may be more
- *                  than the row's width, for padding)
+ * linear), limited range for Y'CbCr, full range for RGB; or, for a display
+ * whose EOTF is CVVDP_EOTF_LINEAR, linear values in cd/m^2 (float RGB).
+ * Samples are in the machine's byte order:
+ *   unsigned 8-bit: 1 byte; 9-16 bits: 2 bytes, for Y'CbCr with the value in
+ *     the low bits (as FFmpeg's yuv420p10le etc.); 16-bit RGB uses the full
+ *     0-65535 range (as FFmpeg's rgb48 and 16-bit PNGs)
+ *   float 16 (half) or 32 bits: 0 to 1 for display-encoded values, as the
+ *     official takes float arrays
+ *
+ * Where the samples are:
+ *   planes[0..2]       Y', Cb, Cr; for RGB only planes[0] is used
+ *   row_strides[0..2]  bytes from one row of the plane to the next (may be
+ *                      more than the row's width, for padding; for RGB, any
+ *                      value: see below)
+ *   pixel_stride       RGB only: bytes from one pixel to the next along a row
+ *   channel_stride     RGB only: bytes from a pixel's R to its G, and G to B
+ * Sample (x, y, channel) of an RGB frame is at
+ *   planes[0] + y * row_strides[0] + x * pixel_stride + channel * channel_stride
+ * bytes. pixel_stride and channel_stride 0 mean interleaved RGBRGB... (3
+ * samples and 1 sample). Interleaved frames are read where they are; others
+ * (e.g. planar R, G, B, as a C x H x W array) are first copied into
+ * interleaved order by the library. Strides can be negative (a flipped view).
+ *
  * The library only reads the frame during the push call and keeps no
  * pointer to it. */
 typedef struct cvvdp_frame {
     const void *planes[3];
-    ptrdiff_t strides[3];
+    ptrdiff_t row_strides[3];
+    ptrdiff_t pixel_stride;
+    ptrdiff_t channel_stride;
 } cvvdp_frame;
 
 /* ---- Sessions ------------------------------------------------------------------------ */

@@ -9,6 +9,7 @@
       "features": ["avcodec", "avformat", "swscale"]
     },
     "libpng",
-    "libjpeg-turbo"
+    "libjpeg-turbo",
+    "openexr"
   ]
 }

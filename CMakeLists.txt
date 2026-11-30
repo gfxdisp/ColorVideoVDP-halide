@@ -73,6 +73,11 @@ else ()
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(FFMPEG REQUIRED libavformat libavcodec libavutil libswscale)
 endif ()
+# OpenEXR, for the program to read .exr images (HDR, linear float values, as
+# the official reads them with pyexr). Found through its CMake package on
+# every platform: vcpkg on Windows; Linux: apt install libopenexr-dev;
+# macOS: brew install openexr. Only the program uses it, not the library.
+find_package(OpenEXR CONFIG REQUIRED)
 
 # ---- Version parameters: data/cvvdp_versions.json -> cvvdp_versions.h -------
 include(cmake/generate_versions.cmake)
@@ -80,10 +85,8 @@ cvvdp_generate_versions("${CMAKE_SOURCE_DIR}/data/cvvdp_versions.json"
                         "${CMAKE_BINARY_DIR}/generated/cvvdp_versions.h")
 
 # ---- Display models: data/display_models.json + color_spaces.json -----------
-include(cmake/generate_displays.cmake)
-cvvdp_generate_displays("${CMAKE_SOURCE_DIR}/data/display_models.json"
-                        "${CMAKE_SOURCE_DIR}/data/color_spaces.json"
-                        "${CMAKE_BINARY_DIR}/generated/display_models.h")
+# Read by the library at run time (src/lib/display_model.cpp), from next to
+# the library: copied there after each build of cvvdp (below).
 
 # ---- CSF table: data/csf_lut_weber_fixed_size.json -> csf_lut.h ---------------
 include(cmake/generate_csf_lut.cmake)
@@ -259,7 +262,7 @@ add_halide_runtime(cvvdp_runtime TARGETS ${runtime_target})
 # The colour pipelines (stages 1-3, one video or image per call):
 # cvvdp_colour_yuv_cpu_* (Y'CbCr video frames) and cvvdp_colour_rgb_cpu_*
 # (images, R'G'B' video frames), each for 8-bit (_u8) and 16-bit (_u16)
-# samples; and
+# samples, and RGB also for float16 (_f16) and float32 (_f32) samples; and
 # for each GPU API, cvvdp_colour_yuv_<api>_* and cvvdp_colour_rgb_<api>_*
 # (images use the CPU ones). Each generator's schedule() picks the GPU
 # schedule when the target has a GPU.
@@ -269,8 +272,10 @@ add_halide_runtime(cvvdp_runtime TARGETS ${runtime_target})
 # ~425 MB) and changes the per-frame Q by under 0.04%. The metric pipelines
 # read float16 and do all their maths in float32.
 set(cvvdp_pipelines "")
+set(yuv_sample_types u8 u16)
+set(rgb_sample_types u8 u16 f16 f32)
 foreach (format IN ITEMS yuv rgb)
-  foreach (bits IN ITEMS u8 u16)
+  foreach (bits IN LISTS ${format}_sample_types)
     add_halide_library(cvvdp_colour_${format}_cpu_${bits} FROM cvvdp_colour.generator
                        GENERATOR cvvdp_colour_${format}_${bits}
                        ${cpu_autoscheduler}
@@ -344,11 +349,18 @@ add_library(cvvdp_core STATIC src/lib/display_model.cpp src/lib/temporal.cpp src
             src/lib/csf.cpp src/lib/masking.cpp src/lib/cuda_memory_pool.cpp)
 set_target_properties(cvvdp_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(cvvdp_core PUBLIC ${cvvdp_pipelines} cvvdp_runtime)
-# src/lib: the generated headers include src/lib headers (e.g. display_models.h
-# includes display_model.h). MSVC finds those through the including .cpp's
-# folder, but GCC only looks next to the generated header and in these folders.
+# dladdr (display_model.cpp finds the library's own folder with it): libdl on
+# older Linux; empty on Windows and where it's part of libc.
+target_link_libraries(cvvdp_core PUBLIC ${CMAKE_DL_LIBS})
+# src/lib: the generated headers include src/lib headers (e.g.
+# cvvdp_versions.h includes cvvdp_params.h). MSVC finds those through the
+# including .cpp's folder, but GCC only looks next to the generated header and
+# in these folders.
 # include: the display models are the C API's cvvdp_display_model (cvvdp.h).
 target_include_directories(cvvdp_core PUBLIC src/lib include "${CMAKE_BINARY_DIR}/generated")
+# third_party: nlohmann/json (one header, MIT licence, copied into the repo),
+# which display_model.cpp reads the display JSON files with.
+target_include_directories(cvvdp_core PRIVATE third_party)
 # What this build has, for the code that picks the pipelines (PUBLIC: for
 # src/lib/cvvdp.cpp, in the cvvdp library).
 if (CVVDP_PROFILE)
@@ -383,15 +395,24 @@ set_target_properties(cvvdp PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_I
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(cvvdp PRIVATE "LINKER:--exclude-libs,ALL")
 endif ()
+# The display models, read at run time from the library's own folder (also
+# the folder of the programs built here, which link cvvdp_core directly).
+add_custom_command(TARGET cvvdp POST_BUILD
+                   COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                           "${CMAKE_SOURCE_DIR}/data/display_models.json"
+                           "${CMAKE_SOURCE_DIR}/data/color_spaces.json"
+                           "$<TARGET_FILE_DIR:cvvdp>"
+                   COMMENT "Copying the display JSON files next to the library")
 
 # cvvdp-halide, the command-line program (src/cli): reads the arguments and
-# the files (FFmpeg for videos, PNG/JPEG for images), scores them with the
-# cvvdp library (only through cvvdp.h) and writes the results. Halide::Runtime
-# only for HalideBuffer.h (the frame buffers; header-only), Halide::ImageIO
-# and Halide::Tools for reading and writing image files.
+# the files (FFmpeg for videos, PNG/JPEG for images, OpenEXR for .exr), scores
+# them with the cvvdp library (only through cvvdp.h) and writes the results.
+# Halide::Runtime only for HalideBuffer.h (the frame buffers; header-only),
+# Halide::ImageIO and Halide::Tools for reading and writing PNG/JPEG files.
 add_executable(cvvdp-halide src/cli/main.cpp src/cli/video_reader.cpp src/cli/image_sequence.cpp
                src/cli/wildcards.cpp src/cli/video_writer.cpp)
-target_link_libraries(cvvdp-halide PRIVATE cvvdp Halide::Runtime Halide::ImageIO Halide::Tools)
+target_link_libraries(cvvdp-halide PRIVATE cvvdp Halide::Runtime Halide::ImageIO Halide::Tools
+                      OpenEXR::OpenEXR)
 target_include_directories(cvvdp-halide PRIVATE src/cli ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(cvvdp-halide PRIVATE ${FFMPEG_LIBRARY_DIRS})
 target_link_libraries(cvvdp-halide PRIVATE ${FFMPEG_LIBRARIES})
@@ -572,6 +593,16 @@ if (EXISTS "${CVVDP_TEST_PYTHON}")
                    --work-dir "${CMAKE_BINARY_DIR}/jod_cases"
            WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
   set_tests_properties(video_jod_matches_pytorch PROPERTIES TIMEOUT 1800)
+  # The Python bindings (python/cvvdp_halide, on the cvvdp library) against
+  # the official metric: every sample type and layout, linear HDR, videos
+  # streamed and all at once, displays from config_paths; and OpenEXR images
+  # read by the program. Needs build/official (tests/install_official.py).
+  add_test(NAME python_bindings_match_pytorch
+           COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_python.py $<TARGET_FILE:cvvdp>
+                   --exe $<TARGET_FILE:cvvdp-halide>
+                   --work-dir "${CMAKE_BINARY_DIR}/python_cases"
+           WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+  set_tests_properties(python_bindings_match_pytorch PROPERTIES TIMEOUT 900)
 else ()
   message(STATUS "No Python at CVVDP_TEST_PYTHON; skipping the PyTorch reference test")
 endif ()

@@ -42,11 +42,12 @@
 #include "cvvdp_params.h"
 #include "cvvdp_versions.h"
 #include "display_model.h"
-#include "display_models.h"
 #include "masking.h"
 #include "temporal.h"
 // The pipelines. Colour (stages 1-3, input -> A, RG, YV), one video per call,
-// for 8- and 16-bit samples:
+// for 8- and 16-bit samples, and RGB also for float16 and float32:
+#include "cvvdp_colour_rgb_cpu_f16.h"
+#include "cvvdp_colour_rgb_cpu_f32.h"
 #include "cvvdp_colour_rgb_cpu_u16.h"
 #include "cvvdp_colour_rgb_cpu_u8.h"
 #include "cvvdp_colour_yuv_cpu_u16.h"
@@ -61,6 +62,8 @@
 #ifdef CVVDP_CUDA
 #include "HalideRuntimeCuda.h"
 #include "cuda_memory_pool.h"
+#include "cvvdp_colour_rgb_cuda_f16.h"
+#include "cvvdp_colour_rgb_cuda_f32.h"
 #include "cvvdp_colour_rgb_cuda_u16.h"
 #include "cvvdp_colour_rgb_cuda_u8.h"
 #include "cvvdp_colour_yuv_cuda_u16.h"
@@ -72,6 +75,8 @@
 #endif
 #ifdef CVVDP_METAL
 #include "HalideRuntimeMetal.h"
+#include "cvvdp_colour_rgb_metal_f16.h"
+#include "cvvdp_colour_rgb_metal_f32.h"
 #include "cvvdp_colour_rgb_metal_u16.h"
 #include "cvvdp_colour_rgb_metal_u8.h"
 #include "cvvdp_colour_yuv_metal_u16.h"
@@ -83,6 +88,8 @@
 #endif
 #ifdef CVVDP_VULKAN
 #include "HalideRuntimeVulkan.h"
+#include "cvvdp_colour_rgb_vulkan_f16.h"
+#include "cvvdp_colour_rgb_vulkan_f32.h"
 #include "cvvdp_colour_rgb_vulkan_u16.h"
 #include "cvvdp_colour_rgb_vulkan_u8.h"
 #include "cvvdp_colour_yuv_vulkan_u16.h"
@@ -421,7 +428,7 @@ void release_device(int api) {
 
 // Which colour pipeline one side's frames go through, and how to read them.
 // Each side has its own, so test and reference can differ (Y'CbCr or R'G'B',
-// 8- or 16-bit).
+// 8- or 16-bit integers, or for R'G'B' float16 or float32).
 struct ColourPipeline {
     bool rgb = false;  // R'G'B' frames (rgb_pipeline), else Y'CbCr (yuv_pipeline)
     decltype(&cvvdp_colour_yuv_cpu_u8) yuv_pipeline = nullptr;
@@ -433,52 +440,80 @@ struct ColourPipeline {
     bool bt2020 = false;
 };
 
-// The colour pipeline for frames in `format`, on the CPU (gpu nullptr) or
-// the GPU. They all output float16 (cvvdp::kRingType): ring slots, or image
-// buffers.
-ColourPipeline colour_pipeline(const cvvdp_format &format, const halide_device_interface_t *gpu) {
-    const bool rgb = format.layout == CVVDP_RGB;
-    const bool is_16_bit = format.bit_depth > 8;
-    ColourPipeline c;
-    c.rgb = rgb;
-    c.bit_depth = format.bit_depth;
-    c.chroma_subsampling_x = format.layout == CVVDP_YUV420 || format.layout == CVVDP_YUV422;
-    c.chroma_subsampling_y = format.layout == CVVDP_YUV420;
-    c.bt2020 = format.colour_space == CVVDP_BT2020;
-    if (rgb) {
-        c.rgb_pipeline = is_16_bit ? cvvdp_colour_rgb_cpu_u16 : cvvdp_colour_rgb_cpu_u8;
-    } else {
-        c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_cpu_u16 : cvvdp_colour_yuv_cpu_u8;
-    }
+// One device's colour pipelines, by layout and sample type. (Every RGB one
+// has the same signature, as does every Y'CbCr one: the sample type is in
+// the buffers they take.)
+struct DeviceColourPipelines {
+    decltype(&cvvdp_colour_yuv_cpu_u8) yuv_u8;
+    decltype(&cvvdp_colour_yuv_cpu_u8) yuv_u16;
+    decltype(&cvvdp_colour_rgb_cpu_u8) rgb_u8;
+    decltype(&cvvdp_colour_rgb_cpu_u8) rgb_u16;
+    decltype(&cvvdp_colour_rgb_cpu_u8) rgb_f16;
+    decltype(&cvvdp_colour_rgb_cpu_u8) rgb_f32;
+};
+
+// The colour pipelines for the CPU (gpu nullptr) or a GPU API.
+DeviceColourPipelines device_colour_pipelines(const halide_device_interface_t *gpu) {
 #ifdef CVVDP_CUDA
     if (gpu == halide_cuda_device_interface()) {
-        if (rgb) {
-            c.rgb_pipeline = is_16_bit ? cvvdp_colour_rgb_cuda_u16 : cvvdp_colour_rgb_cuda_u8;
-        } else {
-            c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_cuda_u16 : cvvdp_colour_yuv_cuda_u8;
-        }
+        return {cvvdp_colour_yuv_cuda_u8, cvvdp_colour_yuv_cuda_u16, cvvdp_colour_rgb_cuda_u8,
+                cvvdp_colour_rgb_cuda_u16, cvvdp_colour_rgb_cuda_f16, cvvdp_colour_rgb_cuda_f32};
     }
 #endif
 #ifdef CVVDP_METAL
     if (gpu == halide_metal_device_interface()) {
-        if (rgb) {
-            c.rgb_pipeline = is_16_bit ? cvvdp_colour_rgb_metal_u16 : cvvdp_colour_rgb_metal_u8;
-        } else {
-            c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_metal_u16 : cvvdp_colour_yuv_metal_u8;
-        }
+        return {cvvdp_colour_yuv_metal_u8, cvvdp_colour_yuv_metal_u16, cvvdp_colour_rgb_metal_u8,
+                cvvdp_colour_rgb_metal_u16, cvvdp_colour_rgb_metal_f16, cvvdp_colour_rgb_metal_f32};
     }
 #endif
 #ifdef CVVDP_VULKAN
     if (gpu == halide_vulkan_device_interface()) {
-        if (rgb) {
-            c.rgb_pipeline = is_16_bit ? cvvdp_colour_rgb_vulkan_u16 : cvvdp_colour_rgb_vulkan_u8;
-        } else {
-            c.yuv_pipeline = is_16_bit ? cvvdp_colour_yuv_vulkan_u16 : cvvdp_colour_yuv_vulkan_u8;
-        }
+        return {cvvdp_colour_yuv_vulkan_u8,  cvvdp_colour_yuv_vulkan_u16,
+                cvvdp_colour_rgb_vulkan_u8,  cvvdp_colour_rgb_vulkan_u16,
+                cvvdp_colour_rgb_vulkan_f16, cvvdp_colour_rgb_vulkan_f32};
     }
 #endif
     (void)gpu;  // unused in a CPU-only build
+    return {cvvdp_colour_yuv_cpu_u8, cvvdp_colour_yuv_cpu_u16, cvvdp_colour_rgb_cpu_u8,
+            cvvdp_colour_rgb_cpu_u16, cvvdp_colour_rgb_cpu_f16, cvvdp_colour_rgb_cpu_f32};
+}
+
+// The colour pipeline for frames in `format` (already checked by
+// check_format), on the CPU (gpu nullptr) or the GPU. They all output float16
+// (cvvdp::kRingType): ring slots, or image buffers.
+ColourPipeline colour_pipeline(const cvvdp_format &format, const halide_device_interface_t *gpu) {
+    const DeviceColourPipelines pipelines = device_colour_pipelines(gpu);
+    const bool is_float = format.sample_type == CVVDP_SAMPLES_FLOAT;
+    const bool is_16_bit = format.bit_depth > 8;
+    ColourPipeline c;
+    c.rgb = format.layout == CVVDP_RGB;
+    c.bit_depth = format.bit_depth;
+    c.chroma_subsampling_x = format.layout == CVVDP_YUV420 || format.layout == CVVDP_YUV422;
+    c.chroma_subsampling_y = format.layout == CVVDP_YUV420;
+    c.bt2020 = format.colour_space == CVVDP_BT2020;
+    if (!c.rgb) {
+        c.yuv_pipeline = is_16_bit ? pipelines.yuv_u16 : pipelines.yuv_u8;
+    } else if (is_float) {
+        c.rgb_pipeline = format.bit_depth == 16 ? pipelines.rgb_f16 : pipelines.rgb_f32;
+    } else {
+        c.rgb_pipeline = is_16_bit ? pipelines.rgb_u16 : pipelines.rgb_u8;
+    }
     return c;
+}
+
+// The size of one sample of a frame in `format`, in bytes, and its Halide type.
+int sample_bytes(const cvvdp_format &format) {
+    if (format.sample_type == CVVDP_SAMPLES_FLOAT) {
+        return format.bit_depth / 8;  // 16 or 32 bits
+    }
+    return format.bit_depth > 8 ? 2 : 1;
+}
+
+halide_type_t sample_halide_type(const cvvdp_format &format) {
+    if (format.sample_type == CVVDP_SAMPLES_FLOAT) {
+        return halide_type_t(halide_type_float, static_cast<uint8_t>(format.bit_depth));
+    }
+    return format.bit_depth > 8 ? halide_type_of<uint16_t>() : halide_type_of<uint8_t>();
 }
 
 // One side's frame as Halide buffers: Y'CbCr planes (x, y), or interleaved
@@ -521,18 +556,17 @@ cvvdp_status run_colour_pipeline(const ColourPipeline &c, Frame &frame, int resi
 
 // ---- Frames from the caller ----------------------------------------------------------
 
-// One plane of the caller's frame as a buffer pointing into its memory (no
-// copy): width x height samples, rows `stride` bytes apart; `samples` per
-// pixel (1 for a Y'CbCr plane, 3 for interleaved RGB).
+// The caller's samples as a buffer pointing into its memory (no copy):
+// width x height pixels (x, y), and for RGB 3 channels (x, y, channel); the
+// strides in samples.
 template<int Dims>
-Halide::Runtime::Buffer<void, Dims> plane_view(const void *data, ptrdiff_t stride, int width,
-                                               int height, int samples, int bytes_per_sample) {
-    const halide_type_t type =
-        bytes_per_sample == 2 ? halide_type_of<uint16_t>() : halide_type_of<uint8_t>();
+Halide::Runtime::Buffer<void, Dims> frame_view(const void *data, halide_type_t type, int width,
+                                               int height, int32_t pixel_stride, int32_t row_stride,
+                                               int32_t channel_stride) {
     halide_dimension_t shape[3] = {
-        {0, width, samples},                                       // min, extent, stride
-        {0, height, static_cast<int32_t>(stride / bytes_per_sample)},  // stride in samples
-        {0, 3, 1},                                                 // RGB: the channel
+        {0, width, pixel_stride},     // min, extent, stride
+        {0, height, row_stride},
+        {0, 3, channel_stride},       // RGB only: the channel
     };
     Halide::Runtime::Buffer<void, Dims> buffer(type, const_cast<void *>(data), Dims, shape);
     // The caller wrote these pixels, not Halide: the host copy is new, so a
@@ -541,56 +575,119 @@ Halide::Runtime::Buffer<void, Dims> plane_view(const void *data, ptrdiff_t strid
     return buffer;
 }
 
-// Wraps the caller's frame (in `format`) as a Frame, without copying.
-// `which` is "test" or "reference", for messages.
+// A stride in bytes as a stride in samples, for a Halide buffer (whose
+// strides are int32): false if it isn't a whole number of samples or is too
+// big.
+bool to_samples(ptrdiff_t bytes, int sample_bytes, int32_t &out) {
+    if (bytes % sample_bytes != 0) {
+        return false;
+    }
+    const ptrdiff_t samples = bytes / sample_bytes;
+    if (samples > std::numeric_limits<int32_t>::max() ||
+        samples < std::numeric_limits<int32_t>::min()) {
+        return false;
+    }
+    out = static_cast<int32_t>(samples);
+    return true;
+}
+
+// Wraps the caller's frame (in `format`) as a Frame. Y'CbCr and interleaved
+// RGB aren't copied; any other RGB layout is copied into `staging`, the
+// session's interleaved buffer for this side (allocated on first use, reused
+// for later frames), which the RGB pipelines take. `which` is "test" or
+// "reference", for messages.
 cvvdp_status wrap_frame(const cvvdp_frame *frame, const cvvdp_format &format, const char *which,
-                        Frame &out) {
+                        Halide::Runtime::Buffer<void, 3> &staging, Frame &out) {
     if (frame == nullptr) {
         return fail(CVVDP_ERROR_ARGUMENT, "the %s frame is NULL", which);
     }
-    const int bytes = format.bit_depth > 8 ? 2 : 1;
-    const bool rgb = format.layout == CVVDP_RGB;
-    const int planes = rgb ? 1 : 3;
-    // U and V sizes, rounded up as FFmpeg does.
+    const int bytes = sample_bytes(format);
+    const halide_type_t type = sample_halide_type(format);
+
+    if (format.layout == CVVDP_RGB) {
+        if (frame->planes[0] == nullptr) {
+            return fail(CVVDP_ERROR_ARGUMENT, "the %s frame's plane 0 is NULL", which);
+        }
+        // 0: interleaved.
+        const ptrdiff_t pixel_bytes = frame->pixel_stride != 0 ? frame->pixel_stride : 3 * bytes;
+        const ptrdiff_t channel_bytes = frame->channel_stride != 0 ? frame->channel_stride : bytes;
+        int32_t pixel = 0, row = 0, channel = 0;
+        if (!to_samples(pixel_bytes, bytes, pixel) || !to_samples(frame->row_strides[0], bytes, row) ||
+            !to_samples(channel_bytes, bytes, channel)) {
+            return fail(CVVDP_ERROR_ARGUMENT,
+                        "the %s frame's strides (pixel %td, row %td, channel %td bytes) must be "
+                        "whole numbers of %d-byte samples", which, pixel_bytes,
+                        frame->row_strides[0], channel_bytes, bytes);
+        }
+        const bool interleaved = pixel == 3 && channel == 1;
+        // Rows can't overlap: at least a whole row apart (either way: a
+        // negative stride is a flipped view).
+        if (interleaved && std::abs(static_cast<long long>(row)) < 3LL * format.width) {
+            return fail(CVVDP_ERROR_ARGUMENT,
+                        "the %s frame's row stride is %td bytes; interleaved RGB needs at least %d "
+                        "(a whole row), or at most -%d (flipped)", which, frame->row_strides[0],
+                        3 * format.width * bytes, 3 * format.width * bytes);
+        }
+        Halide::Runtime::Buffer<void, 3> view = frame_view<3>(
+            frame->planes[0], type, format.width, format.height, pixel, row, channel);
+        if (interleaved) {
+            out.rgb = view;
+            return CVVDP_OK;
+        }
+        // Another layout (e.g. planar): copied into interleaved order.
+        if (staging.data() == nullptr) {
+            staging = Halide::Runtime::Buffer<void, 3>::make_interleaved(type, format.width,
+                                                                        format.height, 3);
+        }
+        staging.copy_from(view);
+        staging.set_host_dirty();  // new on the CPU: a GPU pipeline must upload it
+        out.rgb = staging;
+        return CVVDP_OK;
+    }
+
+    // Y'CbCr: three planes; U and V sizes rounded up as FFmpeg does.
     const int chroma_width =
         format.layout == CVVDP_YUV444 ? format.width : (format.width + 1) / 2;
     const int chroma_height =
         format.layout == CVVDP_YUV420 ? (format.height + 1) / 2 : format.height;
-    for (int p = 0; p < planes; p++) {
-        const int width = rgb ? format.width * 3 : (p == 0 ? format.width : chroma_width);
+    int32_t rows[3] = {0, 0, 0};
+    for (int p = 0; p < 3; p++) {
+        const int width = p == 0 ? format.width : chroma_width;
         if (frame->planes[p] == nullptr) {
             return fail(CVVDP_ERROR_ARGUMENT, "the %s frame's plane %d is NULL", which, p);
         }
-        if (frame->strides[p] < static_cast<ptrdiff_t>(width) * bytes ||
-            frame->strides[p] % bytes != 0) {
+        if (frame->row_strides[p] < static_cast<ptrdiff_t>(width) * bytes ||
+            !to_samples(frame->row_strides[p], bytes, rows[p])) {
             return fail(CVVDP_ERROR_ARGUMENT,
-                        "the %s frame's plane %d has a stride of %td bytes; it needs at least %d "
-                        "(a whole row), a multiple of %d", which, p, frame->strides[p],
+                        "the %s frame's plane %d has a row stride of %td bytes; it needs at least "
+                        "%d (a whole row), a multiple of %d", which, p, frame->row_strides[p],
                         width * bytes, bytes);
         }
     }
-    if (rgb) {
-        out.rgb = plane_view<3>(frame->planes[0], frame->strides[0], format.width, format.height, 3,
-                                bytes);
-    } else {
-        out.y = plane_view<2>(frame->planes[0], frame->strides[0], format.width, format.height, 1,
-                              bytes);
-        out.u = plane_view<2>(frame->planes[1], frame->strides[1], chroma_width, chroma_height, 1,
-                              bytes);
-        out.v = plane_view<2>(frame->planes[2], frame->strides[2], chroma_width, chroma_height, 1,
-                              bytes);
-    }
+    out.y = frame_view<2>(frame->planes[0], type, format.width, format.height, 1, rows[0], 0);
+    out.u = frame_view<2>(frame->planes[1], type, chroma_width, chroma_height, 1, rows[1], 0);
+    out.v = frame_view<2>(frame->planes[2], type, chroma_width, chroma_height, 1, rows[2], 0);
     return CVVDP_OK;
 }
 
-// A copy of a buffer that owns its pixels (same layout, row padding
-// dropped). An empty buffer stays empty.
+// A copy of a buffer that owns its pixels (row padding dropped): a Y'CbCr
+// plane in the same layout; RGB (3 dimensions) always interleaved, as the
+// RGB pipelines take it. (Buffer::copy() orders the copy's dimensions by
+// their strides, so a flipped view, whose row stride is negative, would come
+// out with rows innermost.) An empty buffer stays empty.
 template<int Dims>
 Halide::Runtime::Buffer<void, Dims> owned_copy(const Halide::Runtime::Buffer<void, Dims> &buffer) {
     if (buffer.data() == nullptr) {
         return buffer;
     }
-    Halide::Runtime::Buffer<void, Dims> copy = buffer.copy();
+    Halide::Runtime::Buffer<void, Dims> copy;
+    if constexpr (Dims == 3) {
+        copy = Halide::Runtime::Buffer<void, 3>::make_interleaved(buffer.type(), buffer.width(),
+                                                                  buffer.height(), 3);
+        copy.copy_from(buffer);
+    } else {
+        copy = buffer.copy();
+    }
     copy.set_host_dirty();
     return copy;
 }
@@ -614,7 +711,20 @@ cvvdp_status check_format(const cvvdp_format *format, const char *which) {
         return fail(CVVDP_ERROR_ARGUMENT, "the %s format's colour space (%d) is unknown", which,
                     static_cast<int>(format->colour_space));
     }
-    if (format->layout == CVVDP_RGB) {
+    if (format->sample_type != CVVDP_SAMPLES_UINT && format->sample_type != CVVDP_SAMPLES_FLOAT) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the %s format's sample type (%d) is unknown", which,
+                    static_cast<int>(format->sample_type));
+    }
+    if (format->sample_type == CVVDP_SAMPLES_FLOAT) {
+        if (format->layout != CVVDP_RGB) {
+            return fail(CVVDP_ERROR_UNSUPPORTED, "the %s format has float samples: only RGB can "
+                        "be float", which);
+        }
+        if (format->bit_depth != 16 && format->bit_depth != 32) {
+            return fail(CVVDP_ERROR_UNSUPPORTED, "the %s format is %d-bit float RGB: float RGB "
+                        "must be 16 or 32-bit", which, format->bit_depth);
+        }
+    } else if (format->layout == CVVDP_RGB) {
         if (format->bit_depth != 8 && format->bit_depth != 16) {
             return fail(CVVDP_ERROR_UNSUPPORTED, "the %s format is %d-bit RGB: RGB must be 8 or "
                         "16-bit", which, format->bit_depth);
@@ -757,6 +867,10 @@ struct cvvdp_session {
     // ---- The inputs ----
     cvvdp_format test_format{};
     cvvdp_format ref_format{};
+    // RGB frames that aren't interleaved are copied into these first (see
+    // wrap_frame); empty until needed.
+    Halide::Runtime::Buffer<void, 3> test_staging;
+    Halide::Runtime::Buffer<void, 3> ref_staging;
     // Stages 1-3 for each side's frames, on the session's device.
     ColourPipeline test_colour;
     ColourPipeline ref_colour;
@@ -985,9 +1099,9 @@ cvvdp_status push_one(cvvdp_session &s, const cvvdp_frame *test, const cvvdp_fra
         return fail(CVVDP_ERROR_STATE, "an earlier call on this session failed");
     }
     FramePair pair;
-    cvvdp_status status = wrap_frame(test, s.test_format, "test", pair.test);
+    cvvdp_status status = wrap_frame(test, s.test_format, "test", s.test_staging, pair.test);
     if (status == CVVDP_OK) {
-        status = wrap_frame(ref, s.ref_format, "reference", pair.ref);
+        status = wrap_frame(ref, s.ref_format, "reference", s.ref_staging, pair.ref);
     }
     if (status != CVVDP_OK) {
         return status;  // a bad argument: the session can go on
@@ -1070,15 +1184,22 @@ const char *cvvdp_versions(void) {
     return names.c_str();
 }
 
-const char *cvvdp_displays(void) {
-    static const std::string names = [] {
-        std::string text;
-        for (const cvvdp_display_model &model : cvvdp::kDisplayModels) {
-            text += (text.empty() ? "" : " ") + std::string(model.name);
-        }
-        return text;
-    }();
-    return names.c_str();
+const char *cvvdp_displays(const char *const *config_paths) {
+    clear_error();
+    // Read from the files on each call (they may have changed); kept per
+    // thread until the next call.
+    thread_local std::string text;
+    text.clear();
+    std::vector<std::string> names;
+    std::string error;
+    if (!cvvdp::display_names(config_paths, names, error)) {
+        fail(CVVDP_ERROR_ARGUMENT, "%s", error.c_str());
+        return text.c_str();
+    }
+    for (const std::string &name : names) {
+        text += (text.empty() ? "" : " ") + name;
+    }
+    return text.c_str();
 }
 
 const char *cvvdp_devices(void) {
@@ -1129,18 +1250,18 @@ void cvvdp_config_init(cvvdp_config *config) {
     config->distogram = 0;
 }
 
-cvvdp_status cvvdp_display_model_init(cvvdp_display_model *display, const char *name) {
+cvvdp_status cvvdp_display_model_init(cvvdp_display_model *display, const char *name,
+                                      const char *const *config_paths) {
     clear_error();
     if (display == nullptr) {
         return fail(CVVDP_ERROR_ARGUMENT, "the display is NULL");
     }
-    const char *wanted = name != nullptr ? name : "standard_4k";
-    const cvvdp_display_model *model = cvvdp::find_display(wanted);
-    if (model == nullptr) {
-        return fail(CVVDP_ERROR_ARGUMENT, "unknown display '%s'. Known displays: %s", wanted,
-                    cvvdp_displays());
+    cvvdp_display_model model;
+    std::string error;
+    if (!cvvdp::load_display(name != nullptr ? name : "standard_4k", config_paths, model, error)) {
+        return fail(CVVDP_ERROR_ARGUMENT, "%s", error.c_str());
     }
-    *display = *model;
+    *display = model;
     return CVVDP_OK;
 }
 
@@ -1194,8 +1315,16 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
         fail(CVVDP_ERROR_ARGUMENT, "unknown version '%s' (%s)", c.version, cvvdp_versions());
         return nullptr;
     }
-    const cvvdp_display_model &display =
-        c.display != nullptr ? *c.display : *cvvdp::find_display("standard_4k");
+    // NULL: the library's standard_4k.
+    cvvdp_display_model default_display{};
+    if (c.display == nullptr) {
+        std::string error;
+        if (!cvvdp::load_display("standard_4k", nullptr, default_display, error)) {
+            fail(CVVDP_ERROR_ARGUMENT, "the default display: %s", error.c_str());
+            return nullptr;
+        }
+    }
+    const cvvdp_display_model &display = c.display != nullptr ? *c.display : default_display;
     if (check_display(display) != CVVDP_OK) {
         return nullptr;
     }

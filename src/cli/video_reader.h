@@ -86,8 +86,10 @@ public:
     virtual int height() const = 0;
     virtual double frames_per_second() const = 0;
     // The frames' sample bits: 8, 10, 12 or 16. Frames hold uint8 samples
-    // for 8, uint16 otherwise.
+    // for 8, uint16 otherwise. (32 for float frames: see is_float.)
     virtual int bit_depth() const = 0;
+    // True: frames hold float32 RGB samples (OpenEXR image sequences).
+    virtual bool is_float() const { return false; }
     // True: frames are interleaved R'G'B' (VideoFrame::rgb); false: Y'CbCr
     // planes, described by chroma_subsampling() and color_matrix().
     virtual bool is_rgb() const = 0;

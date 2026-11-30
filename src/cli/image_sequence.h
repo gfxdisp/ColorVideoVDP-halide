@@ -2,8 +2,9 @@
 // ColorVideoVDP takes them (video_source_image_frames): a file name with a
 // C-style frame number, e.g. "frames/test_%04d.png", and a frame rate
 // (--fps, required). Frames are read from 0, or the frames --frames picks
-// (see FrameRange), until the first missing file. Each frame is an 8- or 16-bit RGB image (PNG, JPEG), loaded
-// when it's read and handed out as interleaved R'G'B'.
+// (see FrameRange), until the first missing file. Each frame is an 8- or
+// 16-bit RGB image (PNG, JPEG) or a float RGB one (OpenEXR, read as float32),
+// loaded when it's read and handed out as interleaved R'G'B'.
 //
 // Also the image helpers the single-image path shares.
 
@@ -16,16 +17,26 @@
 
 #include "video_reader.h"  // FrameSource, VideoFrame
 
-// True if `path` names an image file (by extension: .png, .jpg, .jpeg).
+// True if `path` names an image file (by extension: .png, .jpg, .jpeg, .exr).
 bool is_image_path(const std::string &path);
 
 // True if `path` is an image file name with a frame number pattern (%d,
 // %04d, ...): an image sequence.
 bool is_image_sequence_path(const std::string &path);
 
-// Loads an 8- or 16-bit RGB image. Returns nullopt (after printing why) if
-// it can't be loaded or isn't RGB.
+// Loads an RGB image: 8- or 16-bit (PNG, JPEG), or float32 (OpenEXR: its R,
+// G and B channels, half or float, as float32; linear values, as the official
+// reads them with pyexr). Returns nullopt (after printing why) if it can't be
+// loaded or isn't RGB.
 std::optional<Halide::Runtime::Buffer<void, 3>> load_rgb_image(const std::string &path);
+
+// What a loaded image's samples are: 8, 16 or 32 bits, and whether they're
+// floats (OpenEXR) or unsigned integers.
+struct ImageSamples {
+    int bit_depth = 8;
+    bool is_float = false;
+};
+ImageSamples image_samples(const Halide::Runtime::Buffer<void, 3> &image);
 
 // An interleaved copy (RGBRGB...) of an image, as the RGB colour pipeline
 // takes it. (Halide's loader gives separate R, G and B planes.)
@@ -53,7 +64,8 @@ public:
     int width() const override { return width_; }
     int height() const override { return height_; }
     double frames_per_second() const override { return fps_; }
-    int bit_depth() const override { return bit_depth_; }
+    int bit_depth() const override { return samples_.bit_depth; }
+    bool is_float() const override { return samples_.is_float; }
     bool is_rgb() const override { return true; }
     ChromaSubsampling chroma_subsampling() const override { return ChromaSubsampling::Yuv444; }
     ColorMatrix color_matrix() const override { return ColorMatrix::Bt709; }
@@ -79,7 +91,7 @@ private:
     int width_ = 0;
     int height_ = 0;
     double fps_ = 0.0;
-    int bit_depth_ = 8;
+    ImageSamples samples_;  // the first frame's
     // The first frame, loaded by open(), handed out by the first next_frame().
     Halide::Runtime::Buffer<void, 3> first_;
 };
