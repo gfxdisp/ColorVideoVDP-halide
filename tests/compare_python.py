@@ -195,6 +195,7 @@ def main():
     os.environ["CVVDP_LIBRARY"] = str(args.library.resolve())
     sys.path.insert(0, str(REPO / "python"))
     import numpy as np
+    import torch
     import cvvdp_halide as cv
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -330,6 +331,19 @@ def main():
         print("wrong sample type: no error  FAIL")
     except TypeError as e:
         print(f"wrong sample type: TypeError ({e})  ok")
+
+    # A grey image repeated without copying (channel stride 0) is refused.
+    grey = case["test"][..., :1]
+    for name, repeated in (("numpy broadcast", np.broadcast_to(grey, case["test"].shape)),
+                           ("torch expand", torch.from_numpy(grey.copy()).expand(-1, -1, 3))):
+        try:
+            cv.predict(repeated, case["ref"], fmt, fmt)
+            failures += 1
+            print(f"{name}: no error  FAIL")
+        except ValueError as e:
+            ok = "repeats the same memory" in str(e)
+            failures += not ok
+            print(f"{name}: ValueError  {'ok' if ok else 'FAIL'}")
 
     print(f"\n{'all passed' if failures == 0 else f'{failures} FAILED'}")
     return 1 if failures else 0

@@ -418,7 +418,7 @@ It isn't a copy of PyCvvdp's Python interface: it follows the C API.
 ```python
 import cvvdp_halide as cv
 
-# dims: what each array dimension is (H height, W width, C channel, F frame, B batch of 1)
+# dims: what each array dimension is (H height, W width, C channel, F frame)
 test_format = cv.Format("HWC", 1920, 1080, cv.UINT, 8)      # numpy / Pillow images
 ref_format = cv.Format("CHW", 1920, 1080, cv.FLOAT, 32)     # torch, float32 0..1
 ```
@@ -477,7 +477,8 @@ jod, stats = cv.predict(test, ref, test_format, ref_format, fps=60,
 
 #### The details: stats
 
-`stats` is a dict with PyCvvdp's keys, as plain lists (`np.asarray()` works on them):
+`stats` is a dict of plain lists and numbers (`np.asarray()` works on the lists). The names are
+PyCvvdp's, except `frame_q`, which it doesn't have; `Q_per_ch` has no batch dimension:
 
 | key | what it is |
 |-----|------------|

@@ -132,7 +132,7 @@ class Format:
     dims: what each dimension of the arrays is, e.g. "HWC" (numpy/Pillow
         images), "CHW" (torch), or with F for predict()'s whole videos, e.g.
         "FHWC". Letters: H height, W width, C colour channel (3: R, G, B),
-        F frame, B batch (only 1 is supported).
+        F frame.
     width, height: the frames' size in pixels.
     sample_type: UINT (display-encoded integers, full range) or FLOAT
         (display-encoded 0 to 1, or for a display whose EOTF is linear,
@@ -143,8 +143,8 @@ class Format:
     def __init__(self, dims, width, height, sample_type, bit_depth):
         dims = str(dims).upper()
         for letter in dims:
-            if letter not in "HWCFB":
-                raise ValueError(f"dims '{dims}': unknown dimension '{letter}' (H, W, C, F or B)")
+            if letter not in "HWCF":
+                raise ValueError(f"dims '{dims}': unknown dimension '{letter}' (H, W, C or F)")
         if len(set(dims)) != len(dims):
             raise ValueError(f"dims '{dims}' names a dimension twice")
         for needed in "HWC":
@@ -187,8 +187,12 @@ def _frame_struct(view, fmt, dims, frame_offset, what):
                          f"{fmt.width}x{fmt.height}")
     if size["C"] != 3:
         raise ValueError(f"{what} has {size['C']} colour channels: frames must be RGB (3)")
-    if size.get("B", 1) != 1:
-        raise ValueError(f"{what} has a batch of {size['B']}: only one is supported")
+    # An array repeated without copying (np.broadcast_to, torch's expand) has
+    # stride 0, which the C API takes to mean "interleaved".
+    if stride["C"] == 0 or (stride["W"] == 0 and size["W"] > 1):
+        raise ValueError(f"{what} repeats the same memory along a dimension (a stride of 0, as "
+                         "np.broadcast_to or torch's expand give): copy it first (.copy() or "
+                         ".clone(memory_format=torch.contiguous_format))")
     frame = _lib.FrameStruct()
     frame.planes[0] = view.address + frame_offset
     frame.row_strides[0] = stride["H"]
@@ -283,8 +287,6 @@ class Session:
         if not handle:
             _raise_last_error()
         self._handle = handle
-        self._pushed = 0
-        self._finished = False
 
     # ---- Information ----
 
@@ -319,12 +321,11 @@ class Session:
         ref_frame = _frame_struct(ref_view, self.ref_format, self.ref_format.dims, 0,
                                   "the reference frame")
         _check(_lib.push_frame(session, ctypes.byref(test_frame), ctypes.byref(ref_frame)))
-        self._pushed += 1
         return self._receive_heatmaps()
 
     def finish(self):
         """Scores what's left and returns (jod, stats). jod is a float.
-        stats (as the official's, as plain lists; np.asarray works on them):
+        stats (plain lists; np.asarray works on them):
             Q_per_ch        [channel][frame][band]: each frame's quality per
                             channel (A-sustained, RG, YV, A-transient; no
                             transient for an image) and spatial band
@@ -338,7 +339,6 @@ class Session:
         jod = _lib.session_finish(session)
         if math.isnan(jod):
             _raise_last_error(_lib.ERROR_STATE)
-        self._finished = True
         stats = self._stats()
         if self._heatmap:
             stats["heatmap"] = self._receive_heatmaps()
