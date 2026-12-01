@@ -570,7 +570,7 @@ cvvdp_config make_config(const Options &options, cvvdp_display_model &display) {
     }
     config.display = &display;
     config.temporal_padding = options.temp_padding;
-    config.resize = options.resize;
+    config.full_screen_resize = options.resize;
     config.heatmap = options.heatmap;
     config.distogram = options.distogram ? 1 : 0;
     return config;

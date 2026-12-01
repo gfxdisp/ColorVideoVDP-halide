@@ -234,7 +234,7 @@ class Session:
         session.close()                     # or use `with Session(...) as session:`
 
     test_format, ref_format: Format objects (they may differ in dims and
-        sample type, and with resize in size). Each push's frames have no F.
+        sample type, and with full_screen_resize in size). Each push's frames have no F.
     fps: frames per second; 0 for an image (one pair).
     display: a display name (read with config_paths) or a DisplayModel.
     version: the official release, "0.5.7" (default) or "0.6.0".
@@ -242,14 +242,14 @@ class Session:
         "cuda:N", "metal" or "vulkan". Images always run on the CPU.
     heatmap: None, "raw", "threshold" or "supra-threshold".
     temporal_padding: None (the release's), "replicate" or "symmetric".
-    resize: None, or "nearest", "bilinear", "bicubic", "area": frames are
-        scaled to the display's resolution (--full-screen-resize), so test
+    full_screen_resize: None, or "nearest", "bilinear", "bicubic", "area":
+        frames are scaled to the display's resolution (--full-screen-resize), so test
         and reference can have different sizes.
     """
 
     def __init__(self, test_format, ref_format, fps=0, display="standard_4k", version=None,
-                 device="auto", heatmap=None, temporal_padding=None, resize=None,
-                 config_paths=None):
+                 device="auto", heatmap=None, temporal_padding=None,
+                 full_screen_resize=None, config_paths=None):
         self._handle = None
         if not isinstance(test_format, Format) or not isinstance(ref_format, Format):
             raise TypeError("test_format and ref_format must be Format objects")
@@ -262,9 +262,9 @@ class Session:
         if temporal_padding not in _lib.PADDING:
             raise ValueError(f"temporal_padding {temporal_padding!r}: None, 'replicate' or "
                              "'symmetric'")
-        if resize not in _lib.RESIZE:
-            raise ValueError(f"resize {resize!r}: None, 'nearest', 'bilinear', 'bicubic' or "
-                             "'area'")
+        if full_screen_resize not in _lib.RESIZE:
+            raise ValueError(f"full_screen_resize {full_screen_resize!r}: None, 'nearest', "
+                             "'bilinear', 'bicubic' or 'area'")
         self.test_format = test_format
         self.ref_format = ref_format
         self.fps = float(fps)
@@ -273,7 +273,7 @@ class Session:
             display, config_paths)
 
         # The size compared at, for stats.
-        if resize is None:
+        if full_screen_resize is None:
             self._size = (test_format.width, test_format.height)
         else:
             self._size = tuple(self.display._struct.resolution)
@@ -285,7 +285,7 @@ class Session:
             config.version = str(version).encode("utf-8")
         config.display = ctypes.pointer(self.display._struct)
         config.temporal_padding = _lib.PADDING[temporal_padding]
-        config.resize = _lib.RESIZE[resize]
+        config.full_screen_resize = _lib.RESIZE[full_screen_resize]
         config.heatmap = _lib.HEATMAP[heatmap]
         config.distogram = 1  # for stats' Q_per_ch and rho_band
         test = test_format._struct(self.fps)
@@ -339,8 +339,8 @@ class Session:
             rho_band        each band's peak frequency, cycles/degree
             frame_q         each frame's quality Q, before pooling
             frames_per_second, width, height, N_frames
-                            what was compared (with resize, width and height
-                            are the display's resolution)
+                            what was compared (with full_screen_resize, width
+                            and height are the display's resolution)
             heatmap         (with a heatmap) the heatmap frames not already
                             returned by push(): a list of HeatmapFrame
         """
@@ -434,7 +434,7 @@ def predict(test, ref, test_format, ref_format, fps=0, **options):
         frames.
     fps: frames per second; 0 (the default) for an image.
     options: as Session's (display, version, device, heatmap, temporal_padding,
-        resize, config_paths).
+        full_screen_resize, config_paths).
     """
     test_view = _arrays.describe(test, "test")
     ref_view = _arrays.describe(ref, "ref")

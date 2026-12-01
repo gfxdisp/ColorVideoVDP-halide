@@ -17,7 +17,7 @@ values (cd/m^2) on standard_hdr_linear; OpenEXR files read by the program
 (cvvdp-halide, half and float EXR) against the official reading them with
 pyexr; a short video, streamed and all at once, also from a GPU tensor; a display
 read from a --config-paths folder; and a test and a reference of different
-sizes with resize (every filter; images, also through the program's
+sizes with full_screen_resize (every filter; images, also through the program's
 --full-screen-resize, and a video), against the official given arrays resized
 as its .yuv reader does, since its predict() can't resize.
 
@@ -109,11 +109,11 @@ def make_cases(work_dir):
     cases = []
 
     def add(name, version, display, test, ref, test_dims, ref_dims, official_test,
-            official_ref, official_dims, fps=0, resize=None):
+            official_ref, official_dims, fps=0, full_screen_resize=None):
         cases.append(dict(name=name, version=version, display=display, fps=fps, test=test,
                           ref=ref, test_dims=test_dims, ref_dims=ref_dims,
                           official_test=official_test, official_ref=official_ref,
-                          official_dims=official_dims, resize=resize))
+                          official_dims=official_dims, full_screen_resize=full_screen_resize))
 
     for version in ("0.5.6", "0.6.0"):
         v = version
@@ -173,12 +173,13 @@ def make_cases(work_dir):
         small = np.asarray(Image.fromarray(noisy).resize((320, 180), Image.BICUBIC))
         for mode in ("nearest", "bilinear", "bicubic", "area"):
             add(f"sizes-{mode}-v{v}", v, "standard_fhd", small, parrot, "HWC", "HWC",
-                resized(small[None], mode)[0], resized(parrot[None], mode)[0], "HWC", resize=mode)
+                resized(small[None], mode)[0], resized(parrot[None], mode)[0], "HWC",
+                full_screen_resize=mode)
         small_video = np.stack([small, small[:, ::-1]] * 6)
         ref_video = np.stack([parrot, parrot[:, ::-1]] * 6)
         add(f"sizes-video-bilinear-v{v}", v, "standard_fhd", small_video, ref_video, "FHWC",
             "FHWC", resized(small_video, "bilinear"), resized(ref_video, "bilinear"), "FHWC",
-            fps=30, resize="bilinear")
+            fps=30, full_screen_resize="bilinear")
 
     # Save the official's arrays.
     for i, case in enumerate(cases):
@@ -249,10 +250,10 @@ def main():
         rf = format_for(cv, case["ref"], case["ref_dims"])
         jod, stats = cv.predict(case["test"], case["ref"], tf, rf, fps=case["fps"],
                                 display=case["display"], version=RELEASE[case["version"]],
-                                resize=case["resize"])
+                                full_screen_resize=case["full_screen_resize"])
         extra = ""
         # stats has the size compared at: the display's, if resized.
-        size = (1920, 1080) if case["resize"] else (tf.width, tf.height)
+        size = (1920, 1080) if case["full_screen_resize"] else (tf.width, tf.height)
         if (stats["width"], stats["height"]) != size:
             failures += 1
             extra = f"  stats: size {stats['width']}x{stats['height']}, not {size[0]}x{size[1]}"
@@ -264,7 +265,7 @@ def main():
                                  rf.bit_depth)
             with cv.Session(frame_tf, frame_rf, fps=case["fps"], display=case["display"],
                             version=RELEASE[case["version"]],
-                            resize=case["resize"]) as session:
+                            full_screen_resize=case["full_screen_resize"]) as session:
                 for f in range(case["test"].shape[0]):
                     session.push(case["test"][f], case["ref"][f])
                 streamed, _ = session.finish()
@@ -321,7 +322,7 @@ def main():
 
     # Images of different sizes through the program. Without a resize both
     # the program and the bindings refuse them.
-    for sizes_case in [c for c in cases if c["resize"] and c["fps"] == 0]:
+    for sizes_case in [c for c in cases if c["full_screen_resize"] and c["fps"] == 0]:
         paths = []
         for side in ("test", "ref"):
             path = args.work_dir / f"sizes_{side}.png"
@@ -329,7 +330,7 @@ def main():
             paths.append(str(path))
         command = [str(exe), "--test", paths[0], "--ref", paths[1], "--display",
                    sizes_case["display"], "--metric", RELEASE[sizes_case["version"]]]
-        result = subprocess.run([*command, "--full-screen-resize", sizes_case["resize"]],
+        result = subprocess.run([*command, "--full-screen-resize", sizes_case["full_screen_resize"]],
                                 capture_output=True, text=True)
         if result.returncode != 0:
             failures += 1

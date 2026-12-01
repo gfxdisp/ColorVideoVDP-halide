@@ -102,7 +102,7 @@ class ConfigStruct(ctypes.Structure):
         ("version", ctypes.c_char_p),
         ("display", ctypes.POINTER(DisplayModelStruct)),
         ("temporal_padding", ctypes.c_int),
-        ("resize", ctypes.c_int),
+        ("full_screen_resize", ctypes.c_int),
         ("heatmap", ctypes.c_int),
         ("distogram", ctypes.c_int),
     ]

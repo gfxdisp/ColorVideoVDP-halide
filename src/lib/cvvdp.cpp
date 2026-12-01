@@ -1249,7 +1249,7 @@ void cvvdp_config_init(cvvdp_config *config) {
     config->version = kReleases[0].name;
     config->display = nullptr;
     config->temporal_padding = CVVDP_PADDING_DEFAULT;
-    config->resize = CVVDP_RESIZE_NONE;
+    config->full_screen_resize = CVVDP_RESIZE_NONE;
     config->heatmap = CVVDP_HEATMAP_NONE;
     config->distogram = 0;
 }
@@ -1302,7 +1302,7 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
         return nullptr;
     }
     // Different sizes are fine when both are scaled to the display's.
-    if (c.resize == CVVDP_RESIZE_NONE && (test_format->width != ref_format->width ||
+    if (c.full_screen_resize == CVVDP_RESIZE_NONE && (test_format->width != ref_format->width ||
                                           test_format->height != ref_format->height)) {
         fail(CVVDP_ERROR_ARGUMENT, "test is %dx%d but reference is %dx%d (a resize, the "
              "program's --full-screen-resize, scales both to the display's resolution)",
@@ -1336,9 +1336,10 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
         return nullptr;
     }
     if (c.temporal_padding < CVVDP_PADDING_DEFAULT || c.temporal_padding > CVVDP_PADDING_SYMMETRIC ||
-        c.resize < CVVDP_RESIZE_NONE || c.resize > CVVDP_RESIZE_AREA ||
+        c.full_screen_resize < CVVDP_RESIZE_NONE || c.full_screen_resize > CVVDP_RESIZE_AREA ||
         c.heatmap < CVVDP_HEATMAP_NONE || c.heatmap > CVVDP_HEATMAP_SUPRA_THRESHOLD) {
-        fail(CVVDP_ERROR_ARGUMENT, "the config's temporal_padding, resize or heatmap is unknown");
+        fail(CVVDP_ERROR_ARGUMENT, "the config's temporal_padding, full_screen_resize or heatmap "
+             "is unknown");
         return nullptr;
     }
 #ifndef CVVDP_HEATMAP
@@ -1380,14 +1381,14 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
     // CVVDP_RESIZE_NEAREST.. match cvvdp::ResizeMode's numbers.
     s->width = test_format->width;
     s->height = test_format->height;
-    if (c.resize != CVVDP_RESIZE_NONE) {
+    if (c.full_screen_resize != CVVDP_RESIZE_NONE) {
         s->width = s->display.width;
         s->height = s->display.height;
         if (test_format->width != s->width || test_format->height != s->height) {
-            s->test_resize = static_cast<int>(c.resize);
+            s->test_resize = static_cast<int>(c.full_screen_resize);
         }
         if (ref_format->width != s->width || ref_format->height != s->height) {
-            s->ref_resize = static_cast<int>(c.resize);
+            s->ref_resize = static_cast<int>(c.full_screen_resize);
         }
     }
     s->fps = test_format->fps;

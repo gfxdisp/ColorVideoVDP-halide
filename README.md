@@ -425,7 +425,7 @@ ref_format = cv.Format("CHW", 1920, 1080, cv.FLOAT, 32)     # torch, float32 0..
 
 The sample types are `cv.UINT` (8 or 16 bits, display-encoded, full range) and `cv.FLOAT` (16 or
 32 bits: display-encoded 0 to 1, or linear cd/m^2 for a display with a linear EOTF, as
-PyCvvdp takes floats). Test and reference may differ in dims and sample type, and in size with `resize`. Frames that
+PyCvvdp takes floats). Test and reference may differ in dims and sample type, and in size with `full_screen_resize`. Frames that
 aren't interleaved RGB (e.g. C x H x W) are copied into interleaved order by the library; GPU
 tensors are copied to the CPU first.
 
@@ -465,7 +465,7 @@ The arrays can be reused as soon as `push()` returns.
 | `device` | `"auto"` (a GPU if there is one, else the CPU), `"cpu"`, `"cuda"`, `"cuda:N"` (NVIDIA GPU number N), `"metal"`, `"vulkan"`; `cv.devices()` lists this machine's. Images always run on the CPU. | `"auto"` |
 | `heatmap` | `None`, `"raw"`, `"threshold"` (0-1 JOD) or `"supra-threshold"` (0-3 JOD) | `None` |
 | `temporal_padding` | how the frames before the first are filled: `None` (the release's), `"replicate"` or `"symmetric"` | `None` |
-| `resize` | scale the frames to the display's resolution with this filter: `None`, `"nearest"`, `"bilinear"`, `"bicubic"` or `"area"` | `None` |
+| `full_screen_resize` | scale the frames to the display's resolution with this filter: `None`, `"nearest"`, `"bilinear"`, `"bicubic"` or `"area"` | `None` |
 | `config_paths` | folders with their own `display_models.json` / `color_spaces.json`, read before the library's, when `display` is a name | `None` |
 
 For example, a 60 fps video on an HDR display, with PyCvvdp 0.6.0, on the second NVIDIA GPU:
@@ -485,7 +485,7 @@ PyCvvdp's, except `frame_q`, which it doesn't have; `Q_per_ch` has no batch dime
 | `Q_per_ch` | each frame's quality per channel and spatial band, `[channel][frame][band]` (channels: A-sustained, RG, YV, and for videos A-transient) |
 | `rho_band` | each band's peak frequency, in cycles per degree |
 | `frame_q` | each frame's quality Q, before pooling over frames |
-| `frames_per_second`, `width`, `height`, `N_frames` | what was compared (with `resize`, the size after resizing: the display's resolution) |
+| `frames_per_second`, `width`, `height`, `N_frames` | what was compared (with `full_screen_resize`, the size after resizing: the display's resolution) |
 | `heatmap` | with a heatmap only: heatmap frames, a list of `HeatmapFrame` (from `predict()`, all of them; from `finish()`, the last few, see below) |
 
 **Streaming the heatmap back:** with `heatmap=...`, each `push()` returns the heatmap frames that

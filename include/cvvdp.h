@@ -316,8 +316,8 @@ typedef struct cvvdp_config {
     const cvvdp_display_model *display;  /* NULL (default): "standard_4k" (read from the
                                             library's display_models.json) */
     cvvdp_temporal_padding temporal_padding;  /* --temp-padding; default: the release's */
-    cvvdp_resize resize;      /* default CVVDP_RESIZE_NONE; otherwise frames whose
-                                 size differs from the display's are scaled to it */
+    cvvdp_resize full_screen_resize;  /* default CVVDP_RESIZE_NONE; otherwise frames whose
+                                         size differs from the display's are scaled to it */
 
     /* Extra outputs (they don't change the JOD). */
     cvvdp_heatmap_type heatmap;  /* default CVVDP_HEATMAP_NONE; receive the frames
@@ -346,10 +346,10 @@ typedef enum cvvdp_sample_type {
 } cvvdp_sample_type;
 
 /* A video's format. Test and reference must have the same fps, and the same
- * width and height unless the config's resize is set; their layout, sample
- * type, bit depth and colour space may differ (e.g. a PNG sequence against
- * an H.264 video). To compare videos with different frame rates, see
- * cvvdp_get_resample_rate. */
+ * width and height unless the config's full_screen_resize is set; their
+ * layout, sample type, bit depth and colour space may differ (e.g. a PNG
+ * sequence against an H.264 video). To compare videos with different frame
+ * rates, see cvvdp_get_resample_rate. */
 typedef struct cvvdp_format {
     int width, height;                /* in pixels */
     double fps;                       /* frames per second; ignored for an image */
