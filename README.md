@@ -386,7 +386,7 @@ Videos run on the CPU or a GPU, chosen with `--device D`. Images always run on t
 | `--fps FPS` | Use this frame rate instead of the videos' own. Image sequences need it. |
 | `--temp-padding P` | How the frames before the first are filled for the temporal filters: `replicate` or `symmetric` (default: the model version's). |
 | `--temp-resample [MAX]` | Compare videos with different frame rates, at a common rate of at most MAX fps (default 166), by repeating frames. |
-| `-f`, `--full-screen-resize F` | Scale both videos to the display's resolution with filter F: `bilinear`, `bicubic`, `nearest` or `area`. |
+| `-f`, `--full-screen-resize F` | Scale both videos or images to the display's resolution with filter F: `bilinear`, `bicubic`, `nearest` or `area`. The two can then have different sizes. (PyCvvdp only supports it for video files.) |
 | `--frames RANGE` | Image sequences only: the frames to compare, as `first:step:last`, `first:last` or `first:`, e.g. `0:2:20` for frames 0, 2, 4 … 20, or `5:` for frame 5 onwards. Each part can be left out (first 0, step 1, last 10000). |
 
 **Other**
@@ -425,7 +425,7 @@ ref_format = cv.Format("CHW", 1920, 1080, cv.FLOAT, 32)     # torch, float32 0..
 
 The sample types are `cv.UINT` (8 or 16 bits, display-encoded, full range) and `cv.FLOAT` (16 or
 32 bits: display-encoded 0 to 1, or linear cd/m^2 for a display with a linear EOTF, as
-PyCvvdp takes floats). Test and reference may differ in dims and sample type. Frames that
+PyCvvdp takes floats). Test and reference may differ in dims and sample type, and in size with `resize`. Frames that
 aren't interleaved RGB (e.g. C x H x W) are copied into interleaved order by the library; GPU
 tensors are copied to the CPU first.
 
@@ -485,7 +485,7 @@ PyCvvdp's, except `frame_q`, which it doesn't have; `Q_per_ch` has no batch dime
 | `Q_per_ch` | each frame's quality per channel and spatial band, `[channel][frame][band]` (channels: A-sustained, RG, YV, and for videos A-transient) |
 | `rho_band` | each band's peak frequency, in cycles per degree |
 | `frame_q` | each frame's quality Q, before pooling over frames |
-| `frames_per_second`, `width`, `height`, `N_frames` | what was compared |
+| `frames_per_second`, `width`, `height`, `N_frames` | what was compared (with `resize`, the size after resizing: the display's resolution) |
 | `heatmap` | with a heatmap only: heatmap frames, a list of `HeatmapFrame` (from `predict()`, all of them; from `finish()`, the last few, see below) |
 
 **Streaming the heatmap back:** with `heatmap=...`, each `push()` returns the heatmap frames that

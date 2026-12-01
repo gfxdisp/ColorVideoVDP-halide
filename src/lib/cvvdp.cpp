@@ -860,7 +860,10 @@ struct cvvdp_session {
     std::string display_name;
     cvvdp::DisplayParams display{};
     cvvdp::TemporalPadding padding = cvvdp::TemporalPadding::Replicate;
-    int resize_mode = static_cast<int>(cvvdp::ResizeMode::None);
+    // Each side's resize (a cvvdp::ResizeMode value): None if its frames
+    // already have the size compared at.
+    int test_resize = static_cast<int>(cvvdp::ResizeMode::None);
+    int ref_resize = static_cast<int>(cvvdp::ResizeMode::None);
     cvvdp_heatmap_type heatmap = CVVDP_HEATMAP_NONE;
     bool distogram = false;
 
@@ -926,9 +929,9 @@ cvvdp_status fill_slot(cvvdp_session &s, FramePair &pair, int slot) {
     Halide::Runtime::Buffer<void, 3> test_slot = s.rings->test.sliced(3, slot);
     Halide::Runtime::Buffer<void, 3> ref_slot = s.rings->ref.sliced(3, slot);
     cvvdp_status status =
-        run_colour_pipeline(s.test_colour, pair.test, s.resize_mode, s.display, s.rgb2dkl, test_slot);
+        run_colour_pipeline(s.test_colour, pair.test, s.test_resize, s.display, s.rgb2dkl, test_slot);
     if (status == CVVDP_OK) {
-        status = run_colour_pipeline(s.ref_colour, pair.ref, s.resize_mode, s.display, s.rgb2dkl,
+        status = run_colour_pipeline(s.ref_colour, pair.ref, s.ref_resize, s.display, s.rgb2dkl,
                                      ref_slot);
     }
     keep_on_gpu(test_slot);
@@ -1038,10 +1041,10 @@ cvvdp_status score_image(cvvdp_session &s) {
     Halide::Runtime::Buffer<void, 3> test_dkl(cvvdp::kRingType, s.width, s.height, 3);
     Halide::Runtime::Buffer<void, 3> ref_dkl(cvvdp::kRingType, s.width, s.height, 3);
     cvvdp_status status = run_colour_pipeline(colour_pipeline(s.test_format, nullptr), pair.test,
-                                              s.resize_mode, s.display, s.rgb2dkl, test_dkl);
+                                              s.test_resize, s.display, s.rgb2dkl, test_dkl);
     if (status == CVVDP_OK) {
         status = run_colour_pipeline(colour_pipeline(s.ref_format, nullptr), pair.ref,
-                                     s.resize_mode, s.display, s.rgb2dkl, ref_dkl);
+                                     s.ref_resize, s.display, s.rgb2dkl, ref_dkl);
     }
     if (status != CVVDP_OK) {
         return status;
@@ -1138,7 +1141,8 @@ std::string session_info(const cvvdp_session &s) {
                   s.version->version, s.display.ppd, s.display.y_peak,
                   s.display.y_black + s.display.y_refl, s.display_name.c_str());
     info += line;
-    if (s.resize_mode != static_cast<int>(cvvdp::ResizeMode::None)) {
+    if (s.test_resize != static_cast<int>(cvvdp::ResizeMode::None) ||
+        s.ref_resize != static_cast<int>(cvvdp::ResizeMode::None)) {
         std::snprintf(line, sizeof(line), "Resized to the display's %dx%d\n", s.width, s.height);
         info += line;
     }
@@ -1297,9 +1301,12 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
         check_format(ref_format, "reference") != CVVDP_OK) {
         return nullptr;
     }
-    if (test_format->width != ref_format->width || test_format->height != ref_format->height) {
-        fail(CVVDP_ERROR_ARGUMENT, "test is %dx%d but reference is %dx%d", test_format->width,
-             test_format->height, ref_format->width, ref_format->height);
+    // Different sizes are fine when both are scaled to the display's.
+    if (c.resize == CVVDP_RESIZE_NONE && (test_format->width != ref_format->width ||
+                                          test_format->height != ref_format->height)) {
+        fail(CVVDP_ERROR_ARGUMENT, "test is %dx%d but reference is %dx%d (a resize, the "
+             "program's --full-screen-resize, scales both to the display's resolution)",
+             test_format->width, test_format->height, ref_format->width, ref_format->height);
         return nullptr;
     }
     if (test_format->fps != ref_format->fps) {
@@ -1368,16 +1375,20 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
     s->ref_format = *ref_format;
     s->test_colour = colour_pipeline(*test_format, device.gpu);
     s->ref_colour = colour_pipeline(*ref_format, device.gpu);
-    // Resizing: the frames are compared at the display's resolution (only if
-    // the video's differs, as the official). CVVDP_RESIZE_NEAREST.. match
-    // cvvdp::ResizeMode's numbers.
+    // Resizing: the frames are compared at the display's resolution. Each
+    // side is only scaled if its own size differs, as the official.
+    // CVVDP_RESIZE_NEAREST.. match cvvdp::ResizeMode's numbers.
     s->width = test_format->width;
     s->height = test_format->height;
-    if (c.resize != CVVDP_RESIZE_NONE &&
-        (s->display.width != s->width || s->display.height != s->height)) {
+    if (c.resize != CVVDP_RESIZE_NONE) {
         s->width = s->display.width;
         s->height = s->display.height;
-        s->resize_mode = static_cast<int>(c.resize);
+        if (test_format->width != s->width || test_format->height != s->height) {
+            s->test_resize = static_cast<int>(c.resize);
+        }
+        if (ref_format->width != s->width || ref_format->height != s->height) {
+            s->ref_resize = static_cast<int>(c.resize);
+        }
     }
     s->fps = test_format->fps;
 

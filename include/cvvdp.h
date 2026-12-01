@@ -285,7 +285,8 @@ typedef enum cvvdp_heatmap_type {
 } cvvdp_heatmap_type;
 
 /* Scaling the frames to the display's resolution before comparing (as the
- * program's --full-screen-resize), with this filter. */
+ * program's --full-screen-resize), with this filter. Test and reference can
+ * then have different sizes: each is scaled if its own size differs. */
 typedef enum cvvdp_resize {
     CVVDP_RESIZE_NONE = 0,     /* compare at the video's own size */
     CVVDP_RESIZE_NEAREST,
@@ -344,10 +345,11 @@ typedef enum cvvdp_sample_type {
     CVVDP_SAMPLES_FLOAT      /* IEEE floats: RGB only */
 } cvvdp_sample_type;
 
-/* A video's format. Test and reference must have the same width, height and
- * fps; their layout, sample type, bit depth and colour space may differ
- * (e.g. a PNG sequence against an H.264 video). To compare videos with
- * different frame rates, see cvvdp_get_resample_rate. */
+/* A video's format. Test and reference must have the same fps, and the same
+ * width and height unless the config's resize is set; their layout, sample
+ * type, bit depth and colour space may differ (e.g. a PNG sequence against
+ * an H.264 video). To compare videos with different frame rates, see
+ * cvvdp_get_resample_rate. */
 typedef struct cvvdp_format {
     int width, height;                /* in pixels */
     double fps;                       /* frames per second; ignored for an image */

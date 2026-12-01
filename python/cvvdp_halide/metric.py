@@ -234,7 +234,7 @@ class Session:
         session.close()                     # or use `with Session(...) as session:`
 
     test_format, ref_format: Format objects (they may differ in dims and
-        sample type; the sizes must match). Each push's frames have no F.
+        sample type, and with resize in size). Each push's frames have no F.
     fps: frames per second; 0 for an image (one pair).
     display: a display name (read with config_paths) or a DisplayModel.
     version: the official release, "0.5.7" (default) or "0.6.0".
@@ -243,7 +243,8 @@ class Session:
     heatmap: None, "raw", "threshold" or "supra-threshold".
     temporal_padding: None (the release's), "replicate" or "symmetric".
     resize: None, or "nearest", "bilinear", "bicubic", "area": frames are
-        scaled to the display's resolution (--full-screen-resize).
+        scaled to the display's resolution (--full-screen-resize), so test
+        and reference can have different sizes.
     """
 
     def __init__(self, test_format, ref_format, fps=0, display="standard_4k", version=None,
@@ -270,6 +271,12 @@ class Session:
         self._heatmap = _lib.HEATMAP[heatmap] != 0
         self.display = display if isinstance(display, DisplayModel) else DisplayModel(
             display, config_paths)
+
+        # The size compared at, for stats.
+        if resize is None:
+            self._size = (test_format.width, test_format.height)
+        else:
+            self._size = tuple(self.display._struct.resolution)
 
         config = _lib.ConfigStruct()
         _lib.config_init(ctypes.byref(config))
@@ -332,6 +339,8 @@ class Session:
             rho_band        each band's peak frequency, cycles/degree
             frame_q         each frame's quality Q, before pooling
             frames_per_second, width, height, N_frames
+                            what was compared (with resize, width and height
+                            are the display's resolution)
             heatmap         (with a heatmap) the heatmap frames not already
                             returned by push(): a list of HeatmapFrame
         """
@@ -405,8 +414,8 @@ class Session:
             "rho_band": [d.band_frequencies[b] for b in range(d.bands)],
             "frame_q": frame_q,
             "frames_per_second": self.fps,
-            "width": self.test_format.width,
-            "height": self.test_format.height,
+            "width": self._size[0],
+            "height": self._size[1],
             "N_frames": d.frames,
         }
 

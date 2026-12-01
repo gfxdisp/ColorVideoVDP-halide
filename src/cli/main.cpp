@@ -131,7 +131,7 @@ struct Options {
     // --temp-resample: compare videos with different frame rates at a common
     // rate, at most this (unset: the rates must match).
     std::optional<double> temp_resample_max_fps;
-    // --full-screen-resize: scale videos to the display's resolution with
+    // --full-screen-resize: scale both inputs to the display's resolution with
     // this filter (none: no scaling).
     cvvdp_resize resize = CVVDP_RESIZE_NONE;
 };
@@ -210,9 +210,9 @@ void print_usage() {
                  "  --temp-resample [MAX]  compare videos with different frame rates, at a\n"
                  "                   common rate of at most MAX fps (default 166), by\n"
                  "                   repeating frames\n"
-                 "  -f, --full-screen-resize F  scale both videos to the display's\n"
-                 "                   resolution with filter F: bilinear, bicubic, nearest\n"
-                 "                   or area\n");
+                 "  -f, --full-screen-resize F  scale both videos or images to the\n"
+                 "                   display's resolution with filter F: bilinear, bicubic,\n"
+                 "                   nearest or area (their sizes can differ)\n");
 }
 
 // Splits a line into arguments as a shell would (the official uses Python's
@@ -1100,11 +1100,6 @@ std::optional<double> score(const Options &options, const cvvdp_format &test_for
 // OpenEXR) and scores them as a one-frame session, on the CPU. nullopt on
 // error.
 std::optional<double> run_images(const Options &options) {
-    if (options.resize != CVVDP_RESIZE_NONE) {
-        std::fprintf(stderr, "error: --full-screen-resize is only for videos (the official "
-                     "doesn't support it for images either)\n");
-        return std::nullopt;
-    }
     if (options.frames) {
         std::fprintf(stderr, "warning: --frames only works with image sequences\n");
     }
@@ -1117,13 +1112,17 @@ std::optional<double> run_images(const Options &options) {
     const ImageSamples ref_samples = image_samples(*ref);
     const char *test_kind = test_samples.is_float ? " float" : "";
     const char *ref_kind = ref_samples.is_float ? " float" : "";
+    // Their size, or both sizes if they differ (--full-screen-resize).
+    std::string size = std::to_string(test->width()) + "x" + std::to_string(test->height());
+    if (ref->width() != test->width() || ref->height() != test->height()) {
+        size += " against " + std::to_string(ref->width()) + "x" + std::to_string(ref->height());
+    }
     if (test_samples.bit_depth == ref_samples.bit_depth &&
         test_samples.is_float == ref_samples.is_float) {
-        detail("Images: %dx%d, %d-bit%s\n", test->width(), test->height(), test_samples.bit_depth,
-               test_kind);
+        detail("Images: %s, %d-bit%s\n", size.c_str(), test_samples.bit_depth, test_kind);
     } else {
-        detail("Images: %dx%d, test %d-bit%s, reference %d-bit%s\n", test->width(),
-               test->height(), test_samples.bit_depth, test_kind, ref_samples.bit_depth, ref_kind);
+        detail("Images: %s, test %d-bit%s, reference %d-bit%s\n", size.c_str(),
+               test_samples.bit_depth, test_kind, ref_samples.bit_depth, ref_kind);
     }
     // One frame each, interleaved RGB (as the library takes it), fps 0.
     FramePair images;
@@ -1182,8 +1181,8 @@ std::unique_ptr<FrameSource> open_source(const std::string &path, const Options 
 }
 
 // A video pair: test and reference can be any mix of videos (Y'CbCr or
-// R'G'B') and image sequences, of the same size. Returns the JOD, or nullopt
-// on error.
+// R'G'B') and image sequences, of the same size (or of any sizes, with
+// --full-screen-resize). Returns the JOD, or nullopt on error.
 std::optional<double> run_videos(const Options &options) {
     const bool resample = options.temp_resample_max_fps.has_value();
     // --frames picks frames from image sequences only (open_source); say so

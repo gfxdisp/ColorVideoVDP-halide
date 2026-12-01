@@ -49,7 +49,9 @@ The cases:
   --fps, --frames (a first:step:last range on the PNG sequences in
   test_media/sequences/); some of them again through interactive mode (-i, all
   in one process); and several -t/-r at once with --result and --quiet
-  (checked against the official result for each pair).
+  (checked against the official result for each pair). And a test and a
+  reference of different sizes with --full-screen-resize (4 filters), clips
+  made from the chroma upsampling pair with ffmpeg.
   Edge cases (edge-*): test_media/edge_cases/: a 1-frame video, a 4-frame one
   (shorter than the temporal filter), 720x5 and 5x1280 images and videos;
   both versions on standard_fhd and sdr_4k_30 (~38 and ~60 ppd). Cases our
@@ -65,6 +67,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -162,6 +165,13 @@ SEQUENCE_DIR = TEST_MEDIA / "sequences"
 SEQUENCE_TEST = "nearest-bicubic_%04d.png"
 SEQUENCE_REF = "ref_%04d.png"
 SEQUENCE_CASE = ("frames-2_2_8", ["--frames", "2:2:8", "--fps", "25"], "standard_fhd")
+# Different sizes: the first 12 frames of the chroma upsampling pair (1280x720),
+# the reference scaled up to 2560x1440, both compared at 1920x1080. Made by
+# make_different_sizes (lossless).
+SIZES_DIR = REPO / "build" / "different_sizes"
+SIZES_TEST = SIZES_DIR / "test_720p.mkv"
+SIZES_REF = SIZES_DIR / "ref_1440p.mkv"
+SIZES_DISPLAY = "standard_fhd"
 # Several -t/-r at once with --result and --quiet: these tests against one
 # reference (the chroma upsampling pair, small and 25 fps), in test_media/.
 MULTI_PAIR_DIR = TEST_MEDIA / CHROMA_FOLDER
@@ -209,6 +219,12 @@ def cli_cases():
                 cases.append(media_case(f"cli-interactive-{name}-{display}-v{version}", folder,
                                         version, display, args=options, interactive=True,
                                         official_name=f"cli-{name}-{display}-v{version}"))
+        for f in ["nearest", "bilinear", "bicubic", "area"]:
+            cases.append({"name": f"cli-resize-{f}-different_sizes-{SIZES_DISPLAY}-v{version}",
+                          "test": SIZES_TEST, "ref": SIZES_REF, "version": version,
+                          "display": SIZES_DISPLAY, "args": ["--full-screen-resize", f],
+                          # Short .mkv files, as the edge cases.
+                          "official_args": ["--count-frames"]})
         name, options, display = SEQUENCE_CASE
         sequence = {"test": SEQUENCE_DIR / SEQUENCE_TEST, "ref": SEQUENCE_DIR / SEQUENCE_REF,
                     # The frame files (the patterns themselves aren't files).
@@ -224,6 +240,19 @@ def cli_cases():
             "test": MULTI_PAIR_DIR / MULTI_PAIR_TESTS[0], "ref": MULTI_PAIR_DIR / MULTI_PAIR_REF,
             "version": version, "display": MULTI_PAIR_DISPLAY})
     return cases
+
+
+def make_different_sizes(ffmpeg_dir):
+    """Makes the different-sizes clips, if they aren't there and can be."""
+    ffmpeg = shutil.which("ffmpeg", path=str(ffmpeg_dir))
+    for source, clip, filters in (("test.mp4", SIZES_TEST, []),
+                                  ("ref.mp4", SIZES_REF, ["-vf", "scale=2560:1440"])):
+        source = TEST_MEDIA / CHROMA_FOLDER / source
+        if clip.exists() or ffmpeg is None or not source.exists():
+            continue
+        SIZES_DIR.mkdir(parents=True, exist_ok=True)
+        subprocess.run([ffmpeg, "-v", "error", "-i", str(source), "-frames:v", "12", *filters,
+                        "-c:v", "ffv1", str(clip)], check=True)
 
 
 def edge_cases():
@@ -437,6 +466,8 @@ def main():
         return 0
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
+    if any(c["test"] == SIZES_TEST for c in cases):
+        make_different_sizes(args.ffmpeg_dir)
     exe = str(args.exe.resolve())
     cache_path = REPO / "test_results.json"
     cache = json.loads(cache_path.read_text()) if cache_path.exists() else {}

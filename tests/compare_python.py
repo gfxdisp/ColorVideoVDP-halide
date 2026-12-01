@@ -15,8 +15,11 @@ flipped view (negative strides); test and reference in different types and
 layouts; float display-encoded values on SDR and PQ displays, and linear
 values (cd/m^2) on standard_hdr_linear; OpenEXR files read by the program
 (cvvdp-halide, half and float EXR) against the official reading them with
-pyexr; a short video, streamed and all at once, also from a GPU tensor; and a
-display read from a --config-paths folder.
+pyexr; a short video, streamed and all at once, also from a GPU tensor; a display
+read from a --config-paths folder; and a test and a reference of different
+sizes with resize (every filter; images, also through the program's
+--full-screen-resize, and a video), against the official given arrays resized
+as its .yuv reader does, since its predict() can't resize.
 
 Usage:
     python tests/compare_python.py build/Release/cvvdp.dll [--exe build/Release/cvvdp-halide.exe]
@@ -52,7 +55,9 @@ def official_worker(cases_file):
     for case in json.loads(Path(cases_file).read_text()):
         display = case["display"]
         if display not in metrics:
-            metrics[display] = pycvvdp.cvvdp(display_name=display, device=device, quiet=True)
+            # gpu_mem (GB): fewer frames at a time, or the 1080p video can run out.
+            metrics[display] = pycvvdp.cvvdp(display_name=display, device=device, quiet=True,
+                                             gpu_mem=2)
         test = np.load(case["test"])
         ref = np.load(case["ref"])
         with torch.no_grad():
@@ -104,11 +109,11 @@ def make_cases(work_dir):
     cases = []
 
     def add(name, version, display, test, ref, test_dims, ref_dims, official_test,
-            official_ref, official_dims, fps=0):
+            official_ref, official_dims, fps=0, resize=None):
         cases.append(dict(name=name, version=version, display=display, fps=fps, test=test,
                           ref=ref, test_dims=test_dims, ref_dims=ref_dims,
                           official_test=official_test, official_ref=official_ref,
-                          official_dims=official_dims))
+                          official_dims=official_dims, resize=resize))
 
     for version in ("0.5.6", "0.6.0"):
         v = version
@@ -159,6 +164,22 @@ def make_cases(work_dir):
         add(f"video-torch-FCHW-v{v}", v, "standard_4k", tensor_t, tensor_r, "FCHW", "FCHW",
             vt32, vr32, "FHWC", fps=30)
 
+        # Different sizes, scaled to the display's (1920x1080).
+        def resized(array, mode):
+            x = torch.from_numpy(array.astype(np.float32) / 255).permute(0, 3, 1, 2)
+            x = torch.nn.functional.interpolate(x, size=(1080, 1920), mode=mode).clip(0, 1)
+            return x.permute(0, 2, 3, 1).contiguous().numpy()
+
+        small = np.asarray(Image.fromarray(noisy).resize((320, 180), Image.BICUBIC))
+        for mode in ("nearest", "bilinear", "bicubic", "area"):
+            add(f"sizes-{mode}-v{v}", v, "standard_fhd", small, parrot, "HWC", "HWC",
+                resized(small[None], mode)[0], resized(parrot[None], mode)[0], "HWC", resize=mode)
+        small_video = np.stack([small, small[:, ::-1]] * 6)
+        ref_video = np.stack([parrot, parrot[:, ::-1]] * 6)
+        add(f"sizes-video-bilinear-v{v}", v, "standard_fhd", small_video, ref_video, "FHWC",
+            "FHWC", resized(small_video, "bilinear"), resized(ref_video, "bilinear"), "FHWC",
+            fps=30, resize="bilinear")
+
     # Save the official's arrays.
     for i, case in enumerate(cases):
         for side in ("test", "ref"):
@@ -196,6 +217,7 @@ def main():
     sys.path.insert(0, str(REPO / "python"))
     import numpy as np
     import torch
+    from PIL import Image
     import cvvdp_halide as cv
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
@@ -226,8 +248,14 @@ def main():
         tf = format_for(cv, case["test"], case["test_dims"])
         rf = format_for(cv, case["ref"], case["ref_dims"])
         jod, stats = cv.predict(case["test"], case["ref"], tf, rf, fps=case["fps"],
-                                display=case["display"], version=RELEASE[case["version"]])
+                                display=case["display"], version=RELEASE[case["version"]],
+                                resize=case["resize"])
         extra = ""
+        # stats has the size compared at: the display's, if resized.
+        size = (1920, 1080) if case["resize"] else (tf.width, tf.height)
+        if (stats["width"], stats["height"]) != size:
+            failures += 1
+            extra = f"  stats: size {stats['width']}x{stats['height']}, not {size[0]}x{size[1]}"
         if case["fps"] > 0:
             # The same video pushed frame by frame must give the same JOD.
             frame_tf = cv.Format(tf.dims.replace("F", ""), tf.width, tf.height, tf.sample_type,
@@ -235,14 +263,15 @@ def main():
             frame_rf = cv.Format(rf.dims.replace("F", ""), rf.width, rf.height, rf.sample_type,
                                  rf.bit_depth)
             with cv.Session(frame_tf, frame_rf, fps=case["fps"], display=case["display"],
-                            version=RELEASE[case["version"]]) as session:
+                            version=RELEASE[case["version"]],
+                            resize=case["resize"]) as session:
                 for f in range(case["test"].shape[0]):
                     session.push(case["test"][f], case["ref"][f])
                 streamed, _ = session.finish()
                 device = session.device
             same = abs(streamed - jod) < 1e-9
             failures += not same
-            extra = f"  (pushed one by one on {device}: {streamed:.6f}{'' if same else ' DIFFERS'})"
+            extra += f"  (pushed one by one on {device}: {streamed:.6f}{'' if same else ' DIFFERS'})"
         if len(stats["Q_per_ch"][0]) != stats["N_frames"] or len(stats["frame_q"]) != stats["N_frames"]:
             failures += 1
             extra += "  stats: wrong frame count"
@@ -289,6 +318,39 @@ def main():
         jod = float(next(line.split()[1] for line in result.stdout.splitlines()
                          if line.startswith("JOD:")))
         report(name + " (program)", jod, exr_official[name])
+
+    # Images of different sizes through the program. Without a resize both
+    # the program and the bindings refuse them.
+    for sizes_case in [c for c in cases if c["resize"] and c["fps"] == 0]:
+        paths = []
+        for side in ("test", "ref"):
+            path = args.work_dir / f"sizes_{side}.png"
+            Image.fromarray(sizes_case[side]).save(path)
+            paths.append(str(path))
+        command = [str(exe), "--test", paths[0], "--ref", paths[1], "--display",
+                   sizes_case["display"], "--metric", RELEASE[sizes_case["version"]]]
+        result = subprocess.run([*command, "--full-screen-resize", sizes_case["resize"]],
+                                capture_output=True, text=True)
+        if result.returncode != 0:
+            failures += 1
+            print(f"{sizes_case['name']:<36} FAIL: {result.stderr.strip()}")
+            continue
+        jod = float(next(line.split()[1] for line in result.stdout.splitlines()
+                         if line.startswith("JOD:")))
+        report(sizes_case["name"] + " (program)", jod, official[sizes_case["name"]])
+    result = subprocess.run(command, capture_output=True, text=True)
+    ok = result.returncode != 0 and "--full-screen-resize" in result.stderr
+    failures += not ok
+    print(f"program, different sizes without a resize: refused  {'ok' if ok else 'FAIL'}")
+    try:
+        cv.predict(sizes_case["test"], sizes_case["ref"], format_for(cv, sizes_case["test"], "HWC"),
+                   format_for(cv, sizes_case["ref"], "HWC"))
+        failures += 1
+        print("bindings, different sizes without a resize: no error  FAIL")
+    except cv.CvvdpError as e:
+        ok = e.status == "ERROR_ARGUMENT"
+        failures += not ok
+        print(f"bindings, different sizes without a resize: CvvdpError  {'ok' if ok else 'FAIL'}")
 
     # A display from a --config-paths folder: standard_4k at 1000 cd/m^2,
     # named my_display, must score as DisplayModel("standard_4k") with
