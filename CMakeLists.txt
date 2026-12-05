@@ -521,9 +521,9 @@ else ()
   target_compile_options(api_check PRIVATE -Wall -Wextra)
   target_link_libraries(api_check PRIVATE m)  # fabs, isnan
 endif ()
-file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/api_check")
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/api_check_work")
 add_test(NAME library_api_matches_program
-         COMMAND api_check $<TARGET_FILE:cvvdp-halide> "${CMAKE_BINARY_DIR}/api_check")
+         COMMAND api_check $<TARGET_FILE:cvvdp-halide> "${CMAKE_BINARY_DIR}/api_check_work")
 
 add_test(NAME missing_ref_is_an_error COMMAND cvvdp-halide --test images/parrot.jpg
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
