@@ -197,7 +197,8 @@ void print_usage() {
                  "                   bands) and, for videos, where the time goes: set-up,\n"
                  "                   and per frame decoding and the library's work\n"
                  "  -i, --interactive  read command lines (these options) from the input,\n"
-                 "                   one per line, until it ends: saves start-up time\n"
+                 "                   one per line, until it ends: saves start-up time.\n"
+                 "                   Each line ends with \"#done <exit code>\" on stdout\n"
                  "Videos only:\n"
                  "  --temp-padding P  how frames before the first are filled for the\n"
                  "                   temporal filters: replicate or symmetric (default:\n"
@@ -1335,7 +1336,11 @@ int main(int argc, char **argv) {
     }
     // -i: each line of the input is a command line of its own (the program
     // starts once, and the library keeps the GPU set up between lines). Runs
-    // until the input ends.
+    // until the input ends. Each (non-empty) line ends with "#done <code>" on
+    // stdout, its exit code (0, 1 if a pair failed, 2 for bad arguments), so
+    // a program driving this one (e.g. python/cvvdp_halide/cli_metric.py)
+    // knows the line is finished, even when it failed and printed nothing
+    // but errors on stderr.
     int exit_code = 0;
     std::string line;
     while (std::getline(std::cin, line)) {
@@ -1343,16 +1348,18 @@ int main(int argc, char **argv) {
         if (line_args.empty()) {
             continue;
         }
+        int line_exit_code = 0;
         const std::optional<Options> line_options = parse_args(line_args);
         if (!line_options) {
-            exit_code = 2;
-            continue;
-        }
-        if (line_options->interactive) {
+            line_exit_code = 2;
+        } else if (line_options->interactive) {
             std::fprintf(stderr, "warning: -i inside interactive mode is ignored\n");
-            continue;
+        } else {
+            line_exit_code = run_command(*line_options);
         }
-        exit_code = std::max(exit_code, run_command(*line_options));
+        exit_code = std::max(exit_code, line_exit_code);
+        std::fflush(stderr);
+        std::printf("#done %d\n", line_exit_code);
         std::fflush(stdout);
     }
     return exit_code;

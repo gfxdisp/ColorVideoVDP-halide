@@ -392,7 +392,7 @@ Videos run on the CPU or a GPU, chosen with `--device D`. Images always run on t
 
 | Option | What it does |
 |--------|--------------|
-| `-i`, `--interactive` | Read command lines (with these options) from the input, one per line, until it ends, so the program only starts up once. |
+| `-i`, `--interactive` | Read command lines (with these options) from the input, one per line, until it ends, so the program only starts up once. After each line it prints `#done <exit code>` on stdout (0, 1 if a pair failed, 2 for bad arguments), so a program driving it knows the line is finished. |
 | `-h`, `--help` | Print the list of options. |
 
 An image sequence is a file name with a frame number in it, e.g. `frames/test_%04d.png`: frames 0,
@@ -523,6 +523,20 @@ d.E_ambient = 50
 jod, stats = cv.predict(test, ref, test_format, ref_format, display=d)
 cv.displays()      # the display names; cv.versions(), cv.devices()
 ```
+
+#### Files, through the program
+
+`CLISession` scores files instead of arrays: it starts `cvvdp-halide --interactive` (which must be
+on the PATH) once, and sends it a command line per `predict()`. The keyword arguments are the
+program's options, without dashes and with `_` for `-`:
+
+```python
+with cv.CLISession() as session:
+    jod = session.predict("test.mp4", "ref.mp4", display="standard_fhd", metric="0.6.0")
+```
+
+It returns the JOD as a float, and raises `cv.CvvdpError` with the program's error message if the
+program fails, or if it isn't found.
 
 Errors from the library raise `cv.CvvdpError`, with the library's message and its `status`
 (e.g. `"ERROR_ARGUMENT"`).
