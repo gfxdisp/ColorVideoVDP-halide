@@ -463,9 +463,9 @@ The arrays can be reused as soon as `push()` returns.
 | `version` | the pycvvdp release to compute: `"0.5.7"` (model version 0.5.6) or `"0.6.0"` | `"0.5.7"` |
 | `device` | `"auto"` (a GPU if there is one, else the CPU), `"cpu"`, `"cuda"`, `"cuda:N"` (NVIDIA GPU number N), `"metal"`, `"vulkan"`; `cv.devices()` lists this machine's. Images always run on the CPU. | `"auto"` |
 | `heatmap` | `None`, `"raw"`, `"threshold"` (0-1 JOD) or `"supra-threshold"` (0-3 JOD) | `None` |
-| `temporal_padding` | how the frames before the first are filled: `None` (the release's), `"replicate"` or `"symmetric"` | `None` |
-| `full_screen_resize` | scale the frames to the display's resolution with this filter: `None`, `"nearest"`, `"bilinear"`, `"bicubic"` or `"area"` | `None` |
-| `config_paths` | folders with their own `display_models.json` / `color_spaces.json`, read before the library's, when `display` is a name | `None` |
+| `temporal-padding` | how the frames before the first are filled: `None` (the release's), `"replicate"` or `"symmetric"` | `None` |
+| `full-screen-resize` | scale the frames to the display's resolution with this filter: `None`, `"nearest"`, `"bilinear"`, `"bicubic"` or `"area"` | `None` |
+| `config-paths` | folders with their own `display_models.json` / `color_spaces.json`, read before the library's, when `display` is a name | `None` |
 
 For example, a 60 fps video on an HDR display, with pycvvdp 0.6.0, on the second NVIDIA GPU:
 
