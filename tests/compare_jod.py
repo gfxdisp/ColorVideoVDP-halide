@@ -6,9 +6,12 @@ with the official code. Images have one Q, before image_int. A case passes
 when its JOD is within --jod-tolerance of the official JOD; the largest
 per-frame Q difference is printed but doesn't decide pass/fail.
 
-The official code: our version 0.5.6 is checked against the official 0.5.7
-(the same model parameters; 0.5.7 only renamed it), and 0.6.0 against the
-official dev_0_6_0 branch, both installed into build/official/ by
+The official code: both versions are checked against pycvvdp's dev_0_6_0
+branch (0.5.8: its cvvdp_0_5_8; 0.6.0: its cvvdp), installed into
+test_data/official/dev_0_6_0 by tests/install_official.py; see run_official.py
+for 0.5.8's temporal padding. (Before 13 Dec 2026: our 0.5.6 against the
+official 0.5.7, and 0.6.0 against the
+official dev_0_6_0 branch, both installed into test_data/official/ by
 tests/install_official.py. The 0.5.7 there is the official main branch, not
 the release on PyPI: main has the fix for the release's pyramid right-edge
 bug (see compare_pyramid.py), as the 0.6.0 branch does, so neither is
@@ -26,7 +29,7 @@ of the project, e.g. on another machine, gives every file a new date.)
 
 The cases:
   The test plan: every combination of
-      version          0.5.6 (official 0.5.7), 0.6.0
+      version          0.5.8, 0.6.0
       dynamic range    SDR, HDR (PQ)
       kind             image, video
       frame rate       30, 120 fps (videos; 120 for now, the plan says 240)
@@ -58,7 +61,7 @@ The cases:
   program doesn't support yet (the 1-frame video) are skipped while it says so.
 
 Usage:
-    python tests/compare_jod.py build/Release/cvvdp-halide.exe
+    python tests/compare_jod.py build-win/Release/cvvdp-halide.exe
     python tests/compare_jod.py <exe> --only "image-sdr"    # cases matching a regex
     python tests/compare_jod.py <exe> --list                # just list the cases
 """
@@ -76,14 +79,16 @@ from pathlib import Path
 import numpy as np
 
 REPO = Path(__file__).resolve().parent.parent
-OFFICIAL_DIR = REPO / "build" / "official"
+OFFICIAL_DIR = REPO / "test_data" / "official"
 # Our version -> (official folder in OFFICIAL_DIR, patch its pyramid edge bug).
-OFFICIAL = {"0.5.6": ("0.5.7", False), "0.6.0": ("0.6.0", False)}
-DEFAULT_FFMPEG_DIR = Path.home() / "miniconda3" / "envs" / "cvvdp" / "Library" / "bin"
+OFFICIAL = {"0.5.8": ("dev_0_6_0", False), "0.6.0": ("dev_0_6_0", False)}
+# ffmpeg and ffprobe, with the DLLs they need, for the official video reader
+# (copied there by hand; any FFmpeg build works, e.g. conda's Library/bin).
+DEFAULT_FFMPEG_DIR = REPO / "test_data" / "ffmpeg"
 
 # ---- The cases -----------------------------------------------------------------
 
-VERSIONS = ["0.5.6", "0.6.0"]
+VERSIONS = ["0.5.8", "0.6.0"]
 # Two displays per dynamic range, with different ppds (all existing models).
 DISPLAYS = {"sdr": ["standard_fhd", "sdr_4k_30"],
             "hdr": ["standard_hdr_pq", "lg_oled_2026_hdr_pq"]}
@@ -168,7 +173,7 @@ SEQUENCE_CASE = ("frames-2_2_8", ["--frames", "2:2:8", "--fps", "25"], "standard
 # Different sizes: the first 12 frames of the chroma upsampling pair (1280x720),
 # the reference scaled up to 2560x1440, both compared at 1920x1080. Made by
 # make_different_sizes (lossless).
-SIZES_DIR = REPO / "build" / "different_sizes"
+SIZES_DIR = REPO / "test_data" / "different_sizes"
 SIZES_TEST = SIZES_DIR / "test_720p.mkv"
 SIZES_REF = SIZES_DIR / "ref_1440p.mkv"
 SIZES_DISPLAY = "standard_fhd"
@@ -322,7 +327,8 @@ def official(case, ffmpeg_dir, device):
     env["PATH"] = str(ffmpeg_dir) + os.pathsep + env["PATH"]
     command = [sys.executable, str(REPO / "tests" / "run_official.py"),
                "--test", str(case["test"]), "--ref", str(case["ref"]),
-               "--display", case["display"], "--device", device, *case.get("args", []),
+               "--display", case["display"], "--metric", case["version"], "--device", device,
+               *case.get("args", []),
                *case.get("official_args", [])]
     if fix_pyramid:
         command.append("--fix-pyramid")
@@ -331,8 +337,8 @@ def official(case, ffmpeg_dir, device):
         lines = result.stderr.strip().splitlines()
         return None, lines[-1] if lines else f"exit code {result.returncode}"
     expected = json.loads(result.stdout.strip().splitlines()[-1])
-    if expected["version"] != folder:
-        return None, f"expected official {folder}, but it loaded {expected['version']}"
+    if expected["version"] != case["version"]:
+        return None, f"expected official {case['version']}, but it loaded {expected['version']}"
     return expected, None
 
 
@@ -340,10 +346,9 @@ def official(case, ffmpeg_dir, device):
 
 def program_args(case, q_file, device):
     """Our program's arguments for a case (without the program itself).
-    --metric takes the official release the case compares with (OFFICIAL:
-    model 0.5.6 is release 0.5.7)."""
+    --metric takes the case's version."""
     return ["--test", str(case["test"]), "--ref", str(case["ref"]),
-            "--metric", OFFICIAL[case["version"]][0], "--display", case["display"],
+            "--metric", case["version"], "--display", case["display"],
             "--frame-q", str(q_file), "--device", device, *case.get("args", [])]
 
 
@@ -401,7 +406,7 @@ def run_multi_pair(exe, case, expected_jods, work_dir, device, tolerance):
     csv_path = work_dir / "multi_pair.csv"
     csv_path.unlink(missing_ok=True)
     command = [exe, "-t", *[str(t) for t in case["tests"]], "-r", str(case["ref"]),
-               "--metric", OFFICIAL[case["version"]][0], "--display", case["display"],
+               "--metric", case["version"], "--display", case["display"],
                "--device", device,
                "-q", "--result", str(csv_path)]
     result = subprocess.run(command, capture_output=True, text=True)
@@ -437,7 +442,7 @@ def main():
     parser.add_argument("exe", type=Path, help="path to the cvvdp-halide executable")
     parser.add_argument("--only", help="only run cases whose name matches this regex")
     parser.add_argument("--list", action="store_true", help="list the cases and exit")
-    parser.add_argument("--work-dir", type=Path, default=REPO / "build" / "jod_cases")
+    parser.add_argument("--work-dir", type=Path, default=REPO / "test_data" / "jod_cases")
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda", "vulkan"],
                         help="where cvvdp-halide runs (default: auto, as the program: CUDA, "
                              "then Vulkan, if there's a GPU, else CPU)")

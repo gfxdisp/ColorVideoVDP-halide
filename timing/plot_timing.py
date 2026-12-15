@@ -18,7 +18,7 @@ image, sharp at any size, e.g. in the README) and .png (e.g. -o timingH100.svg
 saves timingH100.svg and timingH100.png).
 
 Usage:
-    python timing/plot_timing.py --json build/benchmarks/<date-time>/results.json
+    python timing/plot_timing.py --json test_data/benchmarks/<date-time>/results.json
     python timing/plot_timing.py --json results.json -o timingH100.svg --title "H100"
     python timing/plot_timing.py --pytorch 0.55 1.2 2.1 4.9 --halide 0.2 0.4 0.7 1.5
     python timing/plot_timing.py --pytorch ... --halide ... -o timing.svg --title "GTX 1070"

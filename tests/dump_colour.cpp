@@ -75,7 +75,8 @@ int main(int argc, char **argv) {
     const int err = colour(frame.y, frame.u, frame.v, reader->bit_depth(), chroma_subsampling_x,
                            chroma_subsampling_y, bt2020, static_cast<int>(cvvdp::ResizeMode::None),
                            static_cast<int>(display->eotf), display->y_peak, display->y_black,
-                           display->y_refl, display->gamma, rgb2dkl, test_ring_write_slot);
+                           display->y_refl, display->gamma, display->exposure, rgb2dkl,
+                           test_ring_write_slot);
     if (err != 0) {
         std::fprintf(stderr, "error: pipeline failed (%d)\n", err);
         return 1;

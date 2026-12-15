@@ -19,7 +19,9 @@ int temporal_filter_length(double fps);
 // them, as a (fl, 4) buffer: filters(j, channel) is the weight of the frame j
 // frames before the current one (j = 0 is the current frame).
 // Channels: 0 sustained A, 1 sustained RG, 2 sustained YV, 3 transient A.
-Halide::Runtime::Buffer<float, 2> temporal_filters(double fps);
+// sigma_tf, beta_tf: the version's (VersionParams), per channel.
+Halide::Runtime::Buffer<float, 2> temporal_filters(double fps, const float sigma_tf[4],
+                                                   const float beta_tf[4]);
 
 // Which real frame stands in for padding frame `frame_index` (negative:
 // -1 is the frame just before frame 0) with symmetric padding. A port of the

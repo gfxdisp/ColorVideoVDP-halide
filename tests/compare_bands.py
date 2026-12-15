@@ -3,14 +3,12 @@
 
 Runs tests/dump_bands for several sizes, then computes the same with the
 official vvdp_display_geometry (reading our data/display_models.json) and
-lpyr_dec, for every display.
-
-Only checks version 0.5.6: the installed pycvvdp is 0.5.7, whose lpyr_dec is
-the same as 0.5.6's. (0.6.0 keeps 2 fewer bands below 0.2 cycles/degree; see
-bands_below_min_freq in data/cvvdp_versions.json. Not tested.)
+lpyr_dec, for every display, for both versions (0.5.8: old_band_peaks true,
+0.6.0: false), with pycvvdp's dev_0_6_0 from test_data/official/dev_0_6_0
+(tests/install_official.py).
 
 Usage:
-    python tests/compare_bands.py build/Release/dump_bands.exe
+    python tests/compare_bands.py build-win/Release/dump_bands.exe
 """
 
 import argparse
@@ -18,10 +16,11 @@ import subprocess
 import sys
 from pathlib import Path
 
-from pycvvdp.display_model import vvdp_display_geometry
-from pycvvdp.lpyr_dec import lpyr_dec
-
 REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO / "test_data" / "official" / "dev_0_6_0"))
+from pycvvdp.display_model import vvdp_display_geometry  # noqa: E402
+from pycvvdp.lpyr_dec import lpyr_dec  # noqa: E402
+
 # Common video sizes, portrait, and small images where the resolution (not
 # the display) limits the number of bands.
 SIZES = [(3840, 2160), (1920, 1080), (1280, 720), (720, 1280), (640, 480), (512, 384),
@@ -36,9 +35,16 @@ def main():
     args = parser.parse_args()
 
     sizes = [str(n) for size in SIZES for n in size]
-    output = subprocess.run([str(args.exe), "0.5.6", *sizes], capture_output=True, text=True,
-                            check=True)
+    failures = 0
+    for version, old_band_peaks in (("0.5.8", True), ("0.6.0", False)):
+        failures += check_version(args, version, old_band_peaks, sizes)
+    return 1 if failures else 0
 
+
+def check_version(args, version, old_band_peaks, sizes):
+    """One version's cases; returns the number that failed."""
+    output = subprocess.run([str(args.exe), version, *sizes], capture_output=True, text=True,
+                            check=True)
     failures = 0
     lines = output.stdout.split("\n")
     lines = [line for line in lines if line.strip()]
@@ -49,7 +55,15 @@ def main():
         frequencies = [float(f) for f in fields[5:]]
 
         official_ppd = vvdp_display_geometry.load(name, config_paths=[str(REPO / "data")]).get_ppd()
-        pyramid = lpyr_dec(width, height, official_ppd, "cpu")
+        try:
+            pyramid = lpyr_dec(width, height, official_ppd, "cpu", padding_type="symmetric",
+                               old_band_peaks=old_band_peaks)
+        except Exception as e:  # e.g. too small: ours must have no bands then
+            if count != 0:
+                failures += 1
+                print(f"FAIL {version} {name} {width}x{height}: {count} bands, but the official "
+                      f"refuses it ({e})")
+            continue
         official = list(pyramid.get_freqs())
 
         problems = []
@@ -61,11 +75,11 @@ def main():
             problems.append(f"frequencies {frequencies} vs {official}")
         if problems:
             failures += 1
-            print(f"FAIL {name} {width}x{height}: {'; '.join(problems)}")
+            print(f"FAIL {version} {name} {width}x{height}: {'; '.join(problems)}")
 
-    print(f"{len(lines) - failures}/{len(lines)} display x size cases match "
+    print(f"{version}: {len(lines) - failures}/{len(lines)} display x size cases match "
           f"({len(lines) // len(SIZES)} displays, {len(SIZES)} sizes)")
-    return 1 if failures else 0
+    return failures
 
 
 if __name__ == "__main__":

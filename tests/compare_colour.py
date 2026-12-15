@@ -13,7 +13,7 @@ and small lossless (FFV1) clips made from its first frame covering 4:2:2,
 4:4:4, 10/12-bit and BT.2020.
 
 Usage:
-    python tests/compare_colour.py build/Release/dump_colour.exe
+    python tests/compare_colour.py build-win/Release/dump_colour.exe
 """
 
 import argparse
@@ -140,7 +140,7 @@ def official_dkl(path, display):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("exe", type=Path, help="path to the dump_colour executable")
-    parser.add_argument("--work-dir", type=Path, default=REPO / "build" / "colour_cases")
+    parser.add_argument("--work-dir", type=Path, default=REPO / "test_data" / "colour_cases")
     args = parser.parse_args()
 
     args.work_dir.mkdir(parents=True, exist_ok=True)

@@ -27,7 +27,7 @@
 #include "cvvdp_frame_cpu.h"
 #include "cvvdp_frame_vulkan.h"
 #include "cvvdp_params.h"
-#include "cvvdp_versions.h"
+#include "parameters.h"
 #include "display_model.h"
 #include "masking.h"
 #include "temporal.h"
@@ -86,7 +86,8 @@ int colour(decltype(&cvvdp_colour_yuv_cpu_u8) pipeline, VideoFrame &frame, Colou
            Halide::Runtime::Buffer<float, 3> &out) {
     return pipeline(frame.y, frame.u, frame.v, a.bit_depth, a.csx, a.csy, a.bt2020,
                     static_cast<int>(cvvdp::ResizeMode::None), static_cast<int>(a.dm.eotf),
-                    a.dm.y_peak, a.dm.y_black, a.dm.y_refl, a.dm.gamma, a.rgb2dkl, out);
+                    a.dm.y_peak, a.dm.y_black, a.dm.y_refl, a.dm.gamma, a.dm.exposure, a.rgb2dkl,
+                    out);
 }
 
 }  // namespace
@@ -176,7 +177,12 @@ int main(int argc, char **argv) {
     }
 
     // ---- C: the frame pipeline on CPU-filled rings. ----
-    const cvvdp::VersionParams &version = cvvdp::kVersions[0];
+    cvvdp::VersionParams version;
+    std::string parameters_error;
+    if (!cvvdp::load_parameters("0.6.0", nullptr, version, parameters_error)) {
+        std::fprintf(stderr, "C: %s\n", parameters_error.c_str());
+        return 1;
+    }
     const std::vector<double> bands =
         cvvdp::band_frequencies(width, height, display->ppd, version.bands_below_min_freq,
                                 version.old_band_peaks);
@@ -187,7 +193,8 @@ int main(int argc, char **argv) {
     for (int c = 0; c < 4; c++) {
         baseband_weight(c) = version.baseband_weight[c];
     }
-    Halide::Runtime::Buffer<float, 2> temporal_filters = cvvdp::temporal_filters(fps);
+    Halide::Runtime::Buffer<float, 2> temporal_filters =
+        cvvdp::temporal_filters(fps, version.sigma_tf, version.beta_tf);
     // Test and reference: their frames 0..fl-1, in slots 0..fl-1.
     Halide::Runtime::Buffer<float, 4> test_ring(width, height, 3, fl);
     Halide::Runtime::Buffer<float, 4> ref_ring(width, height, 3, fl);
@@ -219,8 +226,9 @@ int main(int argc, char **argv) {
         Halide::Runtime::Buffer<float, 2> band_q(4, cvvdp::kMaxBands);
         err = frame(test_ring, ref_ring, write_index, temporal_filters, band_count, csf_curves,
                     version.lum_adapt_reference, version.csf_extrapolate, masking.mask_p,
-                    masking.mask_q, masking.xcm_pow, masking.d_max_pow, version.ch_trans_w,
-                    baseband_weight, q_buffer, band_q);
+                    masking.mask_q, masking.xcm_pow, masking.d_max_pow, masking.mask_c_pow,
+                    version.ch_trans_w, version.ch_chrom_w, version.beta, version.beta_sch,
+                    version.beta_tch, baseband_weight, q_buffer, band_q);
         if (err != 0 || q_buffer.copy_to_host() != 0) {
             std::fprintf(stderr, "C: frame pipeline error (%d) on %s\n", err,
                          on_vulkan ? "vulkan" : "cpu");
@@ -280,7 +288,7 @@ int main(int argc, char **argv) {
         const int e = (on_vulkan ? vk_frame_stages_vulkan : vk_frame_stages)(
             test_ring, ref_ring, write_index, temporal_filters, band_count, csf_curves,
             version.lum_adapt_reference, version.csf_extrapolate, masking.mask_p, masking.mask_q,
-            masking.xcm_pow, masking.d_max_pow, out[0], out[1], out[2], out[3]);
+            masking.xcm_pow, masking.d_max_pow, masking.mask_c_pow, out[0], out[1], out[2], out[3]);
         if (e != 0) {
             std::fprintf(stderr, "E: stages pipeline error (%d) on %s\n", e,
                          on_vulkan ? "vulkan" : "cpu");

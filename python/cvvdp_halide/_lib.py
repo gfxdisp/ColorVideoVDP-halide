@@ -20,7 +20,7 @@ else:
     LIBRARY_NAME = "libcvvdp.so"
 
 # The environment variable naming the library file, for development against
-# a build (e.g. build/Release/cvvdp.dll), used if the package has none.
+# a build (e.g. build-win/Release/cvvdp.dll), used if the package has none.
 LIBRARY_VARIABLE = "CVVDP_LIBRARY"
 
 
@@ -46,7 +46,7 @@ def _load():
             tried.append(f"{path} ({e})")
     raise ImportError(f"cvvdp_halide: can't load the {LIBRARY_NAME} library. Tried: "
                       + "; ".join(tried) + f". Set {LIBRARY_VARIABLE} to the library's path "
-                      "(e.g. build/Release/cvvdp.dll) to use a build.")
+                      "(e.g. build-win/Release/cvvdp.dll) to use a build.")
 
 
 lib = _load()
@@ -62,8 +62,18 @@ STATUS_NAMES = {OK: "OK", AGAIN: "AGAIN", END: "END", ERROR_ARGUMENT: "ERROR_ARG
                 ERROR_MEMORY: "ERROR_MEMORY", ERROR_STATE: "ERROR_STATE",
                 ERROR_PIPELINE: "ERROR_PIPELINE"}
 
-# cvvdp_colour_space, cvvdp_eotf
+# cvvdp_colour_space (a Y'CbCr video's matrix), cvvdp_eotf
 BT709, BT2020 = 0, 1
+# The primaries' RGB -> XYZ matrices (color_spaces.json's "BT.709" and
+# "BT.2020-linear" RGB2X, RGB2Y, RGB2Z), for DisplayModel.colorspace.
+RGB2XYZ = {
+    BT709: ((0.4124564, 0.3575761, 0.1804375),
+            (0.2126729, 0.7151522, 0.0721750),
+            (0.0193339, 0.1191920, 0.9503041)),
+    BT2020: ((0.6370, 0.1446, 0.1689),
+             (0.2627, 0.6780, 0.0593),
+             (0.0000, 0.0281, 1.0610)),
+}
 EOTF_SRGB, EOTF_PQ, EOTF_HLG, EOTF_LINEAR, EOTF_GAMMA = 0, 1, 2, 3, 4
 
 # cvvdp_temporal_padding, cvvdp_heatmap_type, cvvdp_resize
@@ -87,7 +97,8 @@ class DisplayModelStruct(ctypes.Structure):
         ("k_refl", ctypes.c_double),
         ("EOTF", ctypes.c_int),
         ("gamma", ctypes.c_double),
-        ("colorspace", ctypes.c_int),
+        ("exposure", ctypes.c_double),
+        ("rgb2xyz", (ctypes.c_double * 3) * 3),
         ("resolution", ctypes.c_int * 2),
         ("viewing_distance_meters", ctypes.c_double),
         ("diagonal_size_inches", ctypes.c_double),
@@ -100,6 +111,7 @@ class ConfigStruct(ctypes.Structure):
     _fields_ = [
         ("device", ctypes.c_char_p),
         ("version", ctypes.c_char_p),
+        ("config_paths", ctypes.POINTER(ctypes.c_char_p)),
         ("display", ctypes.POINTER(DisplayModelStruct)),
         ("temporal_padding", ctypes.c_int),
         ("full_screen_resize", ctypes.c_int),
@@ -193,7 +205,7 @@ session_distogram = _declare("cvvdp_session_distogram", ctypes.c_int, _session_p
 
 
 def path_list(config_paths):
-    """config_paths (None, or a list of folders) as the library takes it: a
+    """config_paths (None, or a list of files and folders) as the library takes it: a
     NULL-terminated array of UTF-8 strings, or None. Returns (array, the
     encoded strings), which must both be kept while the array is used."""
     if not config_paths:
