@@ -24,7 +24,9 @@ as its .yuv reader does, since its predict() can't resize; and displays
 from a test display_models.json (via config_paths) with other primaries
 (Display P3, Adobe RGB, ProPhoto RGB, BT.2020), with exposure (sRGB, PQ,
 linear), and with an "EOTF" key (ignored by both), plus DisplayModel's
-colorspace and rgb2xyz, and a 'luminance' display being refused.
+colorspace and rgb2xyz, and a 'luminance' display being refused; and
+CLISession and predict_files() (files, through the program) against the
+official's scores for the same images.
 
 Usage:
     python tests/compare_python.py build-win/Release/cvvdp.dll [--exe build-win/Release/cvvdp-halide.exe]
@@ -409,6 +411,38 @@ def main():
         ok = e.status == "ERROR_ARGUMENT"
         failures += not ok
         print(f"bindings, different sizes without a resize: CvvdpError  {'ok' if ok else 'FAIL'}")
+
+    # Files through the program: CLISession and predict_files(), on the first
+    # case's images (as PNGs) for both versions, against the official.
+    first = {c["version"]: c for c in cases if c["name"].startswith("uint8-HWC")}
+    pngs = []
+    for side in ("test", "ref"):
+        path = args.work_dir / f"cli_{side}.png"
+        Image.fromarray(first["0.5.8"][side]).save(path)
+        pngs.append(str(path))
+    with cv.CLISession(str(exe)) as session:
+        for version in ("0.5.8", "0.6.0"):
+            report(f"CLISession {version}", session.predict(*pngs, metric=version),
+                   official[first[version]["name"]])
+        try:
+            session.predict(pngs[0], str(args.work_dir / "no_such_file.png"))
+            failures += 1
+            print("CLISession, missing file: no error  FAIL")
+        except cv.CvvdpError as e:
+            print(f"CLISession, missing file: CvvdpError ({e})  ok")
+        # The session goes on after an error.
+        report("CLISession after an error", session.predict(*pngs, metric="0.6.0"),
+               official[first["0.6.0"]["name"]])
+    # predict_files: the program from the PATH, started once for both calls.
+    os.environ["PATH"] = str(exe.parent) + os.pathsep + os.environ["PATH"]
+    from cvvdp_halide import cli_metric
+    report("predict_files 0.5.8", cv.predict_files(*pngs), official[first["0.5.8"]["name"]])
+    pid = cli_metric._shared._process.pid
+    report("predict_files 0.6.0", cv.predict_files(*pngs, metric="0.6.0"),
+           official[first["0.6.0"]["name"]])
+    same = cli_metric._shared._process.pid == pid
+    failures += not same
+    print(f"predict_files reuses one program: {'ok' if same else 'FAIL'}")
 
     # A display from a --config-paths folder: standard_4k at 1000 cd/m^2,
     # named my_display, must score as DisplayModel("standard_4k") with

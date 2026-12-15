@@ -1,13 +1,17 @@
-"""CLISession: ColorVideoVDP through the cvvdp-halide program, in interactive
-mode.
+"""CLISession and predict_files(): ColorVideoVDP through the cvvdp-halide
+program, in interactive mode.
 
     with CLISession() as session:
         jod = session.predict("test.mp4", "ref.mp4", display="standard_fhd")
+
+    jod = predict_files("test.mp4", "ref.mp4", display="standard_fhd")
 
 One `cvvdp-halide --interactive` process is started and kept running, so it
 starts up (and sets up the GPU) only once; each predict() sends it one
 command line and reads back the JOD. The program must be on the PATH (or
 pass its path). Unlike Session, it takes file names, not arrays.
+predict_files() is the same predict() on one session shared by every call:
+started by the first, and ended when Python exits.
 
 The protocol: each command line is answered with what the program prints
 (here only the JOD, as every line has --quiet), then "#done <exit code>" on
@@ -15,9 +19,11 @@ stdout. stderr is merged into stdout, so errors and warnings come before
 that line.
 """
 
+import atexit
 import re
 import shutil
 import subprocess
+import threading
 import warnings
 
 from .metric import CvvdpError
@@ -67,7 +73,7 @@ class CLISession:
         The keyword arguments are the program's options (README.md, "All
         options"), named without the dashes and with _ for -; None (or
         False) leaves an option out:
-            metric              "0.5.7" or "0.6.0"            (--metric)
+            metric              "0.5.8" or "0.6.0"            (--metric)
             display             a display name                (--display)
             config_paths        a folder, or a list of them   (--config-paths)
             pix_per_deg         a number                      (--pix-per-deg)
@@ -174,3 +180,39 @@ class CLISession:
         self.close()
         raise CvvdpError(f"cvvdp-halide stopped (exit code {code})"
                          + (": " + "\n".join(lines) if lines else ""), "ERROR_STATE")
+
+
+# ---- One shared session -----------------------------------------------------------------
+
+_shared = None
+_shared_lock = threading.Lock()
+
+
+def predict_files(test, ref, **options):
+    """Compares the test file with the reference file and returns the JOD,
+    as CLISession.predict() (the same keyword arguments), on one
+    `cvvdp-halide --interactive` shared by every call: started by the first
+    call, so later ones don't start the program (or set up the GPU) again,
+    and ended when Python exits. If the program stops (e.g. it crashed), the
+    next call starts a new one. For control over when it starts and ends,
+    use a CLISession.
+
+        jod = predict_files("test.mp4", "ref.mp4", display="standard_fhd")
+
+    Raises CvvdpError if the program isn't on the PATH or fails.
+    """
+    global _shared
+    with _shared_lock:
+        if _shared is None or _shared._process is None:
+            _shared = CLISession()
+        return _shared.predict(test, ref, **options)
+
+
+def _close_shared():
+    """Ends the shared session's program (at exit)."""
+    with _shared_lock:
+        if _shared is not None:
+            _shared.close()
+
+
+atexit.register(_close_shared)

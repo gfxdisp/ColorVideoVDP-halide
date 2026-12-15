@@ -556,6 +556,13 @@ jod, stats = cv.predict(test, ref, test_format, ref_format, display=d)
 cv.displays()      # the display names; cv.versions(), cv.devices()
 ```
 
+A display's colour space comes from `color_spaces.json`: its EOTF, and its primaries as
+`d.rgb2xyz` (linear RGB to XYZ), so any of the file's colour spaces with RGB primaries works
+(sRGB, BT.2020, Display P3, Adobe RGB, ...). `d.colorspace = cv.BT709` or `cv.BT2020` sets those
+primaries. `d.exposure` multiplies the linear colour before the display's limits, as pycvvdp's
+`exposure` (a display in `display_models.json` can set it; default 1). As in pycvvdp, an `EOTF`
+key in a display's entry isn't used: the EOTF comes from its colour space.
+
 #### Files, through the program
 
 `CLISession` scores files instead of arrays: it starts `cvvdp-halide --interactive` (which must be
@@ -569,12 +576,13 @@ with cv.CLISession() as session:
 
 It returns the JOD as a float, and raises `cv.CvvdpError` with the program's error message if the
 program fails, or if it isn't found.
-A display's colour space comes from `color_spaces.json`: its EOTF, and its primaries as
-`d.rgb2xyz` (linear RGB to XYZ), so any of the file's colour spaces with RGB primaries works
-(sRGB, BT.2020, Display P3, Adobe RGB, ...). `d.colorspace = cv.BT709` or `cv.BT2020` sets those
-primaries. `d.exposure` multiplies the linear colour before the display's limits, as pycvvdp's
-`exposure` (a display in `display_models.json` can set it; default 1). As in pycvvdp, an `EOTF`
-key in a display's entry isn't used: the EOTF comes from its colour space.
+
+For a quick score, `predict_files()` does the same on one session shared by every call, started by
+the first (so later calls don't start the program again) and ended when Python exits:
+
+```python
+jod = cv.predict_files("test.mp4", "ref.mp4", display="standard_fhd")
+```
 
 Errors from the library raise `cv.CvvdpError`, with the library's message and its `status`
 (e.g. `"ERROR_ARGUMENT"`).
