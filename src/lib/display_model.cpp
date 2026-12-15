@@ -5,15 +5,8 @@
 #include <mutex>
 #include <set>
 
+#include "config_files.h"
 #include "nlohmann/json.hpp"
-
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#endif
 
 namespace cvvdp {
 
@@ -35,21 +28,6 @@ constexpr double kLms2006ToDklD65[3][3] = {
     {1.000000000000000, 1.000000000000000, 0.0},
     {1.000000000000000, -2.311130179947035, 0.0},
     {-1.000000000000000, -1.000000000000000, 50.977571328718781},
-};
-
-// RGB -> XYZ for the two sets of primaries a display can have
-// (cvvdp_colour_space): the rows RGB2X, RGB2Y, RGB2Z of "BT.709" (the same as
-// "sRGB") and "BT.2020-linear" in the official color_spaces.json. A colour
-// space read from a file is matched against these.
-constexpr double kRgb2XyzBt709[3][3] = {
-    {0.4124564, 0.3575761, 0.1804375},
-    {0.2126729, 0.7151522, 0.0721750},
-    {0.0193339, 0.1191920, 0.9503041},
-};
-constexpr double kRgb2XyzBt2020[3][3] = {
-    {0.6370, 0.1446, 0.1689},
-    {0.2627, 0.6780, 0.0593},
-    {0.0000, 0.0281, 1.0610},
 };
 
 double degrees(double radians) { return radians * 180.0 / kPi; }
@@ -100,40 +78,6 @@ void multiply(const double a[3][3], const double b[3][3], double out[3][3]) {
 
 // ---- Reading the files ------------------------------------------------------------
 
-// The folder of the module (DLL, shared library or program) this code is in:
-// where the build puts the display files next to the library.
-std::filesystem::path module_folder() {
-#ifdef _WIN32
-    HMODULE module = nullptr;
-    // The module that contains this function's address; its reference count
-    // isn't changed, so it needn't be released.
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&module_folder), &module)) {
-        return std::filesystem::path();
-    }
-    std::wstring path(MAX_PATH, L'\0');
-    for (;;) {
-        const DWORD length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
-        if (length == 0) {
-            return std::filesystem::path();
-        }
-        if (length < path.size()) {
-            path.resize(length);
-            break;
-        }
-        path.resize(path.size() * 2);  // too long for the buffer: try a bigger one
-    }
-    return std::filesystem::path(path).parent_path();
-#else
-    Dl_info info;
-    if (dladdr(reinterpret_cast<void *>(&module_folder), &info) == 0 || info.dli_fname == nullptr) {
-        return std::filesystem::path();
-    }
-    return std::filesystem::path(info.dli_fname).parent_path();
-#endif
-}
-
 // The display names handed out in cvvdp_display_model.name: kept for the
 // whole program, so the pointers stay valid. std::set never moves its
 // strings.
@@ -171,13 +115,15 @@ bool read_json(const std::filesystem::path &path, std::optional<Json> &out, std:
     return true;
 }
 
-// Each folder's file called `file_name`, in folder order, skipping folders
-// that don't have one.
-bool read_all(const std::vector<std::filesystem::path> &folders, const char *file_name,
+// Every file called `file_name` (see find_config_files), in the order found.
+bool read_all(const char *const *config_paths, const char *file_name,
               std::vector<std::pair<std::filesystem::path, Json>> &out, std::string &error) {
     out.clear();
-    for (const std::filesystem::path &folder : folders) {
-        const std::filesystem::path path = folder / file_name;
+    std::vector<std::filesystem::path> paths;
+    if (!find_config_files(file_name, config_paths, paths, error)) {
+        return false;
+    }
+    for (const std::filesystem::path &path : paths) {
         std::optional<Json> json;
         if (!read_json(path, json, error)) {
             return false;
@@ -196,8 +142,10 @@ double number_or(const Json &object, const char *key, double fallback) {
     return it == object.end() ? fallback : it->get<double>();
 }
 
-// True if a colour space's RGB2X, RGB2Y, RGB2Z rows are `matrix`.
-bool same_matrix(const Json &space, const double matrix[3][3]) {
+// A colour space's RGB -> XYZ matrix: its rows RGB2X, RGB2Y, RGB2Z. False if
+// it has none (e.g. "luminance", a single-channel space) or they aren't 3
+// numbers each.
+bool read_rgb2xyz(const Json &space, double matrix[3][3]) {
     const char *rows[3] = {"RGB2X", "RGB2Y", "RGB2Z"};
     for (int r = 0; r < 3; r++) {
         const Json::const_iterator row = space.find(rows[r]);
@@ -205,9 +153,10 @@ bool same_matrix(const Json &space, const double matrix[3][3]) {
             return false;
         }
         for (int c = 0; c < 3; c++) {
-            if (std::fabs((*row)[c].get<double>() - matrix[r][c]) > 1e-7) {
+            if (!(*row)[c].is_number()) {
                 return false;
             }
+            matrix[r][c] = (*row)[c].get<double>();
         }
     }
     return true;
@@ -224,14 +173,8 @@ bool parse_display(const std::string &name, const Json &model, const std::string
         error = which + " isn't a JSON object";
         return false;
     }
-    // Keys the official supports but no official display uses: refused
-    // rather than silently ignored.
-    for (const char *unsupported : {"exposure", "EOTF"}) {
-        if (model.contains(unsupported)) {
-            error = which + " sets '" + unsupported + "', which is not supported yet";
-            return false;
-        }
-    }
+    // (An "EOTF" key isn't read, as pycvvdp's load() doesn't: the EOTF comes
+    // from the colour space.)
     cvvdp_display_model d{};
     d.name = keep_name(name);
 
@@ -249,6 +192,7 @@ bool parse_display(const std::string &name, const Json &model, const std::string
     }
     d.E_ambient = number_or(model, "E_ambient", 0.0);
     d.k_refl = number_or(model, "k_refl", 0.005);
+    d.exposure = number_or(model, "exposure", 1.0);
 
     // The colour space gives the EOTF and the primaries.
     const std::string colorspace =
@@ -288,13 +232,9 @@ bool parse_display(const std::string &name, const Json &model, const std::string
                 eotf + "'";
         return false;
     }
-    if (same_matrix(*space, kRgb2XyzBt709)) {
-        d.colorspace = CVVDP_BT709;
-    } else if (same_matrix(*space, kRgb2XyzBt2020)) {
-        d.colorspace = CVVDP_BT2020;
-    } else {
-        error = which + " uses colour space '" + colorspace + "', whose primaries are neither "
-                "BT.709's nor BT.2020's (not supported yet)";
+    if (!read_rgb2xyz(*space, d.rgb2xyz)) {
+        error = "colour space '" + colorspace + "' in '" + space_file + "' has no RGB2X, RGB2Y "
+                "and RGB2Z rows of 3 numbers (a display needs RGB primaries)";
         return false;
     }
 
@@ -334,30 +274,17 @@ bool parse_display(const std::string &name, const Json &model, const std::string
 
 }  // namespace
 
-std::vector<std::filesystem::path> display_folders(const char *const *config_paths) {
-    std::vector<std::filesystem::path> folders;
-    for (const char *const *path = config_paths; path != nullptr && *path != nullptr; path++) {
-        folders.push_back(std::filesystem::u8path(*path));
-    }
-    folders.push_back(module_folder());
-    return folders;
-}
-
 bool load_display(const std::string &name, const char *const *config_paths,
                   cvvdp_display_model &out, std::string &error) {
-    const std::vector<std::filesystem::path> folders = display_folders(config_paths);
     std::vector<std::pair<std::filesystem::path, Json>> models;
     std::vector<std::pair<std::filesystem::path, Json>> spaces;
-    if (!read_all(folders, "display_models.json", models, error) ||
-        !read_all(folders, "color_spaces.json", spaces, error)) {
+    if (!read_all(config_paths, "display_models.json", models, error) ||
+        !read_all(config_paths, "color_spaces.json", spaces, error)) {
         return false;
     }
     if (models.empty()) {
-        error = "no display_models.json was found (looked in";
-        for (const std::filesystem::path &folder : folders) {
-            error += " '" + folder.string() + "'";
-        }
-        error += ")";
+        error = "no display_models.json was found (in config_paths, CVVDP_PATH or '" +
+                module_folder().u8string() + "' or its ../share/cvvdp-halide)";
         return false;
     }
     for (const std::pair<std::filesystem::path, Json> &file : models) {
@@ -386,7 +313,7 @@ bool load_display(const std::string &name, const char *const *config_paths,
 bool display_names(const char *const *config_paths, std::vector<std::string> &names,
                    std::string &error) {
     std::vector<std::pair<std::filesystem::path, Json>> models;
-    if (!read_all(display_folders(config_paths), "display_models.json", models, error)) {
+    if (!read_all(config_paths, "display_models.json", models, error)) {
         return false;
     }
     names.clear();
@@ -412,6 +339,7 @@ DisplayParams display_params(const cvvdp_display_model &model) {
     params.y_refl = static_cast<float>(model.E_ambient / kPi * model.k_refl);
 
     params.gamma = static_cast<float>(model.gamma);
+    params.exposure = static_cast<float>(model.exposure);
     if (model.EOTF == CVVDP_EOTF_HLG) {
         // HLG system gamma: 1.2, adjusted for brighter displays as in
         // the official (BBC R&D White Paper WHP 369).
@@ -424,11 +352,9 @@ DisplayParams display_params(const cvvdp_display_model &model) {
     }
 
     // RGB -> XYZ -> LMS2006 -> DKL(d65), combined into one matrix.
-    const double(&rgb2xyz)[3][3] =
-        model.colorspace == CVVDP_BT2020 ? kRgb2XyzBt2020 : kRgb2XyzBt709;
     double rgb2lms[3][3];
     double rgb2dkl[3][3];
-    multiply(kXyzToLms2006, rgb2xyz, rgb2lms);
+    multiply(kXyzToLms2006, model.rgb2xyz, rgb2lms);
     multiply(kLms2006ToDklD65, rgb2lms, rgb2dkl);
     for (int r = 0; r < 3; r++) {
         for (int c = 0; c < 3; c++) {

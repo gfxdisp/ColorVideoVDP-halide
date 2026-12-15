@@ -1,11 +1,13 @@
 """Compare the Halide ColorVideoVDP port against the official PyTorch version.
 
 For each test case (a test image and a reference image), this computes the JOD
-score with the official `cvvdp` package and with the Halide app, and fails if
-they differ by more than --tolerance.
+score with the official pycvvdp (its dev_0_6_0 branch, from
+test_data/official/dev_0_6_0: tests/install_official.py) and with the Halide
+app, for one version (--metric, default 0.5.8: pycvvdp's cvvdp_0_5_8; 0.6.0:
+its cvvdp), and fails if they differ by more than --tolerance.
 
 Usage:
-    python tests/compare_reference.py build/Release/cvvdp-halide.exe
+    python tests/compare_reference.py build-win/Release/cvvdp-halide.exe
     python tests/compare_reference.py <exe> --case parrot      # only matching cases
     python tests/compare_reference.py <exe> --pair test.png ref.png
 
@@ -102,14 +104,14 @@ def pytorch_jod(metric, test_path, ref_path, warm_up=False):
     return jod, (time.perf_counter() - start) * 1000
 
 
-def halide_jod(exe, test_path, ref_path):
+def halide_jod(exe, test_path, ref_path, version):
     """Returns (jod or None, milliseconds or None, error message or None).
 
     The time is the one the app reports for its pipeline call, which leaves
     out process start-up and image loading.
     """
-    result = subprocess.run([str(exe), "--test", str(test_path), "--ref", str(ref_path)],
-                            capture_output=True, text=True)
+    result = subprocess.run([str(exe), "--test", str(test_path), "--ref", str(ref_path),
+                             "--metric", version], capture_output=True, text=True)
     if result.returncode != 0:
         return None, None, f"exit code {result.returncode}: {result.stderr.strip()}"
     time_match = re.search(r"Time:\s*([\d.]+)\s*ms", result.stdout)
@@ -131,8 +133,10 @@ def fmt(value, width, spec):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("exe", type=Path, help="path to the cvvdp-halide executable")
-    parser.add_argument("--work-dir", type=Path, default=REPO / "build" / "test_cases",
+    parser.add_argument("--work-dir", type=Path, default=REPO / "test_data" / "test_cases",
                         help="where the test case PNGs are written")
+    parser.add_argument("--metric", default="0.5.8", choices=["0.5.8", "0.6.0"],
+                        help="the version to compare (default 0.5.8)")
     parser.add_argument("--display", default="standard_4k",
                         help="ColorVideoVDP display model (default: standard_4k)")
     parser.add_argument("--force-cpu", action="store_true",
@@ -153,12 +157,18 @@ def main():
         cases = default_cases()
 
     # Imported here so --help works without PyTorch's slow start-up.
+    sys.path.insert(0, str(REPO / "test_data" / "official" / "dev_0_6_0"))
     import pycvvdp
     device, reason = pick_device(args.force_cpu)
-    metric = pycvvdp.cvvdp(display_name=args.display, device=device, quiet=True)
+    if args.metric == "0.5.8":
+        # config_paths=[]: cvvdp_0_5_8 adds its file to the list it's given.
+        metric = pycvvdp.cvvdp_0_5_8(display_name=args.display, device=device, quiet=True,
+                                     config_paths=[])
+    else:
+        metric = pycvvdp.cvvdp(display_name=args.display, device=device, quiet=True)
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
-    print(f"Display: {args.display}, PyTorch device: {device.type} ({reason}), "
+    print(f"Version {args.metric}, display: {args.display}, PyTorch device: {device.type} ({reason}), "
           f"tolerance: {args.tolerance} JOD")
     print(f"{'case':<28} {'pytorch':>9} {'halide':>9} {'diff':>9} "
           f"{'pytorch ms':>11} {'halide ms':>10}  result")
@@ -179,7 +189,7 @@ def main():
         new_size = ref_image.size not in seen_sizes
         seen_sizes.add(ref_image.size)
         expected, pytorch_ms = pytorch_jod(metric, test_path, ref_path, warm_up=new_size)
-        actual, halide_ms, error = halide_jod(args.exe, test_path, ref_path)
+        actual, halide_ms, error = halide_jod(args.exe, test_path, ref_path, args.metric)
         pytorch_total += pytorch_ms
         halide_total += halide_ms or 0.0
         diff = None if error else actual - expected

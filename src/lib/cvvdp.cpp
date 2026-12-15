@@ -40,9 +40,9 @@
 #include "bands.h"
 #include "csf.h"
 #include "cvvdp_params.h"
-#include "cvvdp_versions.h"
 #include "display_model.h"
 #include "masking.h"
+#include "parameters.h"
 #include "temporal.h"
 // The pipelines. Colour (stages 1-3, input -> A, RG, YV), one video per call,
 // for 8- and 16-bit samples, and RGB also for float16 and float32:
@@ -170,29 +170,10 @@ void set_up_runtime() {
 
 // ---- Versions and displays ----------------------------------------------------------
 
-// The official releases this computes, by their release number, and the
-// model version each one implements (its VersionParams, from
-// data/cvvdp_versions.json). 0.5.7, the release on PyPI, is model 0.5.6.
-// The first is the default.
-struct Release {
-    const char *name;   // as cvvdp_config.version takes it
-    const char *model;  // VersionParams::version
-};
-constexpr Release kReleases[] = {{"0.5.7", "0.5.6"}, {"0.6.0", "0.6.0"}};
-
-// The parameters of release `name` (e.g. "0.5.7"), or nullptr.
-const cvvdp::VersionParams *find_release(const char *name) {
-    for (const Release &release : kReleases) {
-        if (std::strcmp(name, release.name) == 0) {
-            for (const cvvdp::VersionParams &v : cvvdp::kVersions) {
-                if (std::strcmp(release.model, v.version) == 0) {
-                    return &v;
-                }
-            }
-        }
-    }
-    return nullptr;
-}
+// The default version (cvvdp_config.version), the first of
+// cvvdp::kVersionNames. Each version's parameters are read from its
+// cvvdp_parameters.json when a session opens (parameters.h).
+constexpr const char *kDefaultVersion = "0.5.8";
 
 // ---- Devices -------------------------------------------------------------------------
 
@@ -542,11 +523,11 @@ cvvdp_status run_colour_pipeline(const ColourPipeline &c, Frame &frame, int resi
     int err = 0;
     if (c.rgb) {
         err = c.rgb_pipeline(frame.rgb, resize_mode, eotf, dm.y_peak, dm.y_black, dm.y_refl,
-                             dm.gamma, rgb2dkl, out);
+                             dm.gamma, dm.exposure, rgb2dkl, out);
     } else {
         err = c.yuv_pipeline(frame.y, frame.u, frame.v, c.bit_depth, c.chroma_subsampling_x,
                              c.chroma_subsampling_y, c.bt2020, resize_mode, eotf, dm.y_peak,
-                             dm.y_black, dm.y_refl, dm.gamma, rgb2dkl, out);
+                             dm.y_black, dm.y_refl, dm.gamma, dm.exposure, rgb2dkl, out);
     }
     if (err != 0) {
         return pipeline_failed("the colour pipeline", err);
@@ -756,9 +737,21 @@ cvvdp_status check_display(const cvvdp_display_model &d) {
     if (d.EOTF == CVVDP_EOTF_GAMMA && !(d.gamma > 0.0)) {
         return fail(CVVDP_ERROR_ARGUMENT, "%s: EOTF gamma needs a gamma above 0", name);
     }
-    if (d.colorspace != CVVDP_BT709 && d.colorspace != CVVDP_BT2020) {
-        return fail(CVVDP_ERROR_ARGUMENT, "%s: unknown colorspace (%d)", name,
-                    static_cast<int>(d.colorspace));
+    if (!(d.exposure > 0.0) || std::isinf(d.exposure)) {
+        return fail(CVVDP_ERROR_ARGUMENT, "%s: exposure must be above 0", name);
+    }
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) {
+            if (!std::isfinite(d.rgb2xyz[r][c])) {
+                return fail(CVVDP_ERROR_ARGUMENT, "%s: rgb2xyz isn't all numbers", name);
+            }
+        }
+    }
+    // Y of white (R = G = B = 1) must be above 0, or the colour space has no
+    // primaries (e.g. an all-zero matrix from a struct that wasn't filled in).
+    if (!(d.rgb2xyz[1][0] + d.rgb2xyz[1][1] + d.rgb2xyz[1][2] > 0.0)) {
+        return fail(CVVDP_ERROR_ARGUMENT, "%s: rgb2xyz gives white no luminance (Y); fill the "
+                    "display in with cvvdp_display_model_init", name);
     }
     if (d.resolution[0] < 1 || d.resolution[1] < 1) {
         return fail(CVVDP_ERROR_ARGUMENT, "%s: the resolution is %dx%d", name, d.resolution[0],
@@ -810,17 +803,17 @@ float met2jod(float q, const cvvdp::VersionParams &version) {
 
 // A video's JOD score from its frames' Q (the end of the official
 // do_pooling_and_jods):
-//   Q = lp_norm over frames of Q_frame, beta_t (2), averaged
-//     = safe_pow(mean of safe_pow(Q_frame, 2), 1/2), then met2jod.
+//   Q = lp_norm over frames of Q_frame, beta_t, averaged
+//     = safe_pow(mean of safe_pow(Q_frame, beta_t), 1/beta_t), then met2jod.
 float video_jod(const std::vector<float> &q_per_frame, const cvvdp::VersionParams &version) {
     // The frames' sum in double, so a long video's total doesn't lose
     // precision; the official sums in float32 with pairwise steps.
     double sum = 0.0;
     for (float q : q_per_frame) {
-        sum += safe_pow(q, cvvdp::kBetaT);
+        sum += safe_pow(q, version.beta_t);
     }
     const float mean = static_cast<float>(sum / static_cast<double>(q_per_frame.size()));
-    return met2jod(safe_pow(mean, 1.0f / cvvdp::kBetaT), version);
+    return met2jod(safe_pow(mean, 1.0f / version.beta_t), version);
 }
 
 // An image's JOD (the official do_pooling_and_jods for one frame): no
@@ -856,7 +849,7 @@ struct cvvdp_session {
     Device device;  // where it runs (counted in g_sessions_per_api)
 
     // ---- The config ----
-    const cvvdp::VersionParams *version = nullptr;
+    cvvdp::VersionParams version;  // read from its file when the session opened
     std::string display_name;
     cvvdp::DisplayParams display{};
     cvvdp::TemporalPadding padding = cvvdp::TemporalPadding::Replicate;
@@ -955,10 +948,12 @@ cvvdp_status score_frame(cvvdp_session &s, FramePair &pair) {
     int err = 0;
     if (s.heatmap == CVVDP_HEATMAP_NONE) {
         err = s.frame_pipeline(s.rings->test, s.rings->ref, slot, s.temporal_filters, band_count,
-                               s.csf_curves, s.version->lum_adapt_reference,
-                               s.version->csf_extrapolate, s.masking.mask_p, s.masking.mask_q,
-                               s.masking.xcm_pow, s.masking.d_max_pow, s.version->ch_trans_w,
-                               s.baseband_weight, q, band_q);
+                               s.csf_curves, s.version.lum_adapt_reference,
+                               s.version.csf_extrapolate, s.masking.mask_p, s.masking.mask_q,
+                               s.masking.xcm_pow, s.masking.d_max_pow, s.masking.mask_c_pow,
+                               s.version.ch_trans_w, s.version.ch_chrom_w, s.version.beta,
+                               s.version.beta_sch, s.version.beta_tch, s.baseband_weight, q,
+                               band_q);
     } else {
 #ifdef CVVDP_HEATMAP
         // The heatmap, RGB interleaved, as the pipeline writes it.
@@ -966,11 +961,13 @@ cvvdp_status score_frame(cvvdp_session &s, FramePair &pair) {
         // CVVDP_HEATMAP_RAW.. are 1.., the pipeline's HeatmapType 0..
         const int type = static_cast<int>(s.heatmap) - 1;
         err = s.frame_heatmap_pipeline(s.rings->test, s.rings->ref, slot, s.temporal_filters,
-                                       band_count, s.csf_curves, s.version->lum_adapt_reference,
-                                       s.version->csf_extrapolate, s.masking.mask_p,
+                                       band_count, s.csf_curves, s.version.lum_adapt_reference,
+                                       s.version.csf_extrapolate, s.masking.mask_p,
                                        s.masking.mask_q, s.masking.xcm_pow, s.masking.d_max_pow,
-                                       s.version->ch_trans_w, s.baseband_weight, s.version->jod_a,
-                                       s.version->jod_exp, type, kRawScale, q, band_q, heatmap);
+                                       s.masking.mask_c_pow, s.version.ch_trans_w,
+                                       s.version.ch_chrom_w, s.version.beta, s.version.beta_sch,
+                                       s.version.beta_tch, s.baseband_weight, s.version.jod_a,
+                                       s.version.jod_exp, type, kRawScale, q, band_q, heatmap);
 #else
         err = -1;  // not reached: cvvdp_session_open refuses heatmaps then
 #endif
@@ -1053,7 +1050,7 @@ cvvdp_status score_image(cvvdp_session &s) {
     s.image = true;
     s.channels = 3;
 
-    const cvvdp::VersionParams &version = *s.version;
+    const cvvdp::VersionParams &version = s.version;
     const int band_count = static_cast<int>(s.bands.size());
     Halide::Runtime::Buffer<float, 0> q = Halide::Runtime::Buffer<float, 0>::make_scalar();
     Halide::Runtime::Buffer<float, 2> band_q(3, cvvdp::kMaxBands);
@@ -1061,7 +1058,9 @@ cvvdp_status score_image(cvvdp_session &s) {
     if (s.heatmap == CVVDP_HEATMAP_NONE) {
         err = cvvdp_image_cpu(test_dkl, ref_dkl, band_count, s.csf_curves, version.lum_adapt_reference,
                           version.csf_extrapolate, s.masking.mask_p, s.masking.mask_q,
-                          s.masking.xcm_pow, s.masking.d_max_pow, s.baseband_weight, q, band_q);
+                          s.masking.xcm_pow, s.masking.d_max_pow, s.masking.mask_c_pow,
+                          version.ch_chrom_w, version.beta, version.beta_sch, version.beta_tch,
+                          s.baseband_weight, q, band_q);
     } else {
 #ifdef CVVDP_HEATMAP
         Halide::Runtime::Buffer<uint8_t, 3> heatmap =
@@ -1069,7 +1068,9 @@ cvvdp_status score_image(cvvdp_session &s) {
         err = cvvdp_image_heatmap_cpu(test_dkl, ref_dkl, band_count, s.csf_curves,
                                   version.lum_adapt_reference, version.csf_extrapolate,
                                   s.masking.mask_p, s.masking.mask_q, s.masking.xcm_pow,
-                                  s.masking.d_max_pow, s.baseband_weight, version.image_int,
+                                  s.masking.d_max_pow, s.masking.mask_c_pow, version.ch_chrom_w,
+                                  version.beta, version.beta_sch, version.beta_tch,
+                                  s.baseband_weight, version.image_int,
                                   version.jod_a, version.jod_exp, static_cast<int>(s.heatmap) - 1,
                                   kRawScale, q, band_q, heatmap);
         if (err == 0) {
@@ -1138,7 +1139,7 @@ std::string session_info(const cvvdp_session &s) {
     std::string info;
     std::snprintf(line, sizeof(line),
                   "ColorVideoVDP v%s, %.4g [pix/deg], Lpeak=%.5g, Lblack=%.4g [cd/m^2], (%s)\n",
-                  s.version->version, s.display.ppd, s.display.y_peak,
+                  s.version.version.c_str(), s.display.ppd, s.display.y_peak,
                   s.display.y_black + s.display.y_refl, s.display_name.c_str());
     info += line;
     if (s.test_resize != static_cast<int>(cvvdp::ResizeMode::None) ||
@@ -1178,14 +1179,7 @@ cvvdp_status cvvdp_last_status(void) {
 }
 
 const char *cvvdp_versions(void) {
-    static const std::string names = [] {
-        std::string text;
-        for (const Release &release : kReleases) {
-            text += (text.empty() ? "" : " ") + std::string(release.name);
-        }
-        return text;
-    }();
-    return names.c_str();
+    return cvvdp::kVersionNames;
 }
 
 const char *cvvdp_displays(const char *const *config_paths) {
@@ -1246,8 +1240,9 @@ void cvvdp_config_init(cvvdp_config *config) {
         return;
     }
     config->device = "auto";
-    config->version = kReleases[0].name;
+    config->version = kDefaultVersion;
     config->display = nullptr;
+    config->config_paths = nullptr;
     config->temporal_padding = CVVDP_PADDING_DEFAULT;
     config->full_screen_resize = CVVDP_RESIZE_NONE;
     config->heatmap = CVVDP_HEATMAP_NONE;
@@ -1316,17 +1311,23 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
     }
 
     // The config.
-    const cvvdp::VersionParams *version =
-        find_release(c.version != nullptr ? c.version : kReleases[0].name);
-    if (version == nullptr) {
-        fail(CVVDP_ERROR_ARGUMENT, "unknown version '%s' (%s)", c.version, cvvdp_versions());
-        return nullptr;
+    // The version's parameters, from its file (as pycvvdp, found through
+    // config_paths).
+    cvvdp::VersionParams version;
+    {
+        std::string error;
+        if (!cvvdp::load_parameters(c.version != nullptr ? c.version : kDefaultVersion,
+                                    c.config_paths, version, error)) {
+            fail(CVVDP_ERROR_ARGUMENT, "%s", error.c_str());
+            return nullptr;
+        }
     }
-    // NULL: the library's standard_4k.
+    // NULL: standard_4k, from the display files (also found through
+    // config_paths).
     cvvdp_display_model default_display{};
     if (c.display == nullptr) {
         std::string error;
-        if (!cvvdp::load_display("standard_4k", nullptr, default_display, error)) {
+        if (!cvvdp::load_display("standard_4k", c.config_paths, default_display, error)) {
             fail(CVVDP_ERROR_ARGUMENT, "the default display: %s", error.c_str());
             return nullptr;
         }
@@ -1366,7 +1367,7 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
     s->version = version;
     s->display_name = display.name != nullptr ? display.name : "custom";
     s->display = cvvdp::display_params(display);
-    s->padding = c.temporal_padding == CVVDP_PADDING_DEFAULT ? version->temporal_padding
+    s->padding = c.temporal_padding == CVVDP_PADDING_DEFAULT ? version.temporal_padding
                  : c.temporal_padding == CVVDP_PADDING_SYMMETRIC
                      ? cvvdp::TemporalPadding::Symmetric
                      : cvvdp::TemporalPadding::Replicate;
@@ -1395,18 +1396,18 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
 
     // Stage 5: the spatial bands, and the model's inputs from them.
     s->bands = cvvdp::band_frequencies(s->width, s->height, s->display.ppd,
-                                       version->bands_below_min_freq, version->old_band_peaks);
+                                       version.bands_below_min_freq, version.old_band_peaks);
     if (s->bands.empty()) {
         fail(CVVDP_ERROR_ARGUMENT, "%dx%d is too small to compare", s->width, s->height);
         destroy_session(s);
         return nullptr;
     }
     s->rgb2dkl = cvvdp::rgb2dkl_buffer(s->display);
-    s->csf_curves = cvvdp::csf_curves(s->bands, version->sensitivity_correction);
-    s->masking = cvvdp::masking_params(*version);
+    s->csf_curves = cvvdp::csf_curves(s->bands, version.sensitivity_correction);
+    s->masking = cvvdp::masking_params(version);
     s->baseband_weight = Halide::Runtime::Buffer<float, 1>(4);
     for (int i = 0; i < 4; i++) {
-        s->baseband_weight(i) = version->baseband_weight[i];
+        s->baseband_weight(i) = version.baseband_weight[i];
     }
 
     // A video (fps > 0): the frame pipeline for the device, the temporal
@@ -1415,7 +1416,7 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
     // GPU, so the frames never travel between CPU and GPU memory.
     if (s->fps > 0.0) {
         s->fl = cvvdp::temporal_filter_length(s->fps);
-        s->temporal_filters = cvvdp::temporal_filters(s->fps);
+        s->temporal_filters = cvvdp::temporal_filters(s->fps, version.sigma_tf, version.beta_tf);
         s->frame_pipeline = cvvdp_frame_cpu;
 #ifdef CVVDP_HEATMAP
         s->frame_heatmap_pipeline = cvvdp_frame_heatmap_cpu;
@@ -1529,8 +1530,8 @@ double cvvdp_session_finish(cvvdp_session *session) {
         return nan;
     }
     s.finished = true;
-    s.jod = s.image ? image_jod(s.q_per_frame.front(), *s.version)
-                    : video_jod(s.q_per_frame, *s.version);
+    s.jod = s.image ? image_jod(s.q_per_frame.front(), s.version)
+                    : video_jod(s.q_per_frame, s.version);
     if (s.image) {
         s.info += "One frame: scored as an image, as the official does (on the CPU)\n";
     }
@@ -1617,11 +1618,11 @@ cvvdp_status cvvdp_session_distogram(cvvdp_session *session, cvvdp_distogram *di
     distogram->band_frequencies = s.bands.data();
     distogram->q = s.band_q.data();
     for (int i = 0; i < 4; i++) {
-        distogram->baseband_weight[i] = s.version->baseband_weight[i];
+        distogram->baseband_weight[i] = s.version.baseband_weight[i];
     }
-    distogram->ch_chrom_w = cvvdp::kChChromW;
-    distogram->ch_trans_w = s.version->ch_trans_w;
-    distogram->jod_a = s.version->jod_a;
-    distogram->jod_exp = s.version->jod_exp;
+    distogram->ch_chrom_w = s.version.ch_chrom_w;
+    distogram->ch_trans_w = s.version.ch_trans_w;
+    distogram->jod_a = s.version.jod_a;
+    distogram->jod_exp = s.version.jod_exp;
     return CVVDP_OK;
 }

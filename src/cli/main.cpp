@@ -100,13 +100,14 @@ struct Options {
     // The pair being compared (set for each pair before running it).
     std::string test_path;
     std::string ref_path;
-    // --metric: the official release (cvvdp_versions()); empty: the
-    // library's default.
+    // --metric: the version (cvvdp_versions()); empty: the library's
+    // default.
     std::string metric;
     std::string display = "standard_4k";
     bool list_displays = false;  // -d ?
-    // --config-paths: folders whose display_models.json and color_spaces.json
-    // are read before the library's own (as the official's --config-paths).
+    // --config-paths: files and folders where display_models.json,
+    // color_spaces.json and cvvdp_parameters.json are looked for before the
+    // library's own (as pycvvdp's --config-paths; see cvvdp.h).
     std::vector<std::string> config_paths;
     // --heatmap: written as <output_dir>/<test file name>_heatmap.png (images)
     // or .mp4 (videos).
@@ -161,16 +162,18 @@ void print_usage() {
                  "                   for one test. A name with a * is a wildcard pattern\n"
                  "                   (* ? [...], e.g. \"videos/*.mp4\"): its files, in A-Z\n"
                  "                   order\n"
-                 "  --metric M       the official ColorVideoVDP release to compute: %s\n"
-                 "                   (default %s; release 0.5.7 is model version 0.5.6)\n",
+                 "  --metric M       the ColorVideoVDP version to compute: %s\n"
+                 "                   (default %s)\n",
                  cvvdp_versions(), defaults.version);
     std::fprintf(stderr,
                  "  -d, --display NAME  display model from display_models.json (next to\n"
                  "                   the library, or in --config-paths) (default\n"
                  "                   standard_4k); '?' lists them\n"
-                 "  --config-paths DIR...  folders with their own display_models.json\n"
-                 "                   and/or color_spaces.json, read before the library's\n"
-                 "                   (adding displays, or replacing ones of the same name)\n"
+                 "  --config-paths PATH...  files and folders with their own\n"
+                 "                   display_models.json, color_spaces.json and/or\n"
+                 "                   cvvdp_parameters.json (0.6.0's parameters), read\n"
+                 "                   before the library's (as pycvvdp's; also the\n"
+                 "                   CVVDP_PATH environment variable)\n"
                  "  --pix-per-deg PPD  use this many pixels per degree instead of the\n"
                  "                   display's\n"
                  "  --heatmap TYPE   also save a per-pixel difference heatmap: none, raw,\n"
@@ -311,7 +314,7 @@ std::optional<FrameRange> parse_frame_range(const std::string &text) {
 }
 
 // --config-paths as the library takes them: a NULL-terminated list of the
-// folders (pointing into `options`, so valid while it is).
+// files and folders (pointing into `options`, so valid while it is).
 std::vector<const char *> config_path_list(const Options &options) {
     std::vector<const char *> list;
     for (const std::string &path : options.config_paths) {
@@ -554,11 +557,14 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
     return options;
 }
 
-// The library's config for the options. `display` is filled in too (the
-// config points to it, so it must live until the session is opened).
-cvvdp_config make_config(const Options &options, cvvdp_display_model &display) {
+// The library's config for the options. `display` and `paths` (the
+// --config-paths list) are filled in too: the config points to them, so they
+// must live until the session is opened.
+cvvdp_config make_config(const Options &options, cvvdp_display_model &display,
+                         std::vector<const char *> &paths) {
+    paths = config_path_list(options);
     cvvdp_display_model_init(&display, options.display.c_str(),
-                             config_path_list(options).data());  // checked by parse_args
+                             paths.data());  // checked by parse_args
     if (options.pix_per_deg > 0.0) {
         display.pixels_per_degree = options.pix_per_deg;
     }
@@ -569,6 +575,7 @@ cvvdp_config make_config(const Options &options, cvvdp_display_model &display) {
         config.version = options.metric.c_str();
     }
     config.display = &display;
+    config.config_paths = paths.data();
     config.temporal_padding = options.temp_padding;
     config.full_screen_resize = options.resize;
     config.heatmap = options.heatmap;
@@ -856,7 +863,7 @@ std::string json_string(const std::string &text) {
 }
 
 // --distogram: the data the official draws its distogram from, as JSON:
-//   version (the release, as --metric), test, reference, fps (0 for images),
+//   version (as --metric), test, reference, fps (0 for images),
 //   band_frequencies: each band's peak frequency in cycles/degree, the
 //     baseband last,
 //   channels: the channel names (A-sust, RG, YV, A-trans; images have 3),
@@ -1000,7 +1007,8 @@ std::optional<double> score(const Options &options, const cvvdp_format &test_for
                             const cvvdp_format &ref_format,
                             const std::function<PairStatus(FramePair &)> &next) {
     cvvdp_display_model display;
-    const cvvdp_config config = make_config(options, display);
+    std::vector<const char *> paths;
+    const cvvdp_config config = make_config(options, display, paths);
     SetupTiming setup;
     Clock::time_point start = Clock::now();
     const std::unique_ptr<cvvdp_session, SessionCloser> session(

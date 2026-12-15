@@ -17,6 +17,7 @@ struct MaskingParams {
     // channel c (the official reshapes xcm_weights to 4x4, rows k).
     Halide::Runtime::Buffer<float, 2> xcm_pow;
     float d_max_pow;                             // 10^d_max, the soft clamp's limit
+    float mask_c_pow;                            // 10^mask_c, the masker's scale
 };
 
 MaskingParams masking_params(const VersionParams &version);

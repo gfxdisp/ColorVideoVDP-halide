@@ -3,10 +3,10 @@
 //
 // A display is the C API's cvvdp_display_model (include/cvvdp.h). The named
 // displays are read at run time from display_models.json and
-// color_spaces.json (the official ColorVideoVDP's files, in its format): in
-// each folder of the caller's config_paths, then in the library's own folder
-// (where the build copies data/display_models.json and
-// data/color_spaces.json).
+// color_spaces.json (pycvvdp's files, in its format), found as pycvvdp finds
+// them (config_files.h): the caller's config_paths, CVVDP_PATH, then the
+// library's own folder (where the build copies data/display_models.json and
+// data/color_spaces.json). Unlike pycvvdp, every file found is used.
 
 #pragma once
 
@@ -33,25 +33,23 @@ struct DisplayParams {
     float y_black;     // y_peak / contrast
     float y_refl;      // E_ambient / pi * k_refl
     float gamma;       // Eotf::Gamma: the exponent; Eotf::Hlg: the system gamma
+    float exposure;    // the linear colour's multiplier (1: none)
     float rgb2dkl[3][3];  // LMS2006 -> DKL(d65)  *  XYZ -> LMS2006  *  RGB -> XYZ
 };
 
-// The folders the display files are looked for in, in order: each of
-// config_paths (a NULL-terminated list of folders, or NULL), then the
-// library's own folder.
-std::vector<std::filesystem::path> display_folders(const char *const *config_paths);
-
-// Reads display `name` from the display files (see display_folders): the
-// first display_models.json that has it, with its colour space from the
+// Reads display `name` from the display files (config_paths: a
+// NULL-terminated list of files and folders, or NULL; see config_files.h):
+// the first display_models.json that has it, with its colour space from the
 // first color_spaces.json that has that. Returns false, with the reason in
-// `error`, if no file has it, a file can't be read, or the display uses
-// something not supported. out.name stays valid for the whole program.
+// `error`, if no file has it, a file can't be read, a config_paths entry
+// doesn't exist, or the display uses something not supported. out.name
+// stays valid for the whole program.
 bool load_display(const std::string &name, const char *const *config_paths,
                   cvvdp_display_model &out, std::string &error);
 
 // The names of every display in the display files, each once, in the order
-// found (the first folder's first). Returns false, with the reason in
-// `error`, if a file can't be read.
+// found (the first file's first). Returns false, with the reason in `error`,
+// if a file can't be read or a config_paths entry doesn't exist.
 bool display_names(const char *const *config_paths, std::vector<std::string> &names,
                    std::string &error);
 

@@ -10,7 +10,7 @@ with the official temp_padding set to match the version (0.5.6: replicate,
 0.6.0: symmetric), and compares every frame and channel.
 
 Usage:
-    python tests/compare_temporal.py build/Release/dump_temporal.exe
+    python tests/compare_temporal.py build-win/Release/dump_temporal.exe
 """
 
 import argparse
@@ -87,7 +87,7 @@ def official_temporal(test_path, ref_path, version, frame_count):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("exe", type=Path, help="path to the dump_temporal executable")
-    parser.add_argument("--work-dir", type=Path, default=REPO / "build" / "temporal_cases")
+    parser.add_argument("--work-dir", type=Path, default=REPO / "test_data" / "temporal_cases")
     parser.add_argument("--tolerance", type=float, default=1e-5,
                         help="largest allowed error, relative to each channel's largest "
                              "value (default: 1e-5)")

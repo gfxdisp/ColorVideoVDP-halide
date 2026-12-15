@@ -267,6 +267,7 @@ struct DisplayExprs {
     Expr y_black;  // cd/m^2
     Expr y_refl;   // cd/m^2
     Expr gamma;    // Gamma: exponent; HLG: system gamma
+    Expr exposure; // the linear colour's multiplier (1: none)
 };
 
 Expr is_eotf(const Expr &eotf, cvvdp::Eotf which) {
@@ -359,13 +360,15 @@ void schedule_resize_gpu(const VideoRgb &rgb, const Expr &resize_mode) {
     specialize_resize(resized, resize_mode);
 }
 
-// From pycvvdp/display_model.py (vvdp_display_photo_eotf.forward):
-//   sRGB:   L = (Y_peak - Y_black) * srgb2lin(V) + Y_black + Y_refl
-//   PQ:     L = clamp(pq2lin(V), 0.005, Y_peak) + Y_black + Y_refl
-//   HLG:    L = (Y_peak - Y_black) * hlg2lin(V, gamma) + Y_black + Y_refl
-//   linear: L = clamp(V, max(0.005, Y_black), Y_peak) + Y_refl
-//   gamma:  L = (Y_peak - Y_black) * clamp(V^gamma, 0, 1) + Y_black + Y_refl
-// V is clamped to 0..1 first, except for linear.
+// From pycvvdp/display_model.py (vvdp_display_photo_eotf.forward), e the
+// exposure:
+//   sRGB:   L = (Y_peak - Y_black) * clamp(srgb2lin(V) * e, 0, 1) + Y_black + Y_refl
+//   PQ:     L = clamp(pq2lin(V) * e, 0.005, Y_peak) + Y_black + Y_refl
+//   HLG:    L = (Y_peak - Y_black) * clamp(hlg2lin(V, gamma) * e, 0, 1) + Y_black + Y_refl
+//   linear: L = clamp(V * e, max(0.005, Y_black), Y_peak) + Y_refl
+//   gamma:  L = (Y_peak - Y_black) * clamp(V^gamma * e, 0, 1) + Y_black + Y_refl
+// (pycvvdp leaves out the sRGB and HLG clamps when e is 1, where they change
+// nothing.) V is clamped to 0..1 first, except for linear.
 Func display_model(const Func &rgb, const DisplayExprs &dm, const std::string &name) {
     Var x("x"), y("y"), c("c");
     Expr v_raw = rgb(x, y, c);
@@ -396,13 +399,14 @@ Func display_model(const Func &rgb, const DisplayExprs &dm, const std::string &n
 
     Expr range = dm.y_peak - dm.y_black;
     Expr offset = dm.y_black + dm.y_refl;
+    Expr e = dm.exposure;
     Expr light = select(
-        is_eotf(dm.eotf, cvvdp::Eotf::Srgb), range * srgb + offset,
-        is_eotf(dm.eotf, cvvdp::Eotf::Pq), clamp(pq, 0.005f, dm.y_peak) + offset,
-        is_eotf(dm.eotf, cvvdp::Eotf::Hlg), range * hlg + offset,
+        is_eotf(dm.eotf, cvvdp::Eotf::Srgb), range * clamp(srgb * e, 0.0f, 1.0f) + offset,
+        is_eotf(dm.eotf, cvvdp::Eotf::Pq), clamp(pq * e, 0.005f, dm.y_peak) + offset,
+        is_eotf(dm.eotf, cvvdp::Eotf::Hlg), range * clamp(hlg * e, 0.0f, 1.0f) + offset,
         is_eotf(dm.eotf, cvvdp::Eotf::Linear),
-        clamp(v_raw, max(0.005f, dm.y_black), dm.y_peak) + dm.y_refl,
-        /* Gamma */ range * clamp(pow(v, dm.gamma), 0.0f, 1.0f) + offset);
+        clamp(v_raw * e, max(0.005f, dm.y_black), dm.y_peak) + dm.y_refl,
+        /* Gamma */ range * clamp(pow(v, dm.gamma) * e, 0.0f, 1.0f) + offset);
 
     Func linear(name + "_linear");
     linear(x, y, c) = light;
@@ -494,6 +498,7 @@ public:
     Halide::GeneratorInput<float> y_black{"y_black"};
     Halide::GeneratorInput<float> y_refl{"y_refl"};
     Halide::GeneratorInput<float> gamma{"gamma"};
+    Halide::GeneratorInput<float> exposure{"exposure"};
     Halide::GeneratorInput<Buffer<float, 2>> rgb2dkl{"rgb2dkl"};
 
     // A, RG, YV, (x, y, channel) with 3 channels: a ring slot
@@ -504,7 +509,7 @@ public:
     Halide::GeneratorOutput<Buffer<void, 3>> dkl{"dkl"};
 
     void generate() {
-        const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma};
+        const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma, exposure};
         Func unclamped = yuv_to_rgb(y_plane, u_plane, v_plane, bit_depth, chroma_subsampling_x,
                                     chroma_subsampling_y, bt2020, "frame", false);
         frame_rgb = resized_rgb(unclamped, y_plane.dim(0).extent(), y_plane.dim(1).extent(),
@@ -551,6 +556,7 @@ public:
     Halide::GeneratorInput<float> y_black{"y_black"};
     Halide::GeneratorInput<float> y_refl{"y_refl"};
     Halide::GeneratorInput<float> gamma{"gamma"};
+    Halide::GeneratorInput<float> exposure{"exposure"};
     Halide::GeneratorInput<Buffer<float, 2>> rgb2dkl{"rgb2dkl"};
 
     // As cvvdp_colour_yuv: a ring slot, or an image buffer; float32 or
@@ -558,7 +564,7 @@ public:
     Halide::GeneratorOutput<Buffer<void, 3>> dkl{"dkl"};
 
     void generate() {
-        const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma};
+        const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma, exposure};
         // Integers are scaled to 0..1 and clamped; floats are used as they are.
         const bool is_float =
             std::is_same<T, float>::value || std::is_same<T, Halide::float16_t>::value;

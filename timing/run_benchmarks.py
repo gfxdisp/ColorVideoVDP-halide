@@ -12,7 +12,7 @@ then --runs timed runs, which are averaged:
     warm), each with --verbose; the time is its "metric only" line (every
     frame's cvvdp_push_frame call into the library, and the finish).
 Both compare the same version (--version; the PyTorch one is the official
-code in build/official/, as the tests use) on the same display.
+code in test_data/official/, as the tests use) on the same display.
 
 Writes <output dir>/results.json (every run's time), results.csv (the
 averages) and timing.svg and timing.png (the plot), and opens the .svg
@@ -42,9 +42,9 @@ from plot_timing import RESOLUTIONS, plot_results  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 VIDEOS = REPO / "videos"
-OFFICIAL_DIR = REPO / "build" / "official"
-# Our version -> the official one it's compared with (as compare_jod.py).
-OFFICIAL = {"0.5.6": "0.5.7", "0.6.0": "0.6.0"}
+OFFICIAL_DIR = REPO / "test_data" / "official"
+# Our version -> the official pycvvdp's folder in test_data/official/ (as compare_jod.py).
+OFFICIAL = {"0.5.8": "dev_0_6_0", "0.6.0": "dev_0_6_0"}
 
 
 def video_pair(resolution):
@@ -77,8 +77,7 @@ def time_halide(args, resolution):
     test, ref = video_pair(resolution)
     # Forward slashes: in -i, a backslash is an escape character (as in the
     # official's shlex).
-    # --metric takes the official release (model 0.5.6 is release 0.5.7).
-    words = ["-t", test.as_posix(), "-r", ref.as_posix(), "--metric", OFFICIAL[args.version],
+    words = ["-t", test.as_posix(), "-r", ref.as_posix(), "--metric", args.version,
              "--display", args.display, "--device", args.device, "--verbose"]
     line = " ".join(f'"{w}"' for w in words)
     result = subprocess.run([str(args.exe), "-i"], input="\n".join([line] * (args.runs + 1)) + "\n",
@@ -116,20 +115,20 @@ def gpu_name():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("exe", type=Path, nargs="?", default=REPO / "build" / "Release" / "cvvdp-halide.exe",
-                        help="cvvdp-halide (default build/Release/cvvdp-halide.exe)")
+    parser.add_argument("exe", type=Path, nargs="?", default=REPO / "build-win" / "Release" / "cvvdp-halide.exe",
+                        help="cvvdp-halide (default build-win/Release/cvvdp-halide.exe)")
     parser.add_argument("--runs", type=int, default=5, help="timed runs per resolution (default 5)")
     parser.add_argument("--no-2160p", action="store_true", help="leave out 2160p (4K)")
     parser.add_argument("--only", choices=["pytorch", "halide"], help="benchmark only one program")
     parser.add_argument("--version", default="0.6.0", choices=sorted(OFFICIAL),
-                        help="model version (default 0.6.0; the PyTorch side uses the official "
-                             "0.6.0 or 0.5.7 from build/official/)")
+                        help="model version (default 0.6.0; the PyTorch side uses pycvvdp's "
+                             "dev_0_6_0 from test_data/official/)")
     parser.add_argument("--device", default="cuda", choices=["cuda", "metal", "cpu"],
                         help="where both programs run (default cuda; metal: the Mac's GPU, "
                              "with the official code on PyTorch's mps)")
     parser.add_argument("--display", default="standard_4k", help="display model (default standard_4k)")
     parser.add_argument("-o", "--output-dir", type=Path, default=None,
-                        help="where to save the results (default build/benchmarks/<date-time>)")
+                        help="where to save the results (default test_data/benchmarks/<date-time>)")
     parser.add_argument("--title", default=None, help="the plot's title (default: the GPU's name)")
     parser.add_argument("--no-show", action="store_true",
                         help="don't open the plot when done (it's saved either way)")
@@ -143,7 +142,7 @@ def main():
                 sys.exit(f"missing {path}")
     if "halide" in programs and not args.exe.exists():
         sys.exit(f"missing {args.exe} (build it first)")
-    output_dir = args.output_dir or REPO / "build" / "benchmarks" / datetime.datetime.now().strftime(
+    output_dir = args.output_dir or REPO / "test_data" / "benchmarks" / datetime.datetime.now().strftime(
         "%Y-%m-%d_%H-%M")
     output_dir.mkdir(parents=True, exist_ok=True)
 

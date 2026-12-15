@@ -466,7 +466,7 @@ struct MaskingLevel {
 // and S_test, S_ref the stage 6 sensitivities:
 //   T' = T * S_test * g_c,  R' = R * S_ref * g_c      g = [1, 1.45, 1, 1]
 //   m  = min(|T'|, |R'|)                              the mutual masker
-//   m  = blur(m) * 10^mask_c                          phase uncertainty: a
+//   m  = blur(m) * mask_c_pow (10^mask_c)             phase uncertainty: a
 //        13-tap Gaussian, sigma pu_dilate, edges mirrored without repeating
 //        the edge pixel (torch "reflect"); not blurred if the level is 6
 //        pixels or smaller either way
@@ -483,11 +483,11 @@ std::vector<MaskingLevel> masked_differences(const SpatialPyramid &test_pyr,
                                              const Sensitivities &s, const Expr &band_count,
                                              const Expr &lum_adapt_reference, const Expr &mask_p,
                                              const MaskQ &mask_q, const XcmPow &xcm_pow,
-                                             const Expr &d_max_pow, int channels) {
+                                             const Expr &d_max_pow, const Expr &mask_c_pow,
+                                             int channels) {
     Var x("x"), y("y"), c("c");
     const std::vector<float> kernel = phase_uncertainty_kernel();
     const int radius = static_cast<int>(kernel.size()) / 2;
-    const float mask_c_pow = std::pow(10.0f, cvvdp::kMaskC);
     const float epsilon = 0.00001f;  // safe_pow's
 
     std::vector<MaskingLevel> levels;
@@ -561,9 +561,9 @@ std::vector<MaskingLevel> masked_differences(const SpatialPyramid &test_pyr,
 // The official safe_pow: x^p with a small offset so it has a derivative at 0,
 //   safe_pow(x, p) = (x + 1e-5)^p - 1e-5^p.
 // All the official pooling (lp_norm) goes through it.
-Expr safe_pow(const Expr &x, float p) {
-    const float epsilon = 0.00001f;
-    return pow(x + epsilon, p) - std::pow(epsilon, p);
+Expr safe_pow(const Expr &x, const Expr &p) {
+    const Expr epsilon = Expr(0.00001f);
+    return pow(x + epsilon, p) - pow(epsilon, p);
 }
 
 // Stage 8's sums, kept with their reduction domains for the schedule.
@@ -582,17 +582,19 @@ struct PoolingFuncs {
 // the frame pooling and JOD mapping, which main does). With
 // lp_norm(x, p) = safe_pow(sum of safe_pow(x, p) [/ N], 1/p):
 //   Stage 8, per band b and channel c, averaged over the level's pixels:
-//     Q[b][c] = lp_norm over pixels of D, beta (2), normalised
+//     Q[b][c] = lp_norm over pixels of D, beta, normalised
 //   Stage 9, over bands, then channels (summed, not averaged):
-//     Q_sc[c] = lp_norm over b of Q[b][c] * w_c * bw[b][c], beta_sch (4)
+//     Q_sc[c] = lp_norm over b of Q[b][c] * w_c * bw[b][c], beta_sch
 //       w = [1, ch_chrom_w, ch_chrom_w, ch_trans_w]
 //       bw = baseband_weight[c] for the baseband, 1 for the other bands
-//     Q = lp_norm over c of Q_sc[c], beta_tch (4)
+//     Q = lp_norm over c of Q_sc[c], beta_tch
 // Only the band_count bands in use are pooled.
 template<typename BasebandWeight>
 PoolingFuncs pool_frame(const std::vector<MaskingLevel> &differences, const SpatialPyramid &pyr,
-                        const Expr &band_count, const Expr &ch_trans_w,
-                        const BasebandWeight &baseband_weight, int channels) {
+                        const Expr &band_count, const Expr &ch_chrom_w,
+                        const Expr &ch_trans_w, const Expr &beta, const Expr &beta_sch,
+                        const Expr &beta_tch, const BasebandWeight &baseband_weight,
+                        int channels) {
     Var c("c"), band("band");
     PoolingFuncs pooling;
     std::vector<Expr> band_terms(channels, Expr(0.0f));
@@ -604,33 +606,31 @@ PoolingFuncs pool_frame(const std::vector<MaskingLevel> &differences, const Spat
         RDom r(0, pyr.width[b], 0, pyr.height[b], name + "_pixels");
         Func sum(name + "_band_sum");
         sum(c) = 0.0f;
-        sum(c) += safe_pow(differences[b].difference(r.x, r.y, c), cvvdp::kBeta);
+        sum(c) += safe_pow(differences[b].difference(r.x, r.y, c), beta);
         pooling.band_sum.push_back(sum);
         pooling.pixels.push_back(r);
         Expr level_pixels = cast<float>(pyr.width[b] * pyr.height[b]);
         level_q.push_back(select(b < band_count,
-                                 safe_pow(sum(c) / level_pixels, 1.0f / cvvdp::kBeta), 0.0f));
+                                 safe_pow(sum(c) / level_pixels, 1.0f / beta), 0.0f));
 
         // Stage 9's sum over bands, one term per band in use.
         for (int ch = 0; ch < channels; ch++) {
             Expr pixel_count = cast<float>(pyr.width[b] * pyr.height[b]);
-            Expr band_q = safe_pow(sum(ch) / pixel_count, 1.0f / cvvdp::kBeta);
-            Expr channel_weight = (ch == 0) ? Expr(1.0f)
-                                  : (ch < 3) ? Expr(cvvdp::kChChromW)
-                                             : ch_trans_w;
+            Expr band_q = safe_pow(sum(ch) / pixel_count, 1.0f / beta);
+            Expr channel_weight = (ch == 0) ? Expr(1.0f) : (ch < 3) ? ch_chrom_w : ch_trans_w;
             Expr band_weight = select(b == band_count - 1, baseband_weight(ch), 1.0f);
             band_terms[ch] += select(b < band_count,
-                                     safe_pow(band_q * channel_weight * band_weight, cvvdp::kBetaSch),
+                                     safe_pow(band_q * channel_weight * band_weight, beta_sch),
                                      0.0f);
         }
     }
     Expr channel_sum = 0.0f;
     for (int ch = 0; ch < channels; ch++) {
-        Expr q_channel = safe_pow(band_terms[ch], 1.0f / cvvdp::kBetaSch);
-        channel_sum += safe_pow(q_channel, cvvdp::kBetaTch);
+        Expr q_channel = safe_pow(band_terms[ch], 1.0f / beta_sch);
+        channel_sum += safe_pow(q_channel, beta_tch);
     }
     pooling.q = Func("frame_q");
-    pooling.q() = safe_pow(channel_sum, 1.0f / cvvdp::kBetaTch);
+    pooling.q() = safe_pow(channel_sum, 1.0f / beta_tch);
     pooling.band_q = Func("band_q");
     pooling.band_q(c, band) = mux(band, level_q);
     return pooling;
@@ -787,8 +787,8 @@ struct HeatmapMap {
     Func loss;                          // step 3, (x, y)
 };
 
-// Steps 1-3. differences, pyr, band_count, ch_trans_w, baseband_weight and
-// channels: as for pool_frame. image_int: version.image_int for images, 1 for
+// Steps 1-3. differences, pyr, band_count, ch_chrom_w, ch_trans_w, beta_tch,
+// baseband_weight and channels: as for pool_frame. image_int: version.image_int for images, 1 for
 // video frames (the official multiplies the weights by it for images only).
 //   1. Per band b and pixel (lp_norm over channels, not normalised):
 //        map_b = safe_pow(sum over c of safe_pow(D[c] * w_c * bw_c, beta_tch),
@@ -802,7 +802,8 @@ struct HeatmapMap {
 //   3. loss = 1 - met2jod(m) / 10, met2jod as in main (linear below Q = 0.1).
 template<typename BasebandWeight>
 HeatmapMap heatmap_map(const std::vector<MaskingLevel> &differences, const SpatialPyramid &pyr,
-                       const Expr &band_count, const Expr &ch_trans_w,
+                       const Expr &band_count, const Expr &ch_chrom_w,
+                       const Expr &ch_trans_w, const Expr &beta_tch,
                        const BasebandWeight &baseband_weight, const Expr &image_int,
                        const Expr &jod_a, const Expr &jod_exp, int channels) {
     Var x("x"), y("y"), c("c");
@@ -813,17 +814,15 @@ HeatmapMap heatmap_map(const std::vector<MaskingLevel> &differences, const Spati
         Expr is_baseband = b == band_count - 1;
         Expr sum = 0.0f;
         for (int ch = 0; ch < channels; ch++) {
-            Expr channel_weight = (ch == 0) ? Expr(1.0f)
-                                  : (ch < 3) ? Expr(cvvdp::kChChromW)
-                                             : ch_trans_w;
+            Expr channel_weight = (ch == 0) ? Expr(1.0f) : (ch < 3) ? ch_chrom_w : ch_trans_w;
             Expr band_weight = select(is_baseband, baseband_weight(ch), 1.0f);
             Expr weighted = differences[b].difference(x, y, ch) * channel_weight * image_int * band_weight;
-            sum += safe_pow(weighted, cvvdp::kBetaTch);
+            sum += safe_pow(weighted, beta_tch);
         }
         // Band 0 and the baseband are stored as they are, the others halved.
         Expr band_mul = (b == 0) ? Expr(1.0f) : select(is_baseband, 1.0f, 2.0f);
         Func band("heatmap_l" + std::to_string(b) + "_band");
-        band(x, y, c) = safe_pow(sum, 1.0f / cvvdp::kBetaTch) / band_mul;
+        band(x, y, c) = safe_pow(sum, 1.0f / beta_tch) / band_mul;
         map.band.push_back(band);
     }
 
@@ -1186,6 +1185,11 @@ void set_model_estimates(G &g, int channels) {
     g.mask_q.set_estimates({{0, 4}});
     g.xcm_pow.set_estimates({{0, 4}, {0, 4}});
     g.d_max_pow.set_estimate(500.0f);
+    g.mask_c_pow.set_estimate(0.16f);
+    g.ch_chrom_w.set_estimate(1.0f);
+    g.beta.set_estimate(2.0f);
+    g.beta_sch.set_estimate(4.0f);
+    g.beta_tch.set_estimate(4.0f);
     g.baseband_weight.set_estimates({{0, 4}});
     g.band_q.set_estimates({{0, channels}, {0, cvvdp::kMaxBands}});
 }
@@ -1217,8 +1221,14 @@ public:
     Input<Buffer<float, 1>> mask_q{"mask_q"};      // (4)
     Input<Buffer<float, 2>> xcm_pow{"xcm_pow"};    // (4, 4): 2^xcm_weights
     Input<float> d_max_pow{"d_max_pow"};           // 10^d_max
-    // Stage 9: the version's transient channel weight and baseband weights (4).
+    Input<float> mask_c_pow{"mask_c_pow"};         // 10^mask_c
+    // Stages 8-9: the version's channel weights, pooling exponents and
+    // baseband weights (4).
     Input<float> ch_trans_w{"ch_trans_w"};
+    Input<float> ch_chrom_w{"ch_chrom_w"};
+    Input<float> beta{"beta"};
+    Input<float> beta_sch{"beta_sch"};
+    Input<float> beta_tch{"beta_tch"};
     Input<Buffer<float, 1>> baseband_weight{"baseband_weight"};
 
     Output<float> q{"q"};  // this frame's quality value
@@ -1267,7 +1277,8 @@ public:
         // Baseband: |T - R| * S (0.5.6) or |T * S_test - R * S_ref| (0.6.0),
         // no masking. See masked_differences().
         differences = masked_differences(test_pyr, ref_pyr, sensitivities, band_count,
-                                         lum_adapt_reference, mask_p, mask_q, xcm_pow, d_max_pow, 4);
+                                         lum_adapt_reference, mask_p, mask_q, xcm_pow, d_max_pow,
+                                         mask_c_pow, 4);
 
         // ---- 8. Spatial pooling per band ----
         // Q_band[channel] = mean over pixels of D^beta, then ^(1/beta).
@@ -1277,7 +1288,8 @@ public:
         // (beta_tch). See pool_frame(). (main then pools Q over frames with
         // beta_t and turns it into a JOD score with jod_a, jod_exp;
         // tests/compare_jod.py checks the per-frame Q and the JOD.)
-        pooling = pool_frame(differences, test_pyr, band_count, ch_trans_w, baseband_weight, 4);
+        pooling = pool_frame(differences, test_pyr, band_count, ch_chrom_w, ch_trans_w, beta,
+                             beta_sch, beta_tch, baseband_weight, 4);
         q() = pooling.q();
         band_q(c, band) = pooling.band_q(c, band);
     }
@@ -1333,7 +1345,12 @@ public:
     Input<Buffer<float, 1>> mask_q{"mask_q"};
     Input<Buffer<float, 2>> xcm_pow{"xcm_pow"};
     Input<float> d_max_pow{"d_max_pow"};
+    Input<float> mask_c_pow{"mask_c_pow"};
     Input<float> ch_trans_w{"ch_trans_w"};
+    Input<float> ch_chrom_w{"ch_chrom_w"};
+    Input<float> beta{"beta"};
+    Input<float> beta_sch{"beta_sch"};
+    Input<float> beta_tch{"beta_tch"};
     Input<Buffer<float, 1>> baseband_weight{"baseband_weight"};
     // The heatmap's, as cvvdp_image_heatmap minus image_int (video doesn't use it).
     Input<float> jod_a{"jod_a"};
@@ -1358,16 +1375,18 @@ public:
         const Sensitivities sensitivities = contrast_sensitivity(
             test_pyr, ref_pyr, csf_curves, lum_adapt_reference, csf_extrapolate);
         differences = masked_differences(test_pyr, ref_pyr, sensitivities, band_count,
-                                         lum_adapt_reference, mask_p, mask_q, xcm_pow, d_max_pow, 4);
-        pooling = pool_frame(differences, test_pyr, band_count, ch_trans_w, baseband_weight, 4);
+                                         lum_adapt_reference, mask_p, mask_q, xcm_pow, d_max_pow,
+                                         mask_c_pow, 4);
+        pooling = pool_frame(differences, test_pyr, band_count, ch_chrom_w, ch_trans_w, beta,
+                             beta_sch, beta_tch, baseband_weight, 4);
         q() = pooling.q();
         band_q(c, band) = pooling.band_q(c, band);
 
         // ---- 10. Heatmap. image_int is only for images (1 here); the
         //          background is the test frame's sustained A channel, the
         //          official's R[:,0]. ----
-        map = heatmap_map(differences, test_pyr, band_count, ch_trans_w, baseband_weight,
-                          Expr(1.0f), jod_a, jod_exp, 4);
+        map = heatmap_map(differences, test_pyr, band_count, ch_chrom_w, ch_trans_w, beta_tch,
+                          baseband_weight, Expr(1.0f), jod_a, jod_exp, 4);
         Func test_luminance("test_luminance");
         test_luminance(x, y) = test_temporal(x, y, 0);
         tone = tone_map(test_luminance, width, height);
@@ -1427,6 +1446,11 @@ public:
     Input<Buffer<float, 1>> mask_q{"mask_q"};      // (4); the first 3 are used
     Input<Buffer<float, 2>> xcm_pow{"xcm_pow"};    // (4, 4); the top-left 3x3
     Input<float> d_max_pow{"d_max_pow"};
+    Input<float> mask_c_pow{"mask_c_pow"};
+    Input<float> ch_chrom_w{"ch_chrom_w"};
+    Input<float> beta{"beta"};
+    Input<float> beta_sch{"beta_sch"};
+    Input<float> beta_tch{"beta_tch"};
     Input<Buffer<float, 1>> baseband_weight{"baseband_weight"};  // (4); first 3
 
     // The image's Q, before image_int (main multiplies by it, then makes the
@@ -1452,10 +1476,10 @@ public:
             test_pyr, ref_pyr, csf_curves, lum_adapt_reference, csf_extrapolate);
         differences = masked_differences(test_pyr, ref_pyr, sensitivities, band_count,
                                          lum_adapt_reference, mask_p, mask_q, xcm_pow, d_max_pow,
-                                         channels);
+                                         mask_c_pow, channels);
         // ch_trans_w is only used for channel 3, which images don't have.
-        pooling = pool_frame(differences, test_pyr, band_count, Expr(0.0f), baseband_weight,
-                             channels);
+        pooling = pool_frame(differences, test_pyr, band_count, ch_chrom_w, Expr(0.0f), beta,
+                             beta_sch, beta_tch, baseband_weight, channels);
         q() = pooling.q();
         band_q(c, band) = pooling.band_q(c, band);
     }
@@ -1502,6 +1526,11 @@ public:
     Input<Buffer<float, 1>> mask_q{"mask_q"};
     Input<Buffer<float, 2>> xcm_pow{"xcm_pow"};
     Input<float> d_max_pow{"d_max_pow"};
+    Input<float> mask_c_pow{"mask_c_pow"};
+    Input<float> ch_chrom_w{"ch_chrom_w"};
+    Input<float> beta{"beta"};
+    Input<float> beta_sch{"beta_sch"};
+    Input<float> beta_tch{"beta_tch"};
     Input<Buffer<float, 1>> baseband_weight{"baseband_weight"};
     // The heatmap's: the version's image_int, jod_a and jod_exp (for the
     // per-pixel JOD loss), the look (a cvvdp::HeatmapType value), and the
@@ -1530,16 +1559,16 @@ public:
             test_pyr, ref_pyr, csf_curves, lum_adapt_reference, csf_extrapolate);
         differences = masked_differences(test_pyr, ref_pyr, sensitivities, band_count,
                                          lum_adapt_reference, mask_p, mask_q, xcm_pow, d_max_pow,
-                                         channels);
-        pooling = pool_frame(differences, test_pyr, band_count, Expr(0.0f), baseband_weight,
-                             channels);
+                                         mask_c_pow, channels);
+        pooling = pool_frame(differences, test_pyr, band_count, ch_chrom_w, Expr(0.0f), beta,
+                             beta_sch, beta_tch, baseband_weight, channels);
         q() = pooling.q();
         band_q(c, band) = pooling.band_q(c, band);
 
         // ---- 10. Heatmap. Images have no temporal stage, so the background
         //          is the test image's plain A channel. ----
-        map = heatmap_map(differences, test_pyr, band_count, Expr(0.0f), baseband_weight, image_int,
-                          jod_a, jod_exp, channels);
+        map = heatmap_map(differences, test_pyr, band_count, ch_chrom_w, Expr(0.0f), beta_tch,
+                          baseband_weight, image_int, jod_a, jod_exp, channels);
         Func test_luminance("test_luminance");
         test_luminance(x, y) = cast<float>(test(x, y, 0));
         tone = tone_map(test_luminance, width, height);

@@ -5,7 +5,7 @@ ColorVideoVDP is a full-reference metric of image and video quality. It predicts
 differences between a test and a reference video are, in JOD units (just-objectionable differences;
 10 means no visible difference). This port is a single command-line program, `cvvdp-halide`, that
 gives the same JOD scores as pycvvdp, the PyTorch version
-([gfxdisp/ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP), model versions 0.5.6 and
+([gfxdisp/ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP), versions 0.5.8 and
 0.6.0). It runs on the CPU or on an NVIDIA GPU.
 
 ## Performance
@@ -109,7 +109,7 @@ cmake --preset windows
 cmake --build --preset release --parallel
 ```
 
-The program is `build\Release\cvvdp-halide.exe`. vcpkg copies the DLLs it needs next to it.
+The program is `build-win\\Release\\cvvdp-halide.exe`. vcpkg copies the DLLs it needs next to it.
 `--parallel` lets MSBuild build several pipelines at once, up to the number of CPU cores (without
 it, it builds them one at a time).
 
@@ -218,6 +218,18 @@ Run it as on Windows, with `/` in paths:
 build-linux/cvvdp-halide -t images/blurry_parrot.png -r images/parrot.jpg
 ```
 
+### 5. Install (optional)
+
+To copy the program, library, header and data files into the usual folders, e.g. under `/usr/local`:
+
+```bash
+sudo cmake --install build-linux --prefix /usr/local
+```
+
+That gives `bin/cvvdp-halide`, `lib/libcvvdp.so`, `include/cvvdp.h` and, in
+`share/cvvdp-halide/`, the parameter and display files (`cvvdp_parameters*.json`,
+`display_models.json`, `color_spaces.json`), which the library finds there by itself.
+
 ### Troubleshooting
 
 - **`No Python venv at …` or `The venv … has no halide package`.** Make the venv and install the
@@ -266,6 +278,9 @@ The program is `build-macos/cvvdp-halide`. The [build options](#build-options) a
 the other systems, e.g. `cmake --preset macos -DCVVDP_HEATMAP=OFF`. Videos run on the GPU
 through Metal by default (`--device metal`); `--device cpu` runs them on the CPU.
 
+To install, as on Linux: `cmake --install build-macos --prefix <folder>` gives `bin/`, `lib/`
+(`libcvvdp.dylib`), `include/` and `share/cvvdp-halide/` (the JSON files).
+
 ## Usage
 
 ```
@@ -285,7 +300,7 @@ and the time taken; e.g. for the example images in `images/`:
 
 ```
 Device: cpu
-ColorVideoVDP v0.5.6, 75.4 [pix/deg], Lpeak=200, Lblack=0.5979 [cd/m^2], (standard_4k)
+ColorVideoVDP v0.5.8, 75.4 [pix/deg], Lpeak=200, Lblack=0.5979 [cd/m^2], (standard_4k)
 JOD: 9.799397
 Time: 22.342 ms
 ```
@@ -334,6 +349,23 @@ Run on the second NVIDIA GPU (`--device ?` lists the devices this machine has):
 cvvdp-halide -t test.mp4 -r ref.mp4 --device cuda:1
 ```
 
+### Parameter files
+
+The model's parameters are pycvvdp's own files, read when the program runs, from next to the
+library (the build copies them from `data/`): `cvvdp_parameters-0_5_8.json` for 0.5.8 and
+`cvvdp_parameters.json` for 0.6.0. As in pycvvdp, 0.6.0's file can be replaced by one found first
+through `--config-paths` (Python: `config_paths`; C: `cvvdp_config.config_paths`) or the
+`CVVDP_PATH` environment variable: a folder holding a `cvvdp_parameters.json`, or the file itself
+(its name must start with `cvvdp_parameters` and end with `.json`). The display files are found
+the same way, but every file found is used: a display comes from the first file that has it, so
+your own `display_models.json` only needs your displays (pycvvdp reads only the first file).
+
+All of a file's values are used, except `pu_dilate`, which sets the size of a blur built into
+the Halide pipelines, and the settings that choose a method (`masking_model`, `local_adapt`,
+`contrast`, `csf`, `xchannel_masking`, `dclamp_type`, `spatial_padding`, `filter_len`), of
+which only the one both versions use is implemented. A file with a different `pu_dilate` or
+method is refused with an error naming the setting.
+
 ### All options
 
 **Inputs**
@@ -347,9 +379,9 @@ cvvdp-halide -t test.mp4 -r ref.mp4 --device cuda:1
 
 | Option | What it does |
 |--------|--------------|
-| `--metric M` | The pycvvdp release to compute: `0.5.7` (default; the release on PyPI, which implements model version 0.5.6) or `0.6.0`. The output's `ColorVideoVDP v…` line shows the model version. |
+| `--metric M` | The ColorVideoVDP version to compute: `0.5.8` (default; the 0.5.7 release's parameters) or `0.6.0`. Its parameters are read when the program runs from pycvvdp's files next to the library, `cvvdp_parameters-0_5_8.json` or `cvvdp_parameters.json` (see [Parameter files](#parameter-files)). |
 | `-d`, `--display NAME` | The display model (default `standard_4k`); `-d ?` lists them. The displays are read when the program runs from `display_models.json` and `color_spaces.json` next to the library (copies of PyCvvdp's, from `data/`), in pycvvdp's format. |
-| `--config-paths DIR...` | Folders with their own `display_models.json` and/or `color_spaces.json` (pycvvdp's format), read before the library's: to add displays, or replace ones of the same name. |
+| `--config-paths PATH...` | Files and folders with their own `display_models.json`, `color_spaces.json` and/or `cvvdp_parameters.json` (pycvvdp's formats), looked for before the library's, as pycvvdp's `--config-paths`: to add displays, replace ones of the same name, or use other 0.6.0 parameters (see [Parameter files](#parameter-files)). |
 | `--pix-per-deg PPD` | Use this many pixels per degree instead of the display's. |
 
 **Where it runs**
@@ -383,7 +415,7 @@ Videos run on the CPU or a GPU, chosen with `--device D`. Images always run on t
 | Option | What it does |
 |--------|--------------|
 | `--fps FPS` | Use this frame rate instead of the videos' own. Image sequences need it. |
-| `--temp-padding P` | How the frames before the first are filled for the temporal filters: `replicate` or `symmetric` (default: the model version's). |
+| `--temp-padding P` | How the frames before the first are filled for the temporal filters: `replicate` or `symmetric` (default: the version's parameter file's: 0.5.8 replicate, 0.6.0 symmetric). |
 | `--temp-resample [MAX]` | Compare videos with different frame rates, at a common rate of at most MAX fps (default 166), by repeating frames. |
 | `-f`, `--full-screen-resize F` | Scale both videos or images to the display's resolution with filter F: `bilinear`, `bicubic`, `nearest` or `area`. The two can then have different sizes. (pycvvdp only supports it for video files.) |
 | `--frames RANGE` | Image sequences only: the frames to compare, as `first:step:last`, `first:last` or `first:`, e.g. `0:2:20` for frames 0, 2, 4 … 20, or `5:` for frame 5 onwards. Each part can be left out (first 0, step 1, last 10000). |
@@ -406,7 +438,7 @@ It loads the library from its own folder, or from the file the `CVVDP_LIBRARY` e
 use a build:
 
 ```bat
-set CVVDP_LIBRARY=build\Release\cvvdp.dll
+set CVVDP_LIBRARY=build-win\\Release\\cvvdp.dll
 set PYTHONPATH=python
 ```
 
@@ -460,12 +492,12 @@ The arrays can be reused as soon as `push()` returns.
 |----------|--------|---------|
 | `fps` | frames per second; `0` for an image | `0` |
 | `display` | a display name (`cv.displays()` lists them), or a `DisplayModel` (see [Display models](#display-models)) | `"standard_4k"` |
-| `version` | the pycvvdp release to compute: `"0.5.7"` (model version 0.5.6) or `"0.6.0"` | `"0.5.7"` |
+| `version` | the ColorVideoVDP version to compute: `"0.5.8"` or `"0.6.0"` | `"0.5.8"` |
 | `device` | `"auto"` (a GPU if there is one, else the CPU), `"cpu"`, `"cuda"`, `"cuda:N"` (NVIDIA GPU number N), `"metal"`, `"vulkan"`; `cv.devices()` lists this machine's. Images always run on the CPU. | `"auto"` |
 | `heatmap` | `None`, `"raw"`, `"threshold"` (0-1 JOD) or `"supra-threshold"` (0-3 JOD) | `None` |
-| `temporal-padding` | how the frames before the first are filled: `None` (the release's), `"replicate"` or `"symmetric"` | `None` |
-| `full-screen-resize` | scale the frames to the display's resolution with this filter: `None`, `"nearest"`, `"bilinear"`, `"bicubic"` or `"area"` | `None` |
-| `config-paths` | folders with their own `display_models.json` / `color_spaces.json`, read before the library's, when `display` is a name | `None` |
+| `temporal_padding` | how the frames before the first are filled: `None` (the version's), `"replicate"` or `"symmetric"` | `None` |
+| `full_screen_resize` | scale the frames to the display's resolution with this filter: `None`, `"nearest"`, `"bilinear"`, `"bicubic"` or `"area"` | `None` |
+| `config_paths` | files and folders where `display_models.json`, `color_spaces.json` (when `display` is a name) and `cvvdp_parameters.json` are looked for before the library's, as the program's `--config-paths` | `None` |
 
 For example, a 60 fps video on an HDR display, with pycvvdp 0.6.0, on the second NVIDIA GPU:
 
@@ -524,10 +556,17 @@ jod, stats = cv.predict(test, ref, test_format, ref_format, display=d)
 cv.displays()      # the display names; cv.versions(), cv.devices()
 ```
 
+A display's colour space comes from `color_spaces.json`: its EOTF, and its primaries as
+`d.rgb2xyz` (linear RGB to XYZ), so any of the file's colour spaces with RGB primaries works
+(sRGB, BT.2020, Display P3, Adobe RGB, ...). `d.colorspace = cv.BT709` or `cv.BT2020` sets those
+primaries. `d.exposure` multiplies the linear colour before the display's limits, as pycvvdp's
+`exposure` (a display in `display_models.json` can set it; default 1). As in pycvvdp, an `EOTF`
+key in a display's entry isn't used: the EOTF comes from its colour space.
+
 Errors from the library raise `cv.CvvdpError`, with the library's message and its `status`
 (e.g. `"ERROR_ARGUMENT"`).
 
-`tests/compare_python.py build/Release/cvvdp.dll` checks the interface against pycvvdp, for
+`tests/compare_python.py build-win/Release/cvvdp.dll` checks the interface against pycvvdp, for
 every sample type and layout, linear HDR (and `.exr` files through the program), videos streamed
 and all at once, and displays from `config_paths`.
 

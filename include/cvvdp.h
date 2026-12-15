@@ -7,8 +7,8 @@
  * cvvdp-halide computes ColorVideoVDP, a full-reference metric of image and
  * video quality: it predicts how visible the differences between a test and
  * a reference are, in JOD units (just-objectionable differences; 10 means no
- * visible difference). It gives the same JODs as the official PyTorch code
- * (https://github.com/gfxdisp/ColorVideoVDP), for its releases 0.5.7 and
+ * visible difference). It gives the same JODs as pycvvdp, the PyTorch code
+ * (https://github.com/gfxdisp/ColorVideoVDP), for its versions 0.5.8 and
  * 0.6.0, on the CPU or a GPU (CUDA, Metal or Vulkan).
  *
  * The library is written in C++ with Halide; this header is plain C, so it
@@ -26,8 +26,8 @@
  *                  "standard_hdr_pq"); any field can then be changed.
  *
  *   cvvdp_config   How to score a comparison: the device to run on (CPU,
- *                  CUDA GPU, Metal or Vulkan), the official release ("0.5.7",
- *                  which is model version 0.5.6, or "0.6.0"), the display
+ *                  CUDA GPU, Metal or Vulkan), the version ("0.5.8" or
+ *                  "0.6.0"), where to look for parameter files, the display
  *                  model, optional overrides, and the extra outputs wanted
  *                  (heatmap, distogram data). cvvdp_config_init() fills in
  *                  every default, so callers set only what they change. One
@@ -123,7 +123,7 @@
  *     cvvdp_config sdr_config;
  *     cvvdp_config_init(&sdr_config);                  // defaults: standard_4k display, ...
  *     sdr_config.device    = "cuda";                   // already set up by session 1
- *     sdr_config.version   = "0.5.7";                  // release 0.5.7 = model version 0.5.6
+ *     sdr_config.version   = "0.5.8";
  *     sdr_config.distogram = 1;
  *
  *     cvvdp_format sdr_format = { .width = 1920, .height = 1080, .fps = 25.0,
@@ -191,13 +191,13 @@ CVVDP_API cvvdp_status cvvdp_last_status(void);
 
 /* ---- Lists (for help text and checking names) ---------------------------------------- */
 
-/* The official releases, space-separated, e.g. "0.5.7 0.6.0". A static
+/* The versions, space-separated: "0.5.8 0.6.0", the default first. A static
  * string: don't free it. */
 CVVDP_API const char *cvvdp_versions(void);
 
-/* The display models, space-separated: those in the display_models.json
- * next to the library, and in each folder of config_paths (see Display
- * models below; NULL: none). Valid until the next call of cvvdp_displays in
+/* The display models, space-separated: those in every display_models.json
+ * found from config_paths and next to the library (see Display models
+ * below; NULL: none). Valid until the next call of cvvdp_displays in
  * the same thread; "" if a file can't be read (cvvdp_last_error says why). */
 CVVDP_API const char *cvvdp_displays(const char *const *config_paths);
 
@@ -207,8 +207,8 @@ CVVDP_API const char *cvvdp_devices(void);
 
 /* ---- Display models ------------------------------------------------------------------ */
 
-/* A colour space: RGB primaries (a display's, or a video's), and for a
- * Y'CbCr video also its matrix. */
+/* A video's colour space (cvvdp_format.colour_space): for Y'CbCr, the
+ * matrix to R'G'B'. (A display's primaries are its rgb2xyz matrix.) */
 typedef enum cvvdp_colour_space {
     CVVDP_BT709,   /* the same primaries as sRGB */
     CVVDP_BT2020
@@ -238,7 +238,11 @@ typedef struct cvvdp_display_model {
     double k_refl;                  /* screen reflectivity (the official default 0.005) */
     cvvdp_eotf EOTF;
     double gamma;                   /* the exponent, for CVVDP_EOTF_GAMMA only */
-    cvvdp_colour_space colorspace;  /* the display's primaries */
+    double exposure;                /* the linear colour is multiplied by this before the
+                                       display's limits (pycvvdp's exposure); 1: none */
+    double rgb2xyz[3][3];           /* the display's primaries: linear RGB -> CIE XYZ,
+                                       rows X, Y, Z (the colour space's RGB2X, RGB2Y and
+                                       RGB2Z in color_spaces.json) */
 
     /* Geometry: gives the pixels per visual degree. */
     int resolution[2];              /* width, height in pixels */
@@ -256,10 +260,16 @@ typedef struct cvvdp_display_model {
  * official reads them: display_models.json, with color_spaces.json for the
  * colour space names (both in the official's format; copies of the
  * official's are installed next to the library). config_paths is NULL, or a
- * NULL-terminated list of folders (the official's --config-paths): each
- * folder's display_models.json and color_spaces.json, where it has them,
- * are read before the library's own, so their displays and colour spaces
- * are found first (adding new ones, or replacing ones of the same name).
+ * NULL-terminated list of files and folders (pycvvdp's --config-paths). The
+ * files are looked for as pycvvdp does: config_paths entries that are files
+ * named like them (e.g. my_display_models.json starts with display_models
+ * and ends with .json), then in config_paths' folders, then the CVVDP_PATH
+ * environment variable (a file or a folder), then next to the library.
+ * Unlike pycvvdp, which reads only the first file found, every file found is
+ * read: a display or colour space comes from the first file that has it, so
+ * your own file can add displays (or replace ones of the same name) and
+ * still use the library's. An entry of config_paths that doesn't exist is
+ * an error, as in pycvvdp.
  *
  * Returns CVVDP_ERROR_ARGUMENT, and leaves `display` as it was, if there is
  * no such display or a file can't be read (cvvdp_last_error says which).
@@ -271,7 +281,8 @@ CVVDP_API cvvdp_status cvvdp_display_model_init(cvvdp_display_model *display, co
 
 /* How the frames before the first are filled for the temporal filters. */
 typedef enum cvvdp_temporal_padding {
-    CVVDP_PADDING_DEFAULT = 0,   /* the release's: 0.5.7 replicate, 0.6.0 symmetric */
+    CVVDP_PADDING_DEFAULT = 0,   /* the version's parameter file's (temporal_padding):
+                                    0.5.8 replicate, 0.6.0 symmetric */
     CVVDP_PADDING_REPLICATE,
     CVVDP_PADDING_SYMMETRIC
 } cvvdp_temporal_padding;
@@ -311,11 +322,21 @@ typedef struct cvvdp_config {
     const char *device;
 
     /* The model. */
-    const char *version;      /* official release: "0.5.7" (model 0.5.6) or "0.6.0";
-                                 default "0.5.7" (as the program's --metric) */
-    const cvvdp_display_model *display;  /* NULL (default): "standard_4k" (read from the
-                                            library's display_models.json) */
-    cvvdp_temporal_padding temporal_padding;  /* --temp-padding; default: the release's */
+    const char *version;      /* "0.5.8" (default) or "0.6.0" (as the program's --metric).
+                                 Its parameters are read when a session opens, as
+                                 pycvvdp reads them: 0.6.0 from the first
+                                 cvvdp_parameters.json found (config_paths, as for the
+                                 display files, CVVDP_PATH, then next to the library);
+                                 0.5.8 from cvvdp_parameters-0_5_8.json next to the
+                                 library. A file with a setting the library can't
+                                 follow (e.g. dclamp_type "hard") is refused. */
+    const char *const *config_paths;  /* NULL (default), or a NULL-terminated list of
+                                         files and folders to find the parameter file
+                                         (and, with display NULL, the display files) in;
+                                         see cvvdp_display_model_init */
+    const cvvdp_display_model *display;  /* NULL (default): "standard_4k", read from the
+                                            display files (see config_paths) */
+    cvvdp_temporal_padding temporal_padding;  /* --temp-padding; default: the version's */
     cvvdp_resize full_screen_resize;  /* default CVVDP_RESIZE_NONE; otherwise frames whose
                                          size differs from the display's are scaled to it */
 
