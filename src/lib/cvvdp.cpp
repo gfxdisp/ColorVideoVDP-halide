@@ -511,6 +511,13 @@ struct FramePair {
     Frame ref;
 };
 
+// A frame pair's display-model preview (cvvdp_receive_preview_frame):
+// linear BT.709 RGB in cd/m^2, interleaved float32.
+struct PreviewPair {
+    Halide::Runtime::Buffer<float, 3> test;
+    Halide::Runtime::Buffer<float, 3> ref;
+};
+
 // Stages 1-3 for one frame: its A, RG, YV into `out`, (x, y, channel) with 3
 // channels, at out's size (with resize_mode, a cvvdp::ResizeMode value, the
 // frame is scaled to it; with None it must be the frame's size). `out` is a
@@ -577,8 +584,86 @@ bool to_samples(ptrdiff_t bytes, int sample_bytes, int32_t &out) {
 // session's interleaved buffer for this side (allocated on first use, reused
 // for later frames), which the RGB pipelines take. `which` is "test" or
 // "reference", for messages.
+// Copies an RGB frame with any strides (in samples; a negative row stride
+// is a flipped view) into `out`, interleaved with packed rows, as the RGB
+// pipelines take it. A plain loop over rows and pixels: much faster than
+// Halide's general Buffer::copy_from, which goes element by element. The
+// planar case (pixel stride 1, e.g. a torch C x H x W tensor) reads each
+// channel's row straight through, which the compiler can vectorize.
+template<typename T>
+void copy_rgb_rows(const Halide::Runtime::Buffer<void, 3> &in, Halide::Runtime::Buffer<void, 3> &out,
+                   int first_row, int end_row) {
+    const int width = in.width();
+    const ptrdiff_t pixel = in.dim(0).stride();
+    const ptrdiff_t row = in.dim(1).stride();
+    const ptrdiff_t channel = in.dim(2).stride();
+    const ptrdiff_t out_row = out.dim(1).stride();
+    const T *source = static_cast<const T *>(in.data());  // pixel (0, 0), channel 0
+    T *destination = static_cast<T *>(out.data());
+    for (int y = first_row; y < end_row; y++) {
+        const T *r = source + y * row;
+        T *o = destination + y * out_row;
+        if (pixel == 1) {
+            const T *g = r + channel;
+            const T *b = r + 2 * channel;
+            for (int x = 0; x < width; x++) {
+                o[3 * x] = r[x];
+                o[3 * x + 1] = g[x];
+                o[3 * x + 2] = b[x];
+            }
+        } else if (pixel == 3 && channel == 1) {
+            std::memcpy(o, r, sizeof(T) * 3 * static_cast<size_t>(width));
+        } else {
+            for (int x = 0; x < width; x++) {
+                const T *p = r + x * pixel;
+                o[3 * x] = p[0];
+                o[3 * x + 1] = p[channel];
+                o[3 * x + 2] = p[2 * channel];
+            }
+        }
+    }
+}
+
+// The rows each task of copy_rgb copies.
+constexpr int kCopyRowsPerTask = 32;
+
+struct CopyTask {
+    const Halide::Runtime::Buffer<void, 3> *in;
+    Halide::Runtime::Buffer<void, 3> *out;
+};
+
+// One task of copy_rgb: rows task * kCopyRowsPerTask onwards, for any
+// sample size (1, 2 or 4 bytes: only the bits are copied, so float16 and
+// uint16 are the same here).
+int copy_rgb_task(void * /*user_context*/, int task, uint8_t *closure) {
+    const CopyTask &t = *reinterpret_cast<const CopyTask *>(closure);
+    const int first = task * kCopyRowsPerTask;
+    const int end = std::min(first + kCopyRowsPerTask, t.in->height());
+    switch (t.in->type().bytes()) {
+    case 1:
+        copy_rgb_rows<uint8_t>(*t.in, *t.out, first, end);
+        break;
+    case 2:
+        copy_rgb_rows<uint16_t>(*t.in, *t.out, first, end);
+        break;
+    default:
+        copy_rgb_rows<uint32_t>(*t.in, *t.out, first, end);
+        break;
+    }
+    return 0;
+}
+
+// copy_rgb_rows over the whole frame, its rows split into tasks run on
+// Halide's thread pool (the one the CPU pipelines use). `out` must be
+// interleaved, the same size and sample size.
+void copy_rgb(const Halide::Runtime::Buffer<void, 3> &in, Halide::Runtime::Buffer<void, 3> &out) {
+    CopyTask task{&in, &out};
+    const int tasks = (in.height() + kCopyRowsPerTask - 1) / kCopyRowsPerTask;
+    halide_do_par_for(nullptr, copy_rgb_task, 0, tasks, reinterpret_cast<uint8_t *>(&task));
+}
+
 cvvdp_status wrap_frame(const cvvdp_frame *frame, const cvvdp_format &format, const char *which,
-                        Halide::Runtime::Buffer<void, 3> &staging, Frame &out) {
+                        bool on_gpu, Halide::Runtime::Buffer<void, 3> &staging, Frame &out) {
     if (frame == nullptr) {
         return fail(CVVDP_ERROR_ARGUMENT, "the %s frame is NULL", which);
     }
@@ -611,16 +696,19 @@ cvvdp_status wrap_frame(const cvvdp_frame *frame, const cvvdp_format &format, co
         }
         Halide::Runtime::Buffer<void, 3> view = frame_view<3>(
             frame->planes[0], type, format.width, format.height, pixel, row, channel);
-        if (interleaved) {
+        // Interleaved: used as it is, except a flipped view (negative row
+        // stride) on a GPU, which Halide can't upload.
+        if (interleaved && !(on_gpu && row < 0)) {
             out.rgb = view;
             return CVVDP_OK;
         }
-        // Another layout (e.g. planar): copied into interleaved order.
+        // Another layout (e.g. planar), or flipped on a GPU: copied into
+        // interleaved order.
         if (staging.data() == nullptr) {
             staging = Halide::Runtime::Buffer<void, 3>::make_interleaved(type, format.width,
                                                                         format.height, 3);
         }
-        staging.copy_from(view);
+        copy_rgb(view, staging);
         staging.set_host_dirty();  // new on the CPU: a GPU pipeline must upload it
         out.rgb = staging;
         return CVVDP_OK;
@@ -665,7 +753,7 @@ Halide::Runtime::Buffer<void, Dims> owned_copy(const Halide::Runtime::Buffer<voi
     if constexpr (Dims == 3) {
         copy = Halide::Runtime::Buffer<void, 3>::make_interleaved(buffer.type(), buffer.width(),
                                                                   buffer.height(), 3);
-        copy.copy_from(buffer);
+        copy_rgb(buffer, copy);
     } else {
         copy = buffer.copy();
     }
@@ -859,6 +947,7 @@ struct cvvdp_session {
     int ref_resize = static_cast<int>(cvvdp::ResizeMode::None);
     cvvdp_heatmap_type heatmap = CVVDP_HEATMAP_NONE;
     bool distogram = false;
+    bool preview = false;  // display_preview: the display model only, no metric
 
     // ---- The inputs ----
     cvvdp_format test_format{};
@@ -907,6 +996,17 @@ struct cvvdp_session {
     std::deque<Halide::Runtime::Buffer<uint8_t, 3>> heatmaps;
     Halide::Runtime::Buffer<uint8_t, 3> given;
     int heatmaps_received = 0;
+    // Display-model preview: each side's A, RG, YV (as the colour pipelines
+    // write them, float16; on the GPU too, on a GPU), the matrix back to
+    // BT.709 RGB, and the previews not yet received, oldest first, as the
+    // heatmaps.
+    Halide::Runtime::Buffer<void, 3> preview_test_dkl;
+    Halide::Runtime::Buffer<void, 3> preview_ref_dkl;
+    float dkl2rgb[3][3] = {};
+    std::deque<PreviewPair> previews;
+    PreviewPair given_preview;
+    int previews_received = 0;
+    int pushed = 0;  // frame pairs pushed (preview sessions)
     double jod = 0.0;
     std::string info;
 };
@@ -1094,6 +1194,57 @@ cvvdp_status score_image(cvvdp_session &s) {
     return CVVDP_OK;
 }
 
+// One side of a preview: its A, RG, YV (float16, (x, y, channel), any
+// strides; on the host) as interleaved linear BT.709 RGB, float32.
+Halide::Runtime::Buffer<float, 3> preview_rgb(const Halide::Runtime::Buffer<void, 3> &dkl,
+                                              const float m[3][3]) {
+    const int width = dkl.width();
+    const int height = dkl.height();
+    Halide::Runtime::Buffer<float, 3> rgb =
+        Halide::Runtime::Buffer<float, 3>::make_interleaved(width, height, 3);
+    const ptrdiff_t xs = dkl.dim(0).stride();
+    const ptrdiff_t ys = dkl.dim(1).stride();
+    const ptrdiff_t cs = dkl.dim(2).stride();
+    const uint16_t *bits = static_cast<const uint16_t *>(dkl.data());  // float16 bits
+    for (int y = 0; y < height; y++) {
+        float *out = &rgb(0, y, 0);
+        for (int x = 0; x < width; x++) {
+            const uint16_t *p = bits + y * ys + x * xs;
+            const float a = halide_float16_bits_to_float(p[0]);
+            const float rg = halide_float16_bits_to_float(p[cs]);
+            const float yv = halide_float16_bits_to_float(p[2 * cs]);
+            for (int c = 0; c < 3; c++) {
+                out[3 * x + c] = m[c][0] * a + m[c][1] * rg + m[c][2] * yv;
+            }
+        }
+    }
+    return rgb;
+}
+
+// A preview session's frame pair: each side through its colour pipeline
+// (stages 1-3: the display model, then A, RG, YV), copied back from the GPU
+// on a GPU, and turned back into linear BT.709 RGB (as the official's
+// dm-preview gives it). Kept until received.
+cvvdp_status preview_pair(cvvdp_session &s, FramePair &pair) {
+    cvvdp_status status = run_colour_pipeline(s.test_colour, pair.test, s.test_resize, s.display,
+                                              s.rgb2dkl, s.preview_test_dkl);
+    if (status == CVVDP_OK) {
+        status = run_colour_pipeline(s.ref_colour, pair.ref, s.ref_resize, s.display, s.rgb2dkl,
+                                     s.preview_ref_dkl);
+    }
+    if (status != CVVDP_OK) {
+        return status;
+    }
+    if (s.preview_test_dkl.copy_to_host() != 0 || s.preview_ref_dkl.copy_to_host() != 0) {
+        return pipeline_failed("copying the preview from the GPU", -1);
+    }
+    PreviewPair preview;
+    preview.test = preview_rgb(s.preview_test_dkl, s.dkl2rgb);
+    preview.ref = preview_rgb(s.preview_ref_dkl, s.dkl2rgb);
+    s.previews.push_back(std::move(preview));
+    return CVVDP_OK;
+}
+
 // One frame pair pushed (see the top).
 cvvdp_status push_one(cvvdp_session &s, const cvvdp_frame *test, const cvvdp_frame *ref) {
     if (s.finished) {
@@ -1103,14 +1254,24 @@ cvvdp_status push_one(cvvdp_session &s, const cvvdp_frame *test, const cvvdp_fra
         return fail(CVVDP_ERROR_STATE, "an earlier call on this session failed");
     }
     FramePair pair;
-    cvvdp_status status = wrap_frame(test, s.test_format, "test", s.test_staging, pair.test);
+    const bool on_gpu = s.device.gpu != nullptr;
+    cvvdp_status status =
+        wrap_frame(test, s.test_format, "test", on_gpu, s.test_staging, pair.test);
     if (status == CVVDP_OK) {
-        status = wrap_frame(ref, s.ref_format, "reference", s.ref_staging, pair.ref);
+        status = wrap_frame(ref, s.ref_format, "reference", on_gpu, s.ref_staging, pair.ref);
     }
     if (status != CVVDP_OK) {
         return status;  // a bad argument: the session can go on
     }
-    if (s.started) {
+    if (s.preview) {
+        // Each pair as it's pushed (no temporal filter to fill).
+        if (s.fps == 0.0 && s.pushed > 0) {
+            return fail(CVVDP_ERROR_ARGUMENT, "the format's fps is 0 (an image): only one frame "
+                        "can be pushed");
+        }
+        status = preview_pair(s, pair);
+        s.pushed++;
+    } else if (s.started) {
         status = score_frame(s, pair);
     } else if (!s.rings) {
         // fps 0: an image, one frame only.
@@ -1146,6 +1307,10 @@ std::string session_info(const cvvdp_session &s) {
         s.ref_resize != static_cast<int>(cvvdp::ResizeMode::None)) {
         std::snprintf(line, sizeof(line), "Resized to the display's %dx%d\n", s.width, s.height);
         info += line;
+    }
+    if (s.preview) {
+        info += "Display-model preview: linear BT.709 RGB in cd/m^2; no metric\n";
+        return info;
     }
     if (s.rings) {
         std::snprintf(line, sizeof(line),
@@ -1247,6 +1412,7 @@ void cvvdp_config_init(cvvdp_config *config) {
     config->full_screen_resize = CVVDP_RESIZE_NONE;
     config->heatmap = CVVDP_HEATMAP_NONE;
     config->distogram = 0;
+    config->display_preview = 0;
 }
 
 cvvdp_status cvvdp_display_model_init(cvvdp_display_model *display, const char *name,
@@ -1343,6 +1509,11 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
              "is unknown");
         return nullptr;
     }
+    if (c.display_preview != 0 && (c.heatmap != CVVDP_HEATMAP_NONE || c.distogram != 0)) {
+        fail(CVVDP_ERROR_ARGUMENT, "a display-model preview (display_preview) can't have a heatmap "
+             "or the distogram: it computes no metric");
+        return nullptr;
+    }
 #ifndef CVVDP_HEATMAP
     if (c.heatmap != CVVDP_HEATMAP_NONE) {
         fail(CVVDP_ERROR_UNSUPPORTED, "this build has no heatmaps (configure with "
@@ -1373,6 +1544,7 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
                      : cvvdp::TemporalPadding::Replicate;
     s->heatmap = c.heatmap;
     s->distogram = c.distogram != 0;
+    s->preview = c.display_preview != 0;
     s->test_format = *test_format;
     s->ref_format = *ref_format;
     s->test_colour = colour_pipeline(*test_format, device.gpu);
@@ -1393,6 +1565,25 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
         }
     }
     s->fps = test_format->fps;
+
+    // A display-model preview: only the colour pipelines run, each into its
+    // own buffer (on the GPU too, on a GPU), so none of the metric's inputs
+    // or ring buffers are needed.
+    if (s->preview) {
+        s->rgb2dkl = cvvdp::rgb2dkl_buffer(s->display);
+        cvvdp::dkl_to_rgb709(s->dkl2rgb);
+        s->preview_test_dkl = Halide::Runtime::Buffer<void, 3>(cvvdp::kRingType, s->width, s->height, 3);
+        s->preview_ref_dkl = Halide::Runtime::Buffer<void, 3>(cvvdp::kRingType, s->width, s->height, 3);
+        if (device.gpu != nullptr && (s->preview_test_dkl.device_malloc(device.gpu) != 0 ||
+                                      s->preview_ref_dkl.device_malloc(device.gpu) != 0)) {
+            pipeline_failed("allocating the preview buffers on the GPU",
+                            halide_error_code_device_malloc_failed);
+            destroy_session(s);
+            return nullptr;
+        }
+        s->info = session_info(*s);
+        return s;
+    }
 
     // Stage 5: the spatial bands, and the model's inputs from them.
     s->bands = cvvdp::band_frequencies(s->width, s->height, s->display.ppd,
@@ -1516,6 +1707,15 @@ double cvvdp_session_finish(cvvdp_session *session) {
         fail(CVVDP_ERROR_STATE, "an earlier call on this session failed");
         return nan;
     }
+    if (s.preview) {
+        // Every pair's preview was made when it was pushed; there's no JOD.
+        if (s.pushed == 0) {
+            fail(CVVDP_ERROR_STATE, "no frames were pushed");
+            return nan;
+        }
+        s.finished = true;
+        return 0.0;
+    }
     cvvdp_status status = CVVDP_OK;
     if (!s.started) {
         if (s.kept.empty()) {
@@ -1597,6 +1797,33 @@ cvvdp_status cvvdp_receive_heatmap_frame(cvvdp_session *session,
     heatmap_frame->height = s.given.height();
     heatmap_frame->rgb = s.given.data();
     heatmap_frame->stride = static_cast<ptrdiff_t>(s.given.dim(1).stride());  // bytes: uint8
+    return CVVDP_OK;
+}
+
+cvvdp_status cvvdp_receive_preview_frame(cvvdp_session *session,
+                                         cvvdp_preview_frame *preview_frame) {
+    clear_error();
+    if (session == nullptr || preview_frame == nullptr) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the session or preview_frame is NULL");
+    }
+    cvvdp_session &s = *session;
+    if (!s.preview) {
+        return fail(CVVDP_ERROR_STATE, "the session's config isn't a display-model preview "
+                    "(display_preview)");
+    }
+    s.given_preview = PreviewPair();  // the last one handed out is freed
+    if (s.previews.empty()) {
+        return s.finished ? CVVDP_END : CVVDP_AGAIN;
+    }
+    s.given_preview = std::move(s.previews.front());
+    s.previews.pop_front();
+    preview_frame->frame = s.previews_received++;
+    preview_frame->width = s.given_preview.test.width();
+    preview_frame->height = s.given_preview.test.height();
+    preview_frame->test = s.given_preview.test.data();
+    preview_frame->ref = s.given_preview.ref.data();
+    preview_frame->stride =
+        static_cast<ptrdiff_t>(s.given_preview.test.dim(1).stride()) * static_cast<ptrdiff_t>(sizeof(float));
     return CVVDP_OK;
 }
 

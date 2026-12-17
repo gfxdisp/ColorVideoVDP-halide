@@ -13,6 +13,7 @@
 #include <ImfFrameBuffer.h>
 #include <ImfHeader.h>
 #include <ImfInputFile.h>
+#include <ImfOutputFile.h>
 
 namespace {
 
@@ -105,6 +106,29 @@ std::optional<Halide::Runtime::Buffer<void, 3>> load_rgb_image(const std::string
         return std::nullopt;
     }
     return Halide::Runtime::Buffer<void, 3>(image);
+}
+
+bool save_exr(const std::string &path, int width, int height, const float *rgb, ptrdiff_t stride) {
+    try {
+        Imf::Header header(width, height);
+        header.compression() = Imf::PIZ_COMPRESSION;
+        const char *names[3] = {"R", "G", "B"};
+        Imf::FrameBuffer frame_buffer;
+        for (int c = 0; c < 3; c++) {
+            header.channels().insert(names[c], Imf::Channel(Imf::FLOAT));
+            // OpenEXR only reads the samples (the cast is its interface's).
+            frame_buffer.insert(names[c], Imf::Slice(Imf::FLOAT,
+                                                     reinterpret_cast<char *>(const_cast<float *>(rgb + c)),
+                                                     3 * sizeof(float), static_cast<size_t>(stride)));
+        }
+        Imf::OutputFile file(path.c_str(), header);
+        file.setFrameBuffer(frame_buffer);
+        file.writePixels(height);
+        return true;
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "error: could not write '%s': %s\n", path.c_str(), e.what());
+        return false;
+    }
 }
 
 ImageSamples image_samples(const Halide::Runtime::Buffer<void, 3> &image) {

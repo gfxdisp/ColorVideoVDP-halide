@@ -65,4 +65,10 @@ std::optional<DisplayParams> display_params(const std::string &name);
 // which is how the pipelines read it.
 Halide::Runtime::Buffer<float, 2> rgb2dkl_buffer(const DisplayParams &params);
 
+// The 3x3 matrix (row, column) from the pipelines' A, RG, YV back to linear
+// RGB with BT.709 primaries, in the same units (cd/m^2): for the
+// display-model preview (cvvdp_receive_preview_frame), which writes the
+// frames as the official's dm-preview does.
+void dkl_to_rgb709(float out[3][3]);
+
 }  // namespace cvvdp

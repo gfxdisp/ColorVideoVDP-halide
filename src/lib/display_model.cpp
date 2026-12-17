@@ -76,6 +76,31 @@ void multiply(const double a[3][3], const double b[3][3], double out[3][3]) {
     }
 }
 
+// out = the inverse of a 3x3 matrix (the adjugate over the determinant).
+// The matrices inverted here (colour conversions) are never singular.
+void invert(const double m[3][3], double out[3][3]) {
+    const double det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) -
+                       m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                       m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    out[0][0] = (m[1][1] * m[2][2] - m[1][2] * m[2][1]) / det;
+    out[0][1] = (m[0][2] * m[2][1] - m[0][1] * m[2][2]) / det;
+    out[0][2] = (m[0][1] * m[1][2] - m[0][2] * m[1][1]) / det;
+    out[1][0] = (m[1][2] * m[2][0] - m[1][0] * m[2][2]) / det;
+    out[1][1] = (m[0][0] * m[2][2] - m[0][2] * m[2][0]) / det;
+    out[1][2] = (m[0][2] * m[1][0] - m[0][0] * m[1][2]) / det;
+    out[2][0] = (m[1][0] * m[2][1] - m[1][1] * m[2][0]) / det;
+    out[2][1] = (m[0][1] * m[2][0] - m[0][0] * m[2][1]) / det;
+    out[2][2] = (m[0][0] * m[1][1] - m[0][1] * m[1][0]) / det;
+}
+
+// The official's XYZ -> linear BT.709 RGB (pycvvdp/display_model.py
+// XYZ_to_RGB709), which its dm-preview writes.
+constexpr double kXyzToRgb709[3][3] = {
+    {3.2406, -1.5372, -0.4986},
+    {-0.9689, 1.8758, 0.0415},
+    {0.0557, -0.2040, 1.0570},
+};
+
 // ---- Reading the files ------------------------------------------------------------
 
 // The display names handed out in cvvdp_display_model.name: kept for the
@@ -381,6 +406,22 @@ Halide::Runtime::Buffer<float, 2> rgb2dkl_buffer(const DisplayParams &params) {
         }
     }
     return buffer;
+}
+
+void dkl_to_rgb709(float out[3][3]) {
+    // A, RG, YV -> XYZ is the inverse of XYZ -> LMS2006 -> DKL(d65), the
+    // same for every display (its own RGB -> XYZ cancels out).
+    double xyz2dkl[3][3];
+    multiply(kLms2006ToDklD65, kXyzToLms2006, xyz2dkl);
+    double dkl2xyz[3][3];
+    invert(xyz2dkl, dkl2xyz);
+    double m[3][3];
+    multiply(kXyzToRgb709, dkl2xyz, m);
+    for (int r = 0; r < 3; r++) {
+        for (int c = 0; c < 3; c++) {
+            out[r][c] = static_cast<float>(m[r][c]);
+        }
+    }
 }
 
 }  // namespace cvvdp

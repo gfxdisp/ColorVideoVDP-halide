@@ -117,6 +117,7 @@ class ConfigStruct(ctypes.Structure):
         ("full_screen_resize", ctypes.c_int),
         ("heatmap", ctypes.c_int),
         ("distogram", ctypes.c_int),
+        ("display_preview", ctypes.c_int),
     ]
 
 

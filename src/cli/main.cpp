@@ -103,6 +103,11 @@ struct Options {
     // --metric: the version (cvvdp_versions()); empty: the library's
     // default.
     std::string metric;
+    // --metric dm-preview, dm-preview-exr, dm-preview-sbs or
+    // dm-preview-exr-sbs (pycvvdp's names): instead of comparing, write what
+    // the display model makes of each frame pair, as OpenEXR (see
+    // PreviewOutput). Empty: compare.
+    std::string preview;
     std::string display = "standard_4k";
     bool list_displays = false;  // -d ?
     // --config-paths: files and folders where display_models.json,
@@ -140,6 +145,13 @@ struct Options {
 // The official --temp-resample's default upper limit for the common rate.
 constexpr double kTempResampleMaxFps = 166.0;
 
+// --metric's display-model previews, as pycvvdp names them. Here dm-preview
+// and dm-preview-exr do the same (and so do the two -sbs ones): pycvvdp's
+// dm-preview writes a video as an HDR H.265 video, which this program can't
+// write, so it writes OpenEXR frames, as dm-preview-exr.
+constexpr const char *kPreviewMetrics =
+    "dm-preview dm-preview-exr dm-preview-sbs dm-preview-exr-sbs";
+
 void print_usage() {
     cvvdp_config defaults;
     cvvdp_config_init(&defaults);
@@ -163,7 +175,15 @@ void print_usage() {
                  "                   (* ? [...], e.g. \"videos/*.mp4\"): its files, in A-Z\n"
                  "                   order\n"
                  "  --metric M       the ColorVideoVDP version to compute: %s\n"
-                 "                   (default %s)\n",
+                 "                   (default %s). Or a display-model preview, as\n"
+                 "                   pycvvdp's: dm-preview, dm-preview-sbs (and their\n"
+                 "                   -exr names, which do the same here): no JOD; saves\n"
+                 "                   test and reference as the display shows them (linear\n"
+                 "                   BT.709 RGB, cd/m^2) as OpenEXR in --output-dir:\n"
+                 "                   <test name>-test.exr and -reference.exr, one per frame\n"
+                 "                   for videos (<test name>-0000-test.exr, ...). -sbs: both\n"
+                 "                   in one image, the reference below the test (beside it\n"
+                 "                   if portrait)\n",
                  cvvdp_versions(), defaults.version);
     std::fprintf(stderr,
                  "  -d, --display NAME  display model from display_models.json (next to\n"
@@ -410,13 +430,16 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
             }
         }
         if (arg == "--metric") {
-            if (!in_list(cvvdp_versions(), value)) {
-                std::fprintf(stderr, "error: unknown metric '%s' (%s)\n\n", value.c_str(),
-                             cvvdp_versions());
+            if (in_list(kPreviewMetrics, value)) {
+                options.preview = value;
+            } else if (in_list(cvvdp_versions(), value)) {
+                options.metric = value;
+            } else {
+                std::fprintf(stderr, "error: unknown metric '%s' (%s %s)\n\n", value.c_str(),
+                             cvvdp_versions(), kPreviewMetrics);
                 print_usage();
                 return std::nullopt;
             }
-            options.metric = value;
         } else if (arg == "-d" || arg == "--display") {
             options.display = value;
             options.list_displays = value == "?";
@@ -519,6 +542,20 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
              "for those)\n", options.frames->first, options.frames->first, options.frames->first,
              options.frames->first - 1);
     }
+    // A display-model preview computes no metric: refuse the outputs that
+    // need one, rather than skip them without a word.
+    if (!options.preview.empty()) {
+        const char *conflict = options.heatmap != CVVDP_HEATMAP_NONE ? "--heatmap"
+                               : options.distogram                   ? "--distogram"
+                               : !options.frame_q_path.empty()       ? "--frame-q"
+                               : !options.result_path.empty()        ? "--result"
+                                                                     : nullptr;
+        if (conflict != nullptr) {
+            std::fprintf(stderr, "error: %s can't be used with --metric %s (it computes no "
+                         "metric)\n", conflict, options.preview.c_str());
+            return std::nullopt;
+        }
+    }
     // -d ?, --device ? and -i need nothing else (run_command and main handle them).
     if (options.list_displays || options.list_devices || options.interactive) {
         return options;
@@ -581,6 +618,7 @@ cvvdp_config make_config(const Options &options, cvvdp_display_model &display,
     config.full_screen_resize = options.resize;
     config.heatmap = options.heatmap;
     config.distogram = options.distogram ? 1 : 0;
+    config.display_preview = options.preview.empty() ? 0 : 1;
     return config;
 }
 
@@ -994,6 +1032,140 @@ private:
     std::string path_;
 };
 
+// --metric dm-preview (and the other names in kPreviewMetrics): writes each
+// frame pair's display-model preview the library gives back (linear BT.709
+// RGB, cd/m^2) as OpenEXR, named as pycvvdp's dm-preview names them:
+// <output_dir>/<test name>-test.exr and <test name>-reference.exr, with the
+// frame number for a video of more than one frame
+// (<test name>-0000-test.exr, ...). The -sbs names put both into the -test
+// file: the reference below the test, or to its right if the frame is
+// taller than wide, as pycvvdp concatenates them.
+class PreviewOutput {
+public:
+    PreviewOutput(const Options &options, bool video) : options_(options), video_(video) {
+        const std::string &name = options.preview;
+        side_by_side_ = name.size() >= 4 && name.compare(name.size() - 4, 4, "-sbs") == 0;
+    }
+
+    // Receives and writes every preview frame that's ready. Returns false
+    // (after printing why) on error.
+    bool receive(cvvdp_session *session) {
+        if (options_.preview.empty()) {
+            return true;
+        }
+        cvvdp_preview_frame frame;
+        cvvdp_status status;
+        while ((status = cvvdp_receive_preview_frame(session, &frame)) == CVVDP_OK) {
+            if (!write(frame)) {
+                return false;
+            }
+        }
+        if (status != CVVDP_AGAIN && status != CVVDP_END) {
+            print_library_error();
+            return false;
+        }
+        return true;
+    }
+
+    // After the last frame: a one-frame video's files lose their frame
+    // number (as pycvvdp names them, which counts the frames first); then
+    // says what was written.
+    bool close() {
+        if (options_.preview.empty() || first_.empty()) {
+            return true;
+        }
+        if (video_ && frames_ == 1) {
+            for (std::string &path : first_) {
+                // "<test>-0000-test.exr" -> "<test>-test.exr" (the last "-0000-").
+                std::string renamed = path;
+                renamed.erase(renamed.rfind("-0000-"), 5);
+                std::error_code error;
+                std::filesystem::rename(path, renamed, error);
+                if (error) {
+                    std::fprintf(stderr, "error: could not rename '%s': %s\n", path.c_str(),
+                                 error.message().c_str());
+                    return false;
+                }
+                path = renamed;
+            }
+        }
+        if (frames_ == 1) {
+            info("Display-model preview: %s%s%s\n", first_.front().c_str(),
+                 first_.size() > 1 ? " and " : "", first_.size() > 1 ? first_.back().c_str() : "");
+        } else {
+            info("Display-model preview: %d frames, %s ... %s\n", frames_, first_.front().c_str(),
+                 last_.c_str());
+        }
+        return true;
+    }
+
+private:
+    bool write(const cvvdp_preview_frame &frame) {
+        // pycvvdp's dm-preview writes a video as an HDR video; say once that
+        // this one doesn't.
+        if (video_ && frames_ == 0 && options_.preview.find("-exr") == std::string::npos &&
+            !g_quiet) {
+            std::fprintf(stderr, "note: --metric %s writes OpenEXR frames here (as dm-preview-exr"
+                         "%s), not an HDR video as pycvvdp does\n", options_.preview.c_str(),
+                         side_by_side_ ? "-sbs" : "");
+        }
+        char number[32] = "";
+        if (video_) {
+            std::snprintf(number, sizeof(number), "-%04d", frame.frame);
+        }
+        const std::optional<std::string> test_path =
+            output_path(options_, std::string(number) + "-test.exr");
+        if (!test_path) {
+            return false;
+        }
+        std::vector<std::string> written = {*test_path};
+        bool ok = true;
+        if (side_by_side_) {
+            // One image: the reference after the test along the frame's
+            // shorter side.
+            const bool beside = frame.width < frame.height;
+            const int width = beside ? 2 * frame.width : frame.width;
+            const int height = beside ? frame.height : 2 * frame.height;
+            std::vector<float> both(static_cast<size_t>(width) * height * 3);
+            const size_t row_floats = static_cast<size_t>(frame.width) * 3;
+            for (int y = 0; y < frame.height; y++) {
+                const float *test_row = reinterpret_cast<const float *>(
+                    reinterpret_cast<const char *>(frame.test) + y * frame.stride);
+                const float *ref_row = reinterpret_cast<const float *>(
+                    reinterpret_cast<const char *>(frame.ref) + y * frame.stride);
+                float *test_out = both.data() + static_cast<size_t>(y) * width * 3;
+                float *ref_out = beside ? test_out + row_floats
+                                        : both.data() + static_cast<size_t>(y + frame.height) * width * 3;
+                std::copy(test_row, test_row + row_floats, test_out);
+                std::copy(ref_row, ref_row + row_floats, ref_out);
+            }
+            ok = save_exr(*test_path, width, height, both.data(),
+                          static_cast<ptrdiff_t>(width) * 3 * sizeof(float));
+        } else {
+            const std::optional<std::string> ref_path =
+                output_path(options_, std::string(number) + "-reference.exr");
+            ok = ref_path && save_exr(*test_path, frame.width, frame.height, frame.test, frame.stride) &&
+                 save_exr(*ref_path, frame.width, frame.height, frame.ref, frame.stride);
+            if (ref_path) {
+                written.push_back(*ref_path);
+            }
+        }
+        if (frames_ == 0) {
+            first_ = written;
+        }
+        last_ = written.back();
+        frames_++;
+        return ok;
+    }
+
+    const Options &options_;
+    bool video_;
+    bool side_by_side_ = false;
+    int frames_ = 0;
+    std::vector<std::string> first_;  // the first frame's file(s), for close()
+    std::string last_;                // the last file written
+};
+
 // ---- One comparison through the library --------------------------------------------
 
 // Closes a session when it goes out of scope.
@@ -1003,7 +1175,8 @@ struct SessionCloser {
 
 // Scores one pair: opens a session for test_format and ref_format, pushes
 // every frame pair `next` gives (until End), and writes the heatmap,
-// --frame-q and distogram. Returns the JOD, or nullopt (after printing why).
+// --frame-q and distogram (or, for --metric dm-preview, the preview files).
+// Returns the JOD (0 for a preview), or nullopt (after printing why).
 std::optional<double> score(const Options &options, const cvvdp_format &test_format,
                             const cvvdp_format &ref_format,
                             const std::function<PairStatus(FramePair &)> &next) {
@@ -1029,6 +1202,7 @@ std::optional<double> score(const Options &options, const cvvdp_format &test_for
     // Each frame pair, pushed as it's decoded; the heatmap frames written as
     // they come back.
     HeatmapOutput heatmap(options, test_format.fps);
+    PreviewOutput preview(options, test_format.fps > 0.0);
     std::vector<FrameTiming> timings;
     int frames = 0;
     FramePair pair;
@@ -1053,7 +1227,7 @@ std::optional<double> score(const Options &options, const cvvdp_format &test_for
         timing.push_ms = ms_since(start);
         timings.push_back(timing);
         frames++;
-        if (!heatmap.receive(session.get(), false, frames)) {
+        if (!heatmap.receive(session.get(), false, frames) || !preview.receive(session.get())) {
             return std::nullopt;
         }
     }
@@ -1069,7 +1243,8 @@ std::optional<double> score(const Options &options, const cvvdp_format &test_for
         print_library_error();
         return std::nullopt;
     }
-    if (!heatmap.receive(session.get(), true, frames) || !heatmap.close()) {
+    if (!heatmap.receive(session.get(), true, frames) || !heatmap.close() ||
+        !preview.receive(session.get()) || !preview.close()) {
         return std::nullopt;
     }
     // The rest of the library's description (after finish, it also says if
@@ -1275,7 +1450,9 @@ std::optional<double> run_pair(const Options &options) {
         return std::nullopt;
     }
     const double elapsed_ms = ms_since(start);
-    if (g_quiet) {
+    if (!options.preview.empty()) {
+        // A display-model preview: no JOD (PreviewOutput said what it wrote).
+    } else if (g_quiet) {
         std::printf("%.4f\n", *jod);  // the official's --quiet format
     } else {
         std::printf("JOD: %.6f\n", *jod);

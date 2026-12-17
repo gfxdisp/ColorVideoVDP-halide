@@ -193,6 +193,12 @@ def make_cases(work_dir):
         video_test = np.rint(video_test).astype(np.uint8)
         add(f"video-uint8-FHWC-v{v}", v, "standard_4k", video_test, video_ref, "FHWC", "FHWC",
             video_test, video_ref, "FHWC", fps=30)
+        # Flipped views (negative row strides) of a video, on the GPU if there
+        # is one: the library copies them before uploading (Halide can't
+        # upload a negative stride).
+        add(f"video-flipped-view-v{v}", v, "standard_4k", video_test[:, ::-1], video_ref[:, ::-1],
+            "FHWC", "FHWC", np.ascontiguousarray(video_test[:, ::-1]),
+            np.ascontiguousarray(video_ref[:, ::-1]), "FHWC", fps=30)
         vt32 = video_test.astype(np.float32) / 255
         vr32 = video_ref.astype(np.float32) / 255
         tensor_t = torch.from_numpy(np.ascontiguousarray(vt32.transpose(0, 3, 1, 2)))

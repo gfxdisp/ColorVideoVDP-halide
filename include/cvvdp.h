@@ -345,6 +345,14 @@ typedef struct cvvdp_config {
                                     with cvvdp_receive_heatmap_frame */
     int distogram;               /* 1: keep the distogram data, read it with
                                     cvvdp_session_distogram; default 0 */
+
+    /* 1: a display-model preview instead of a comparison (as the program's
+     * --metric dm-preview, and pycvvdp's): the session only runs the display
+     * model on each frame pair, and gives the results back through
+     * cvvdp_receive_preview_frame. No metric is computed, so
+     * cvvdp_session_finish returns 0. Can't be combined with a heatmap or
+     * the distogram. Default 0. */
+    int display_preview;
 } cvvdp_config;
 
 /* Sets every field to its default. */
@@ -513,6 +521,34 @@ typedef struct cvvdp_heatmap_frame {
  * Only for sessions whose config asked for a heatmap. */
 CVVDP_API cvvdp_status cvvdp_receive_heatmap_frame(cvvdp_session *session,
                                                    cvvdp_heatmap_frame *heatmap_frame);
+
+/* ---- Display-model preview ----------------------------------------------------------- */
+
+/* One frame pair after the display model (a config with display_preview 1):
+ * the light the metric sees, emitted by the display plus the ambient light
+ * it reflects, as linear RGB with BT.709 primaries in cd/m^2 (as pycvvdp's
+ * dm-preview writes it), after full_screen_resize. The values come from the
+ * metric's own colour stage, which keeps them as float16: about 3
+ * significant digits. */
+typedef struct cvvdp_preview_frame {
+    int frame;                /* which frame it belongs to, from 0 */
+    int width, height;        /* the size compared at (the display's, if resized) */
+    const float *test;        /* width x height pixels, 3 floats (R, G, B) each */
+    const float *ref;         /* the same for the reference */
+    ptrdiff_t stride;         /* bytes from one row to the next, in both */
+} cvvdp_preview_frame;
+
+/* Gives the next frame pair's preview, in frame order, if one is ready:
+ *   CVVDP_OK     `preview_frame` is the next frame. Its pixels belong to the
+ *                session and stay valid until the next call on the session
+ *                (receive, push, finish or close): copy or write them out
+ *                before then.
+ *   CVVDP_AGAIN  none ready yet: push more frames, or finish.
+ *   CVVDP_END    every frame's preview has been received (after finish).
+ * Each frame's preview is ready as soon as it's pushed. Only for sessions
+ * whose config has display_preview 1. */
+CVVDP_API cvvdp_status cvvdp_receive_preview_frame(cvvdp_session *session,
+                                                   cvvdp_preview_frame *preview_frame);
 
 /* ---- Distogram data ------------------------------------------------------------------ */
 

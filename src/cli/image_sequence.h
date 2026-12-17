@@ -30,6 +30,12 @@ bool is_image_sequence_path(const std::string &path);
 // loaded or isn't RGB.
 std::optional<Halide::Runtime::Buffer<void, 3>> load_rgb_image(const std::string &path);
 
+// Saves interleaved float32 RGB (width x height pixels, `stride` bytes from
+// one row to the next) as an OpenEXR image with float R, G and B channels
+// (PIZ compression, as pyexr writes them). Returns false (after printing why)
+// if it can't be written.
+bool save_exr(const std::string &path, int width, int height, const float *rgb, ptrdiff_t stride);
+
 // What a loaded image's samples are: 8, 16 or 32 bits, and whether they're
 // floats (OpenEXR) or unsigned integers.
 struct ImageSamples {
