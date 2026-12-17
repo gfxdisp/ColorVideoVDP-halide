@@ -77,7 +77,8 @@ class CLISession:
             display             a display name                (--display)
             config_paths        a folder, or a list of them   (--config-paths)
             pix_per_deg         a number                      (--pix-per-deg)
-            device              "auto", "cpu", "cuda", "cuda:N", "metal", "vulkan"
+            device              "auto", "cpu", "cuda", "cuda:N", "metal", "vulkan",
+                                "opencl", "opencl:N"
             fps                 a number                      (--fps)
             temp_padding        "replicate" or "symmetric"    (--temp-padding)
             temp_resample       True, or the highest common fps (--temp-resample)

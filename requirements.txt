@@ -1,9 +1,9 @@
 # Python packages for building cvvdp-halide, installed into .venv in this
 # folder (CMakeLists.txt finds Halide there). See README.md:
-#   Windows: uv venv --seed --python 3.12 .venv
-#            uv pip install -r requirements.txt
-#   Linux:   python3 -m venv .venv
-#            .venv/bin/pip install -r requirements.txt
+#   Windows:       py -3.12 -m venv .venv
+#                  .venv\Scripts\pip install -r requirements.txt
+#   Linux, macOS:  python3 -m venv .venv   (python3.12 on macOS)
+#                  .venv/bin/pip install -r requirements.txt
 #
 # The tests and benchmarks need more (PyTorch etc.): tests/requirements.txt.
 halide==22.1.0                          # the compiler for the pipelines, with its CMake files

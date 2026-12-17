@@ -18,8 +18,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if (NOT Halide_DIR)
   if (WIN32)
     set(venv_python "${CMAKE_SOURCE_DIR}/.venv/Scripts/python.exe")
-    set(make_venv "uv venv --seed --python 3.12 .venv")
-    set(install_requirements "uv pip install -r requirements.txt")
+    set(make_venv "py -3.12 -m venv .venv")
+    set(install_requirements ".venv\\Scripts\\pip install -r requirements.txt")
   else ()
     set(venv_python "${CMAKE_SOURCE_DIR}/.venv/bin/python")
     set(make_venv "python3 -m venv .venv")
@@ -122,7 +122,7 @@ option(CVVDP_PROFILE "Build the frame pipelines with Halide's profiler" OFF)
 # GPU when it runs (the device).
 # Every pipeline's name says its device (_cpu, _cuda, ...): the plain names
 # would clash with cvvdp.h (cvvdp_frame is its frame type). Halide generates the GPU code itself, so
-# building needs no CUDA toolkit or Vulkan SDK; running needs only the GPU
+# building needs no CUDA toolkit, Vulkan SDK or OpenCL SDK; running needs only the GPU
 # driver.
 #   CVVDP_CUDA (on by default, except on macOS, which has no NVIDIA driver):
 #     NVIDIA GPUs, built for one compute capability (CVVDP_CUDA_CAPABILITY,
@@ -133,6 +133,9 @@ option(CVVDP_PROFILE "Build the frame pipelines with Halide's profiler" OFF)
 #   CVVDP_VULKAN (off by default; experimental): any GPU with a Vulkan 1.3
 #     driver (NVIDIA, AMD, Intel), with 8- and 16-bit storage (for the
 #     input samples).
+#   CVVDP_OPENCL (off by default; experimental): any GPU with an OpenCL
+#     driver that has float16 (the cl_khr_fp16 extension, for the float16
+#     ring buffers): most AMD and Intel GPUs, but not NVIDIA's OpenCL.
 if (APPLE)
   set(cuda_default OFF)
   set(metal_default ON)
@@ -143,6 +146,7 @@ endif ()
 option(CVVDP_CUDA "Also build CUDA versions of the video pipelines" ${cuda_default})
 option(CVVDP_METAL "Also build Metal versions of the video pipelines (macOS only)" ${metal_default})
 option(CVVDP_VULKAN "Also build Vulkan versions of the video pipelines (experimental)" OFF)
+option(CVVDP_OPENCL "Also build OpenCL versions of the video pipelines (experimental)" OFF)
 if (CVVDP_METAL AND NOT APPLE)
   message(FATAL_ERROR "CVVDP_METAL is only for macOS: configure with -DCVVDP_METAL=OFF")
 endif ()
@@ -193,6 +197,9 @@ set(cuda_features cuda cuda_capability_${cuda_capability})
 set(metal_features metal)
 # vk_float16: the ring buffers are float16 (see the colour pipelines below).
 set(vulkan_features vulkan vk_int8 vk_int16 vk_float16 vk_v13)
+# cl_half: the ring buffers are float16; Halide won't build OpenCL code that
+# stores float16 without it, and it then needs a GPU with cl_khr_fp16.
+set(opencl_features opencl cl_half)
 set(gpu_apis "")
 if (CVVDP_CUDA)
   list(APPEND gpu_apis cuda)
@@ -202,6 +209,9 @@ if (CVVDP_METAL)
 endif ()
 if (CVVDP_VULKAN)
   list(APPEND gpu_apis vulkan)
+endif ()
+if (CVVDP_OPENCL)
+  list(APPEND gpu_apis opencl)
 endif ()
 # Heatmaps (--heatmap): with CVVDP_HEATMAP off, none of the heatmap pipelines
 # are built (cvvdp_frame_heatmap_cpu, cvvdp_image_heatmap_cpu, and each GPU's
@@ -222,7 +232,7 @@ option(CVVDP_HEATMAP "Build the heatmap pipelines (--heatmap)" ON)
 #     internal error, "iter != m.end()"), and Anderson2021 crashes on
 #     cvvdp_frame_cuda. So for now build-auto is built with CVVDP_CUDA=OFF.
 # Only the pipelines the benchmark uses are set up for it, so heatmaps,
-# Metal and Vulkan must be off.
+# Metal, Vulkan and OpenCL must be off.
 option(CVVDP_AUTOSCHEDULE "Schedule the pipelines with Halide's autoschedulers" OFF)
 # Each is the AUTOSCHEDULER argument and its parameters (added to the
 # libraries' PARAMS below); empty without CVVDP_AUTOSCHEDULE.
@@ -231,9 +241,9 @@ set(cpu_autoschedule_params "")
 set(cuda_autoscheduler "")
 set(cuda_autoschedule_params "")
 if (CVVDP_AUTOSCHEDULE)
-  if (CVVDP_HEATMAP OR CVVDP_METAL OR CVVDP_VULKAN)
-    message(FATAL_ERROR "CVVDP_AUTOSCHEDULE needs CVVDP_HEATMAP=OFF, CVVDP_METAL=OFF and "
-                        "CVVDP_VULKAN=OFF")
+  if (CVVDP_HEATMAP OR CVVDP_METAL OR CVVDP_VULKAN OR CVVDP_OPENCL)
+    message(FATAL_ERROR "CVVDP_AUTOSCHEDULE needs CVVDP_HEATMAP=OFF, CVVDP_METAL=OFF, "
+                        "CVVDP_VULKAN=OFF and CVVDP_OPENCL=OFF")
   endif ()
   set(cpu_autoscheduler AUTOSCHEDULER Halide::Adams2019)
   set(cpu_autoschedule_params autoscheduler.parallelism=16 autoscheduler.beam_size=1)
@@ -374,6 +384,9 @@ if (CVVDP_METAL)
 endif ()
 if (CVVDP_VULKAN)
   target_compile_definitions(cvvdp_core PUBLIC CVVDP_VULKAN)  # the Vulkan pipelines
+endif ()
+if (CVVDP_OPENCL)
+  target_compile_definitions(cvvdp_core PUBLIC CVVDP_OPENCL)  # the OpenCL pipelines
 endif ()
 
 # cvvdp, the library (shared: cvvdp.dll, libcvvdp.so, libcvvdp.dylib): the C

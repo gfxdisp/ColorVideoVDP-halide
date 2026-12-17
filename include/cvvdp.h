@@ -9,7 +9,7 @@
  * a reference are, in JOD units (just-objectionable differences; 10 means no
  * visible difference). It gives the same JODs as pycvvdp, the PyTorch code
  * (https://github.com/gfxdisp/ColorVideoVDP), for its versions 0.5.8 and
- * 0.6.0, on the CPU or a GPU (CUDA, Metal or Vulkan).
+ * 0.6.0, on the CPU or a GPU (CUDA, Metal, Vulkan or OpenCL).
  *
  * The library is written in C++ with Halide; this header is plain C, so it
  * can be used from C and C++, from Python through a thin wrapper, and later
@@ -26,7 +26,7 @@
  *                  "standard_hdr_pq"); any field can then be changed.
  *
  *   cvvdp_config   How to score a comparison: the device to run on (CPU,
- *                  CUDA GPU, Metal or Vulkan), the version ("0.5.8" or
+ *                  CUDA GPU, Metal, Vulkan or OpenCL), the version ("0.5.8" or
  *                  "0.6.0"), where to look for parameter files, the display
  *                  model, optional overrides, and the extra outputs wanted
  *                  (heatmap, distogram data). cvvdp_config_init() fills in
@@ -311,13 +311,16 @@ typedef enum cvvdp_resize {
  * is opened, so they only need to live until then. */
 typedef struct cvvdp_config {
     /* Where it runs (as the program's --device):
-     *   "auto"    a GPU if there is one (CUDA, then Metal, then Vulkan), else
-     *             the CPU (the default)
+     *   "auto"    a GPU if there is one (CUDA, then Metal, then Vulkan, then
+     *             OpenCL), else the CPU (the default)
      *   "cpu"     the CPU
      *   "cuda"    the first NVIDIA GPU (= "cuda:0"); "cuda:N" GPU number N, as
      *             nvidia-smi numbers them
      *   "metal"   the Mac's GPU
      *   "vulkan"  the first GPU with a Vulkan 1.3 driver
+     *   "opencl"  the first OpenCL GPU (= "opencl:0"); "opencl:N" GPU number
+     *             N of the first OpenCL platform (experimental; needs a GPU
+     *             with float16, cl_khr_fp16)
      * Images (fps 0) always run on the CPU, and don't set a GPU up. */
     const char *device;
 

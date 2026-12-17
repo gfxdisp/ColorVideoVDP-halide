@@ -99,6 +99,19 @@
 #include "cvvdp_frame_heatmap_vulkan.h"
 #endif
 #endif
+#ifdef CVVDP_OPENCL
+#include "HalideRuntimeOpenCL.h"
+#include "cvvdp_colour_rgb_opencl_f16.h"
+#include "cvvdp_colour_rgb_opencl_f32.h"
+#include "cvvdp_colour_rgb_opencl_u16.h"
+#include "cvvdp_colour_rgb_opencl_u8.h"
+#include "cvvdp_colour_yuv_opencl_u16.h"
+#include "cvvdp_colour_yuv_opencl_u8.h"
+#include "cvvdp_frame_opencl.h"
+#ifdef CVVDP_HEATMAP
+#include "cvvdp_frame_heatmap_opencl.h"
+#endif
+#endif
 
 namespace {
 
@@ -156,14 +169,18 @@ void keep_halide_message(void *, const char *message) {
 }
 
 // Once, before anything uses Halide's runtime: errors are kept, not printed,
-// and (CUDA) the memory pool goes under Halide's CUDA runtime (see
-// cuda_memory_pool.cpp).
+// (CUDA) the memory pool goes under Halide's CUDA runtime (see
+// cuda_memory_pool.cpp), and (OpenCL) only GPUs are used, so opencl:N
+// counts GPUs, not an OpenCL driver for the CPU.
 void set_up_runtime() {
     static std::once_flag once;
     std::call_once(once, [] {
         halide_set_error_handler(keep_halide_message);
 #ifdef CVVDP_CUDA
         cvvdp::install_cuda_memory_pool();
+#endif
+#ifdef CVVDP_OPENCL
+        halide_opencl_set_device_type("gpu");
 #endif
     });
 }
@@ -190,85 +207,96 @@ bool gpu_available(const halide_device_interface_t *gpu) {
 // A GPU API this build has pipelines for.
 struct GpuApi {
     const char *name;                      // as the device names take it
+    const char *title;                     // as messages show it, e.g. "CUDA"
     const halide_device_interface_t *gpu;  // Halide's device interface for it
     const char *missing;                   // why it can't be used, if it can't
+    bool numbered;                         // chooses a GPU by number (cuda:N, opencl:N)
 };
 
 // The GPU APIs this build has, in the order "auto" tries them: CUDA first
 // (the tested and, on NVIDIA, faster one), then Metal (native on a Mac, where
-// Vulkan only runs on top of it, through MoltenVK), then Vulkan.
+// Vulkan only runs on top of it, through MoltenVK), then Vulkan, then OpenCL
+// (the least tested).
 std::vector<GpuApi> built_gpu_apis() {
     std::vector<GpuApi> apis;
 #ifdef CVVDP_CUDA
-    apis.push_back({"cuda", halide_cuda_device_interface(), "no CUDA GPU (or NVIDIA driver) was found"});
+    apis.push_back({"cuda", "CUDA", halide_cuda_device_interface(),
+                    "no CUDA GPU (or NVIDIA driver) was found", true});
 #endif
 #ifdef CVVDP_METAL
-    apis.push_back({"metal", halide_metal_device_interface(), "no Metal GPU was found"});
+    apis.push_back({"metal", "Metal", halide_metal_device_interface(), "no Metal GPU was found",
+                    false});
 #endif
 #ifdef CVVDP_VULKAN
-    apis.push_back({"vulkan", halide_vulkan_device_interface(),
-                    "no GPU with a Vulkan 1.3 driver was found"});
+    apis.push_back({"vulkan", "Vulkan", halide_vulkan_device_interface(),
+                    "no GPU with a Vulkan 1.3 driver was found", false});
+#endif
+#ifdef CVVDP_OPENCL
+    apis.push_back({"opencl", "OpenCL", halide_opencl_device_interface(),
+                    "no OpenCL GPU (or driver) was found", true});
 #endif
     return apis;
 }
 
 // How many open sessions use each GPU API (the index in built_gpu_apis()),
-// so the GPU memory is given back when the last one closes; and, for CUDA,
-// the GPU Halide's single CUDA context is for (-1: none). It stays set up
-// after the last session closes, until a session asks for another CUDA GPU.
+// so the GPU memory is given back when the last one closes; and, for the
+// APIs that choose a GPU by number (CUDA, OpenCL), the GPU Halide's single
+// context for that API is for (-1: none). It stays set up after the last
+// session closes, until a session asks for another GPU of that API.
 // g_device_mutex guards these (and the device set-up), since sessions can be
 // opened and closed in different threads.
 std::vector<int> g_sessions_per_api;
-int g_cuda_index = -1;
+std::vector<int> g_gpu_index;
 std::mutex g_device_mutex;
 
+// Sizes the per-API state above for `count` APIs (the first call).
+void size_device_state(size_t count) {
+    g_sessions_per_api.resize(count, 0);
+    g_gpu_index.resize(count, -1);
+}
+
+#ifdef CVVDP_CUDA
 bool is_cuda(const GpuApi &api) {
     return std::strcmp(api.name, "cuda") == 0;
 }
+#endif
 
-// Makes Halide's CUDA pipelines run on CUDA GPU number `index` (from 0, as
-// nvidia-smi numbers them; without this, Halide uses the last GPU). Halide's
-// CUDA runtime keeps one context, for the GPU it was first used on, so a
-// different GPU needs that context released first (only done when no
-// session uses it).
-void select_cuda_device(int index) {
-#ifdef CVVDP_CUDA
-    if (index == g_cuda_index) {
+// Makes API number `api`'s pipelines run on its GPU number `index` (CUDA:
+// from 0, as nvidia-smi numbers them; OpenCL: the GPUs of the first OpenCL
+// platform, from 0; without this, Halide uses the last GPU). Halide's CUDA
+// and OpenCL runtimes each keep one context, for the GPU it was first used
+// on, so a different GPU needs that context released first (only done when
+// no session uses it). Both take the GPU number from one shared setting
+// (halide_set_gpu_device), so it's set again before every use.
+void select_gpu(const GpuApi &gpu, int api, int index) {
+    halide_set_gpu_device(index);
+    if (index == g_gpu_index[api]) {
         return;
     }
-    if (g_cuda_index != -1) {
-        halide_device_release(nullptr, halide_cuda_device_interface());
+    if (g_gpu_index[api] != -1) {
+        halide_device_release(nullptr, gpu.gpu);
     }
-    halide_set_gpu_device(index);
-    g_cuda_index = index;
-#else
-    (void)index;
-#endif
+    g_gpu_index[api] = index;
 }
 
-// Checks whether `api` can be used: for CUDA, GPU number cuda_index.
-bool api_available(const GpuApi &api, int cuda_index) {
-    if (is_cuda(api)) {
-        select_cuda_device(cuda_index);
+// Checks whether API number `api` can be used: for CUDA and OpenCL, its GPU
+// number `index`.
+bool api_available(const std::vector<GpuApi> &apis, int api, int index) {
+    if (apis[api].numbered) {
+        select_gpu(apis[api], api, index);
     }
-    return gpu_available(api.gpu);
+    return gpu_available(apis[api].gpu);
 }
 
-// The name a GPU is shown by: cuda:N, or metal or vulkan (which can't choose
-// a GPU).
-std::string gpu_label(const GpuApi &api, int cuda_index) {
-    return is_cuda(api) ? "cuda:" + std::to_string(cuda_index) : api.name;
+// The name a GPU is shown by: cuda:N or opencl:N, or metal or vulkan (which
+// can't choose a GPU).
+std::string gpu_label(const GpuApi &api, int index) {
+    return api.numbered ? std::string(api.name) + ":" + std::to_string(index) : api.name;
 }
 
-// True if an open session uses CUDA now.
-bool cuda_in_use() {
-    const std::vector<GpuApi> apis = built_gpu_apis();
-    for (size_t i = 0; i < apis.size() && i < g_sessions_per_api.size(); i++) {
-        if (is_cuda(apis[i]) && g_sessions_per_api[i] > 0) {
-            return true;
-        }
-    }
-    return false;
+// True if an open session uses API number `api` now.
+bool api_in_use(int api) {
+    return api < static_cast<int>(g_sessions_per_api.size()) && g_sessions_per_api[api] > 0;
 }
 
 // The device a session runs on.
@@ -278,6 +306,12 @@ struct Device {
     std::string label = "cpu";                       // e.g. "cuda:0"
 };
 
+// True if `text` is a GPU number: 1 to 3 digits.
+bool is_gpu_number(const std::string &text) {
+    return !text.empty() && text.size() <= 3 &&
+           std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; });
+}
+
 // Finds the device `device` names (as cvvdp_config.device takes it; NULL:
 // "auto") and sets it up if it isn't already, counting one more session on
 // it (release_device undoes that). An image (`image`, fps 0) always runs on
@@ -286,26 +320,30 @@ cvvdp_status acquire_device(const char *device, bool image, Device &out) {
     set_up_runtime();
     const std::string name = device == nullptr ? "auto" : device;
 
-    // The API asked for and, for CUDA, the GPU.
+    // The API asked for and, for CUDA and OpenCL, the GPU.
     std::string api_name = name;
-    int cuda_index = 0;
-    if (name.rfind("cuda:", 0) == 0) {
-        const std::string number = name.substr(5);
-        if (number.empty() || number.size() > 3 ||
-            !std::all_of(number.begin(), number.end(),
-                         [](char c) { return c >= '0' && c <= '9'; })) {
-            return fail(CVVDP_ERROR_ARGUMENT, "unknown device '%s' (cuda:N takes a GPU number)",
-                        name.c_str());
+    int gpu_index = 0;
+    const size_t colon = name.find(':');
+    if (colon != std::string::npos) {
+        api_name = name.substr(0, colon);
+        const std::string number = name.substr(colon + 1);
+        if (api_name == "vulkan") {
+            return fail(CVVDP_ERROR_ARGUMENT, "Vulkan can't choose a GPU by number (it uses the "
+                        "first one); use vulkan");
         }
-        api_name = "cuda";
-        cuda_index = std::stoi(number);
-    } else if (name.rfind("vulkan:", 0) == 0) {
-        return fail(CVVDP_ERROR_ARGUMENT, "Vulkan can't choose a GPU by number (it uses the "
-                    "first one); use vulkan");
+        if (api_name != "cuda" && api_name != "opencl") {
+            return fail(CVVDP_ERROR_ARGUMENT, "unknown device '%s' (auto, cpu, cuda, cuda:N, "
+                        "metal, vulkan, opencl or opencl:N)", name.c_str());
+        }
+        if (!is_gpu_number(number)) {
+            return fail(CVVDP_ERROR_ARGUMENT, "unknown device '%s' (%s:N takes a GPU number)",
+                        name.c_str(), api_name.c_str());
+        }
+        gpu_index = std::stoi(number);
     } else if (name != "auto" && name != "cpu" && name != "cuda" && name != "metal" &&
-               name != "vulkan") {
-        return fail(CVVDP_ERROR_ARGUMENT, "unknown device '%s' (auto, cpu, cuda, cuda:N, metal "
-                    "or vulkan)", name.c_str());
+               name != "vulkan" && name != "opencl") {
+        return fail(CVVDP_ERROR_ARGUMENT, "unknown device '%s' (auto, cpu, cuda, cuda:N, metal, "
+                    "vulkan, opencl or opencl:N)", name.c_str());
     }
     out = Device();
     if (image || name == "cpu") {
@@ -329,30 +367,32 @@ cvvdp_status acquire_device(const char *device, bool image, Device &out) {
     }
 
     const std::lock_guard<std::mutex> lock(g_device_mutex);
-    g_sessions_per_api.resize(apis.size(), 0);
-    // Halide has one CUDA context: while a session uses a CUDA GPU, no other
-    // GPU can be used (and "auto" picks the GPU already in use).
-    const bool in_use = cuda_in_use();
+    size_device_state(apis.size());
+    // Halide has one context per API: while a session uses a CUDA (or
+    // OpenCL) GPU, no other GPU of that API can be used (and "auto" picks
+    // the GPU already in use).
     if (api >= 0) {
-        if (is_cuda(apis[api]) && in_use && cuda_index != g_cuda_index) {
-            return fail(CVVDP_ERROR_DEVICE, "device %s, but an open session uses cuda:%d, and only "
-                        "one CUDA GPU can be used at a time", name.c_str(), g_cuda_index);
+        if (apis[api].numbered && api_in_use(api) && gpu_index != g_gpu_index[api]) {
+            return fail(CVVDP_ERROR_DEVICE, "device %s, but an open session uses %s, and only "
+                        "one %s GPU can be used at a time", name.c_str(),
+                        gpu_label(apis[api], g_gpu_index[api]).c_str(), apis[api].title);
         }
-        if (!api_available(apis[api], cuda_index)) {
-            if (is_cuda(apis[api]) && cuda_index > 0) {
-                return fail(CVVDP_ERROR_DEVICE, "device %s, but there is no CUDA GPU %d",
-                            name.c_str(), cuda_index);
+        if (!api_available(apis, api, gpu_index)) {
+            if (apis[api].numbered && gpu_index > 0) {
+                return fail(CVVDP_ERROR_DEVICE, "device %s, but there is no %s GPU %d",
+                            name.c_str(), apis[api].title, gpu_index);
             }
             return fail(CVVDP_ERROR_DEVICE, "device %s, but %s", name.c_str(), apis[api].missing);
         }
     } else {
-        // auto: the first GPU API that works (the CUDA GPU in use, if one
-        // is), else the CPU.
+        // auto: the first GPU API that works (for CUDA and OpenCL, the GPU
+        // in use, if one is), else the CPU.
         for (size_t i = 0; i < apis.size(); i++) {
-            const int index = (is_cuda(apis[i]) && in_use) ? g_cuda_index : 0;
-            if (api_available(apis[i], index)) {
-                api = static_cast<int>(i);
-                cuda_index = index;
+            const int a = static_cast<int>(i);
+            const int index = (apis[i].numbered && api_in_use(a)) ? g_gpu_index[a] : 0;
+            if (api_available(apis, a, index)) {
+                api = a;
+                gpu_index = index;
                 break;
             }
         }
@@ -362,7 +402,7 @@ cvvdp_status acquire_device(const char *device, bool image, Device &out) {
     }
     out.gpu = apis[api].gpu;
     out.api = api;
-    out.label = gpu_label(apis[api], cuda_index);
+    out.label = gpu_label(apis[api], gpu_index);
     g_sessions_per_api[api]++;
     // Keep the memory the pipelines free (every stored stage, every frame)
     // and hand it back on the next frame's allocations, instead of really
@@ -452,6 +492,13 @@ DeviceColourPipelines device_colour_pipelines(const halide_device_interface_t *g
         return {cvvdp_colour_yuv_vulkan_u8,  cvvdp_colour_yuv_vulkan_u16,
                 cvvdp_colour_rgb_vulkan_u8,  cvvdp_colour_rgb_vulkan_u16,
                 cvvdp_colour_rgb_vulkan_f16, cvvdp_colour_rgb_vulkan_f32};
+    }
+#endif
+#ifdef CVVDP_OPENCL
+    if (gpu == halide_opencl_device_interface()) {
+        return {cvvdp_colour_yuv_opencl_u8,  cvvdp_colour_yuv_opencl_u16,
+                cvvdp_colour_rgb_opencl_u8,  cvvdp_colour_rgb_opencl_u16,
+                cvvdp_colour_rgb_opencl_f16, cvvdp_colour_rgb_opencl_f32};
     }
 #endif
     (void)gpu;  // unused in a CPU-only build
@@ -1368,28 +1415,33 @@ const char *cvvdp_displays(const char *const *config_paths) {
 const char *cvvdp_devices(void) {
     clear_error();
     set_up_runtime();
-    // Found once. CUDA GPUs are found by trying each number in turn until
-    // one fails; that switches Halide's CUDA context between GPUs, so while
-    // a session uses CUDA only its GPU is listed (and not remembered).
+    // Found once. CUDA and OpenCL GPUs are found by trying each number in
+    // turn until one fails; that switches Halide's context for that API
+    // between GPUs, so while a session uses CUDA (or OpenCL) only its GPU is
+    // listed (and the list isn't remembered).
     static std::string found;
     static std::string while_in_use;
     const std::lock_guard<std::mutex> lock(g_device_mutex);
     if (!found.empty()) {
         return found.c_str();
     }
-    const bool in_use = cuda_in_use();
+    const std::vector<GpuApi> apis = built_gpu_apis();
+    size_device_state(apis.size());
+    bool in_use = false;
     std::string text = "cpu";
-    for (const GpuApi &api : built_gpu_apis()) {
-        if (is_cuda(api)) {
-            if (in_use) {
-                text += " cuda:" + std::to_string(g_cuda_index);
-                continue;
+    for (size_t i = 0; i < apis.size(); i++) {
+        const int api = static_cast<int>(i);
+        if (!apis[i].numbered) {
+            if (api_available(apis, api, 0)) {
+                text += " " + std::string(apis[i].name);
             }
-            for (int index = 0; index < 64 && api_available(api, index); index++) {
-                text += " cuda:" + std::to_string(index);
+        } else if (api_in_use(api)) {
+            in_use = true;
+            text += " " + gpu_label(apis[i], g_gpu_index[api]);
+        } else {
+            for (int index = 0; index < 64 && api_available(apis, api, index); index++) {
+                text += " " + gpu_label(apis[i], index);
             }
-        } else if (api_available(api, 0)) {
-            text += " " + std::string(api.name);
         }
     }
     if (in_use) {
@@ -1633,6 +1685,14 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
             s->frame_pipeline = cvvdp_frame_vulkan;
 #ifdef CVVDP_HEATMAP
             s->frame_heatmap_pipeline = cvvdp_frame_heatmap_vulkan;
+#endif
+        }
+#endif
+#ifdef CVVDP_OPENCL
+        if (device.gpu == halide_opencl_device_interface()) {
+            s->frame_pipeline = cvvdp_frame_opencl;
+#ifdef CVVDP_HEATMAP
+            s->frame_heatmap_pipeline = cvvdp_frame_heatmap_opencl;
 #endif
         }
 #endif

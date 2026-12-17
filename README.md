@@ -51,105 +51,6 @@ runs. Each after a warm-up run. Only the metric is timed: both programs start fr
 frames in memory. Measured with `timing/run_benchmarks.py` (its test videos aren't in this
 repository); more machines' plots are in [`timing/plots/`](timing/plots/).*
 
-## Building on Windows
-
-### 1. Requirements
-
-- **Visual Studio 2026** with the *Desktop development with C++* workload.
-- **Git**.
-- **uv**, which sets up the project's Python venv: Python 3.12, with Halide 22.1.0 and CMake
-  installed in it (see `requirements.txt`).
-
-Everything else is set up inside the repository folder: the venv in `.venv`, and
-[vcpkg](https://vcpkg.io/), which builds the C libraries the program uses (FFmpeg, libpng,
-libjpeg-turbo; see `vcpkg.json`), in `.vcpkg`.
-- For the GPU version, an **NVIDIA GPU** of compute capability 6.1 or newer (GTX 10-series or
-  later) and its driver. The CUDA toolkit is *not* needed: Halide generates the GPU code itself.
-
-Run all the commands below in the **x64 Native Tools Command Prompt for VS 2026**.
-
-### 2. Install uv
-
-[uv](https://docs.astral.sh/uv/) makes Python venvs, and downloads the Python version a venv
-needs if it isn't installed, so you don't need to install Python 3.12 yourself:
-
-```bat
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-```
-
-Open a new command prompt afterwards, so it finds `uv`.
-
-### 3. Get the code, vcpkg and the venv
-
-```bat
-git clone https://github.com/gfxdisp/ColorVideoVDP-halide.git
-cd ColorVideoVDP-halide
-git clone https://github.com/microsoft/vcpkg .vcpkg
-uv venv --seed --python 3.12 .venv
-.venv\Scripts\activate
-uv pip install -r requirements.txt
-```
-
-- **vcpkg** goes into `.vcpkg` in the repository folder. The build uses it to install the C
-  libraries listed in `vcpkg.json`, at the versions fixed there (and downloads the vcpkg program
-  itself the first time); you don't install them yourself.
-- **The venv** goes into `.venv` (with Python 3.12, which uv downloads if needed), with Halide and
-  CMake installed into it. The build finds Halide there by itself.
-- **Activating the venv** makes `cmake` mean the venv's CMake. Do it again (the last line) in each
-  new command prompt you build in.
-
-Both folders are ignored by git.
-
-### 4. Build
-
-From the repository folder, with the venv active:
-
-```bat
-cmake --preset windows
-cmake --build --preset release --parallel
-```
-
-The program is `build-win\\Release\\cvvdp-halide.exe`. vcpkg copies the DLLs it needs next to it.
-`--parallel` lets MSBuild build several pipelines at once, up to the number of CPU cores (without
-it, it builds them one at a time).
-
-**The first configure (`cmake --preset windows`) is slow**: vcpkg builds FFmpeg, libpng,
-libjpeg-turbo and OpenEXR, which takes a while. It keeps a copy in its cache (in `%LOCALAPPDATA%\vcpkg`), so other build folders, and later
-clones, reuse them instead of building them again.
-
-> **Licence note:** vcpkg builds FFmpeg without any GPL parts (no libx264: video heatmaps are
-> written with FFmpeg's own MPEG-4 encoder), so its DLLs are LGPL. This project's own code is
-> MIT; the `cvvdp` library doesn't use FFmpeg at all.
-
-**The first build is slow too.** Halide compiles every pipeline ahead of time, for 8-bit and
-16-bit input (and for RGB, float16 and float32 input too). The CPU pipelines take a few minutes each, and the CUDA ones take much longer (40
-minutes or more each). Later builds only rebuild the pipelines when the generators
-(`src/generators/`) change.
-
-### Build options
-
-Pass these to the configure step, e.g. `cmake --preset windows -DCVVDP_CUDA=OFF`:
-
-| Option               | Default | What it does |
-|----------------------|---------|--------------|
-| `CVVDP_CUDA`         | `ON` (`OFF` on macOS) | Also build the CUDA versions of the video pipelines. `OFF` gives a CPU-only program and a much shorter build. |
-| `CVVDP_METAL`        | `ON` on macOS, else `OFF` | Also build the Metal versions of the video pipelines, for the Mac's GPU (macOS only). Run them with `--device metal`. |
-| `CVVDP_CUDA_CAPABILITY` | `auto` | The NVIDIA compute capability the CUDA pipelines are built for, e.g. `61` (GTX 10-series), `86` (A10, RTX 30-series), `90` (H100). `auto` uses this machine's GPU, or `61` if it has none. The program runs on GPUs of that capability or newer only. |
-| `CVVDP_VULKAN`       | `OFF`   | Also build Vulkan versions of the video pipelines (experimental), for any GPU with a Vulkan 1.3 driver, e.g. AMD or Intel. Run them with `--device vulkan`; `auto` tries CUDA first. |
-| `CVVDP_HEATMAP`      | `ON`    | Build the heatmap pipelines, for `--heatmap` (on the CPU and every GPU API that's on). `OFF` gives a shorter build, and `--heatmap` is then an error. |
-| `CVVDP_PROFILE`      | `OFF`   | Build the video pipelines with Halide's profiler, which prints where the time goes when the program exits. |
-
-### Troubleshooting
-
-- **`'cmake' is not recognized`.** The venv isn't active in this command prompt: run
-  `.venv\Scripts\activate` in the repository folder.
-- **`No Python venv at …` or `The venv … has no halide package`.** Make the venv and install the
-  requirements, as in step 3.
-- **`No vcpkg at …`.** Clone vcpkg into `.vcpkg`, as in step 3.
-- **The build fails with `MSB8066` (“batch label VCEnd”).** This usually means the temporary
-  folder's drive is full: the Halide generators write large temporary files. Free some space on it,
-  or set `TEMP` and `TMP` to a folder on a drive with more room before building.
-
 ## Building on Linux
 
 Tested on **Ubuntu 24.04**. Other distributions need the same packages, under their own names.
@@ -164,8 +65,8 @@ Ubuntu doesn't have, comes from pip, into a venv in the repository folder.
 - **FFmpeg** 6 or newer, **libpng** and **libjpeg** development
   packages, found with **pkg-config**.
 - **Python 3.12 or newer** with `venv` (Ubuntu 24.04's Python is 3.12), for Halide 22.1.0.
-- For the GPU version, an NVIDIA GPU and its driver, as on Windows. The CUDA toolkit is *not*
-  needed.
+- For the GPU version, an **NVIDIA GPU** of compute capability 6.1 or newer (GTX 10-series or
+  later) and its driver. The CUDA toolkit is *not* needed: Halide generates the GPU code itself.
 
 ### 2. Install the packages
 
@@ -204,15 +105,15 @@ cmake --build --preset linux-release --parallel $(nproc)
 ```
 
 The program is `build-linux/cvvdp-halide`. `$(nproc)` is the number of CPU cores, so that many
-build steps run at once. The [build options](#build-options) are the same as on Windows, e.g.
+build steps run at once. The [build options](#build-options) go on the configure step, e.g.
 `cmake --preset linux -DCVVDP_HEATMAP=OFF`.
 
-**The first build is slow**, as on Windows: each pipeline is built on a single core, so more
-cores only let more pipelines build side by side. On a 30-core cloud machine it took about 2
+**The first build is slow.** Halide compiles every pipeline ahead of time, each on a single core,
+so more cores only let more pipelines build side by side. On a 30-core cloud machine it took about 2
 hours, most of it for the last CUDA pipeline (`cvvdp_frame_heatmap_cuda`, ~1 hour more than the
 others); `-DCVVDP_HEATMAP=OFF` leaves it out.
 
-Run it as on Windows, with `/` in paths:
+Run it:
 
 ```bash
 build-linux/cvvdp-halide -t images/blurry_parrot.png -r images/parrot.jpg
@@ -242,10 +143,96 @@ That gives `bin/cvvdp-halide`, `lib/libcvvdp.so`, `include/cvvdp.h` and, in
   it), e.g. for 580: `sudo apt install libnvidia-gl-580-server` (or `libnvidia-gl-580` for the
   desktop driver).
 
+## Building on Windows
+
+### 1. Requirements
+
+- **Visual Studio 2026** with the *Desktop development with C++* workload.
+- **Git**.
+- **Python 3.12 or newer**, for the project's Python venv, with Halide 22.1.0 and CMake installed
+  in it (see `requirements.txt`).
+
+Everything else is set up inside the repository folder: the venv in `.venv`, and
+[vcpkg](https://vcpkg.io/), which builds the C libraries the program uses (FFmpeg, libpng,
+libjpeg-turbo; see `vcpkg.json`), in `.vcpkg`.
+- For the GPU version, an **NVIDIA GPU** of compute capability 6.1 or newer (GTX 10-series or
+  later) and its driver. The CUDA toolkit is *not* needed: Halide generates the GPU code itself.
+
+Run all the commands below in the **x64 Native Tools Command Prompt for VS 2026**.
+
+### 2. Install Python
+
+If you don't have Python 3.12 or newer, install it, e.g. with winget (or the installer from
+[python.org](https://www.python.org/downloads/windows/)):
+
+```bat
+winget install Python.Python.3.12
+```
+
+Open a new command prompt afterwards, so it finds `py` (the Python launcher, which comes with it).
+
+### 3. Get the code, vcpkg and the venv
+
+```bat
+git clone https://github.com/gfxdisp/ColorVideoVDP-halide.git
+cd ColorVideoVDP-halide
+git clone https://github.com/microsoft/vcpkg .vcpkg
+py -3.12 -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+- **vcpkg** goes into `.vcpkg` in the repository folder. The build uses it to install the C
+  libraries listed in `vcpkg.json`, at the versions fixed there (and downloads the vcpkg program
+  itself the first time); you don't install them yourself.
+- **The venv** goes into `.venv`, with Python 3.12 (`py -3.13` etc. for a newer one you have),
+  and Halide and CMake installed into it. The build finds Halide there by itself.
+- **Activating the venv** makes `cmake` mean the venv's CMake. Do it again (the last line) in each
+  new command prompt you build in.
+
+Both folders are ignored by git.
+
+### 4. Build
+
+From the repository folder, with the venv active:
+
+```bat
+cmake --preset windows
+cmake --build --preset release --parallel
+```
+
+The program is `build-win\\Release\\cvvdp-halide.exe`. vcpkg copies the DLLs it needs next to it.
+`--parallel` lets MSBuild build several pipelines at once, up to the number of CPU cores (without
+it, it builds them one at a time).
+
+**The first configure (`cmake --preset windows`) is slow**: vcpkg builds FFmpeg, libpng,
+libjpeg-turbo and OpenEXR, which takes a while. It keeps a copy in its cache (in `%LOCALAPPDATA%\vcpkg`), so other build folders, and later
+clones, reuse them instead of building them again.
+
+> **Licence note:** vcpkg builds FFmpeg without any GPL parts (no libx264: video heatmaps are
+> written with FFmpeg's own MPEG-4 encoder), so its DLLs are LGPL. This project's own code is
+> MIT; the `cvvdp` library doesn't use FFmpeg at all.
+
+**The first build is slow too.** Halide compiles every pipeline ahead of time, for 8-bit and
+16-bit input (and for RGB, float16 and float32 input too). The CPU pipelines take a few minutes each, and the CUDA ones take much longer (40
+minutes or more each). Later builds only rebuild the pipelines when the generators
+(`src/generators/`) change.
+
+### Troubleshooting
+
+- **`'cmake' is not recognized`.** The venv isn't active in this command prompt: run
+  `.venv\Scripts\activate` in the repository folder.
+- **`No Python venv at …` or `The venv … has no halide package`.** Make the venv and install the
+  requirements, as in step 3.
+- **`No vcpkg at …`.** Clone vcpkg into `.vcpkg`, as in step 3.
+- **The build fails with `MSB8066` (“batch label VCEnd”).** This usually means the temporary
+  folder's drive is full: the Halide generators write large temporary files. Free some space on it,
+  or set `TEMP` and `TMP` to a folder on a drive with more room before building.
+
 ## Building on macOS
 
 The packages come from [Homebrew](https://brew.sh/), and Halide 22 from pip, into a venv in the
-repository folder, as on Linux. A macOS build has the CPU and **Metal** (the Mac's GPU)
+repository folder. A macOS build has the CPU and **Metal** (the Mac's GPU)
 versions of the pipelines; CUDA is off by default.
 
 ### 1. Install the tools and packages
@@ -274,12 +261,27 @@ cmake --preset macos
 cmake --build --preset macos-release --parallel $(sysctl -n hw.ncpu)
 ```
 
-The program is `build-macos/cvvdp-halide`. The [build options](#build-options) are the same as on
-the other systems, e.g. `cmake --preset macos -DCVVDP_HEATMAP=OFF`. Videos run on the GPU
+The program is `build-macos/cvvdp-halide`. The [build options](#build-options) go on the configure
+step, e.g. `cmake --preset macos -DCVVDP_HEATMAP=OFF`. Videos run on the GPU
 through Metal by default (`--device metal`); `--device cpu` runs them on the CPU.
 
-To install, as on Linux: `cmake --install build-macos --prefix <folder>` gives `bin/`, `lib/`
+To install: `cmake --install build-macos --prefix <folder>` gives `bin/`, `lib/`
 (`libcvvdp.dylib`), `include/` and `share/cvvdp-halide/` (the JSON files).
+
+## Build options
+
+Pass these to the configure step on any system, e.g. `cmake --preset linux -DCVVDP_CUDA=OFF`
+(or `--preset windows`, `--preset macos`):
+
+| Option               | Default | What it does |
+|----------------------|---------|--------------|
+| `CVVDP_CUDA`         | `ON` (`OFF` on macOS) | Also build the CUDA versions of the video pipelines. `OFF` gives a CPU-only program and a much shorter build. |
+| `CVVDP_METAL`        | `ON` on macOS, else `OFF` | Also build the Metal versions of the video pipelines, for the Mac's GPU (macOS only). Run them with `--device metal`. |
+| `CVVDP_CUDA_CAPABILITY` | `auto` | The NVIDIA compute capability the CUDA pipelines are built for, e.g. `61` (GTX 10-series), `86` (A10, RTX 30-series), `90` (H100). `auto` uses this machine's GPU, or `61` if it has none. The program runs on GPUs of that capability or newer only. |
+| `CVVDP_VULKAN`       | `OFF`   | Also build Vulkan versions of the video pipelines (experimental), for any GPU with a Vulkan 1.3 driver, e.g. AMD or Intel. Run them with `--device vulkan`; `auto` tries CUDA first. |
+| `CVVDP_OPENCL`       | `OFF`   | Also build OpenCL versions of the video pipelines (experimental), for GPUs whose OpenCL driver has float16 (`cl_khr_fp16`), e.g. most AMD and Intel GPUs, but not NVIDIA's. Run them with `--device opencl`; `auto` tries them last. |
+| `CVVDP_HEATMAP`      | `ON`    | Build the heatmap pipelines, for `--heatmap` (on the CPU and every GPU API that's on). `OFF` gives a shorter build, and `--heatmap` is then an error. |
+| `CVVDP_PROFILE`      | `OFF`   | Build the video pipelines with Halide's profiler, which prints where the time goes when the program exits. |
 
 ## Usage
 
@@ -390,12 +392,14 @@ Videos run on the CPU or a GPU, chosen with `--device D`. Images always run on t
 
 | `--device` | Runs on |
 |------------|---------|
-| `auto` (default) | The first CUDA GPU if there is one, else the Mac's GPU through Metal, else a Vulkan GPU, else the CPU. |
+| `auto` (default) | The first CUDA GPU if there is one, else the Mac's GPU through Metal, else a Vulkan GPU, else an OpenCL GPU, else the CPU. |
 | `cpu` | The CPU. |
 | `cuda` | The first NVIDIA GPU (the same as `cuda:0`). |
 | `cuda:N` | NVIDIA GPU number `N`, counted from 0 as `nvidia-smi` numbers them, e.g. `cuda:1` for the second. |
 | `metal` | The Mac's GPU, through Metal (macOS builds). |
 | `vulkan` | The first GPU with a Vulkan 1.3 driver (needs a build with `-DCVVDP_VULKAN=ON`). Vulkan can't choose between several GPUs: Halide always uses the first one. |
+| `opencl` | The first OpenCL GPU (the same as `opencl:0`; needs a build with `-DCVVDP_OPENCL=ON`, and a GPU whose OpenCL has float16, so not NVIDIA's). |
+| `opencl:N` | OpenCL GPU number `N`, counted from 0, among the GPUs of the first OpenCL platform. |
 | `?` | Lists the devices this build can use on this machine, e.g. `Devices: cpu cuda:0 cuda:1 vulkan`. |
 
 **Output**
@@ -493,7 +497,7 @@ The arrays can be reused as soon as `push()` returns.
 | `fps` | frames per second; `0` for an image | `0` |
 | `display` | a display name (`cv.displays()` lists them), or a `DisplayModel` (see [Display models](#display-models)) | `"standard_4k"` |
 | `version` | the ColorVideoVDP version to compute: `"0.5.8"` or `"0.6.0"` | `"0.5.8"` |
-| `device` | `"auto"` (a GPU if there is one, else the CPU), `"cpu"`, `"cuda"`, `"cuda:N"` (NVIDIA GPU number N), `"metal"`, `"vulkan"`; `cv.devices()` lists this machine's. Images always run on the CPU. | `"auto"` |
+| `device` | `"auto"` (a GPU if there is one, else the CPU), `"cpu"`, `"cuda"`, `"cuda:N"` (NVIDIA GPU number N), `"metal"`, `"vulkan"`, `"opencl"`, `"opencl:N"`; `cv.devices()` lists this machine's. Images always run on the CPU. | `"auto"` |
 | `heatmap` | `None`, `"raw"`, `"threshold"` (0-1 JOD) or `"supra-threshold"` (0-3 JOD) | `None` |
 | `temporal_padding` | how the frames before the first are filled: `None` (the version's), `"replicate"` or `"symmetric"` | `None` |
 | `full_screen_resize` | scale the frames to the display's resolution with this filter: `None`, `"nearest"`, `"bilinear"`, `"bicubic"` or `"area"` | `None` |

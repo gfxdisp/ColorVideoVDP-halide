@@ -269,7 +269,8 @@ class Session:
         pycvvdp's cvvdp_parameters.json (0.6.0, which config_paths can
         replace) or cvvdp_parameters-0_5_8.json, next to the library.
     device: "auto" (default: a GPU if there is one), "cpu", "cuda",
-        "cuda:N", "metal" or "vulkan". Images always run on the CPU.
+        "cuda:N", "metal", "vulkan", "opencl" or "opencl:N". Images always
+        run on the CPU.
     heatmap: None, "raw", "threshold" or "supra-threshold".
     temporal_padding: None (the version's), "replicate" or "symmetric".
     full_screen_resize: None, or "nearest", "bilinear", "bicubic", "area":

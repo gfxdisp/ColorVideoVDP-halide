@@ -211,10 +211,11 @@ void print_usage() {
                  "  --frame-q FILE   also save each frame's Q (before pooling over\n"
                  "                   frames) to FILE, one per line\n"
                  "  --device D       where to run videos: auto (a GPU if there is one:\n"
-                 "                   CUDA, then Metal, then Vulkan; else the CPU), cpu, cuda\n"
-                 "                   (= cuda:0), cuda:N (CUDA GPU N, numbered from 0 as\n"
-                 "                   nvidia-smi does), metal (the Mac's GPU) or vulkan\n"
-                 "                   (the first GPU) (default auto); '?'\n"
+                 "                   CUDA, then Metal, then Vulkan, then OpenCL; else the\n"
+                 "                   CPU), cpu, cuda (= cuda:0), cuda:N (CUDA GPU N,\n"
+                 "                   numbered from 0 as nvidia-smi does), metal (the Mac's\n"
+                 "                   GPU), vulkan (the first GPU), opencl (= opencl:0) or\n"
+                 "                   opencl:N (OpenCL GPU N, from 0) (default auto); '?'\n"
                  "                   lists them. Images always run on the CPU\n"
                  "  -v, --verbose    also print details (the inputs, temporal filter and\n"
                  "                   bands) and, for videos, where the time goes: set-up,\n"
@@ -506,8 +507,14 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
             options.frame_q_path = value;
         } else if (arg == "--device") {
             // cuda:N picks a CUDA GPU by number (from 0, as nvidia-smi
-            // numbers them); plain cuda is cuda:0.
-            const std::string gpu_number = value.rfind("cuda:", 0) == 0 ? value.substr(5) : "";
+            // numbers them), opencl:N an OpenCL GPU; plain cuda is cuda:0,
+            // and plain opencl is opencl:0.
+            std::string gpu_number;
+            if (value.rfind("cuda:", 0) == 0) {
+                gpu_number = value.substr(5);
+            } else if (value.rfind("opencl:", 0) == 0) {
+                gpu_number = value.substr(7);
+            }
             if (value == "?") {
                 options.list_devices = true;
             } else if (!gpu_number.empty() && gpu_number.size() <= 3 &&
@@ -521,11 +528,12 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
                              "first one); use --device vulkan\n");
                 return std::nullopt;
             } else if (value == "auto" || value == "cpu" || value == "cuda" || value == "metal" ||
-                       value == "vulkan") {
+                       value == "vulkan" || value == "opencl") {
                 options.device = value;
             } else {
                 std::fprintf(stderr, "error: unknown device '%s' (auto, cpu, cuda, cuda:N, "
-                             "metal or vulkan; '?' lists them)\n\n", value.c_str());
+                             "metal, vulkan, opencl or opencl:N; '?' lists them)\n\n",
+                             value.c_str());
                 print_usage();
                 return std::nullopt;
             }
