@@ -18,8 +18,8 @@
 namespace cvvdp {
 
 // How the frames before the first one are filled in for the temporal filters.
-enum class TemporalPadding {
-    Replicate,  // repeat frame 0 ("repeat" in the JSON)
+enum class TempPadding {
+    Replicate,  // repeat frame 0 ("replicate" in the JSON)
     Symmetric,  // mirror the start: frame -k is frame k
 };
 
@@ -69,7 +69,7 @@ struct VersionParams {
     // true: test and reference use the reference's luminance adaptation
     // (0.5.8); false: each uses its own (0.6.0).
     bool lum_adapt_reference;
-    TemporalPadding temporal_padding;
+    TempPadding temp_padding;
     // The spatial bands' peak frequencies (the official's old_band_peaks):
     // true: the original paper's formula (0.5.8); false: 0.6.0's table of
     // measured peaks. See band_frequencies() in bands.h.

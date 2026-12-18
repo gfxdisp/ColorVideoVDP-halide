@@ -499,7 +499,7 @@ The arrays can be reused as soon as `push()` returns.
 | `version` | the ColorVideoVDP version to compute: `"0.5.8"` or `"0.6.0"` | `"0.5.8"` |
 | `device` | `"auto"` (a GPU if there is one, else the CPU), `"cpu"`, `"cuda"`, `"cuda:N"` (NVIDIA GPU number N), `"metal"`, `"vulkan"`, `"opencl"`, `"opencl:N"`; `cvh.devices()` lists this machine's. Images always run on the CPU. | `"auto"` |
 | `heatmap` | `None`, `"raw"`, `"threshold"` (0-1 JOD) or `"supra-threshold"` (0-3 JOD) | `None` |
-| `temporal_padding` | how the frames before the first are filled: `None` (the version's), `"replicate"` or `"symmetric"` | `None` |
+| `temp_padding` | how the frames before the first are filled: `None` (the version's), `"replicate"` or `"symmetric"` | `None` |
 | `full_screen_resize` | scale the frames to the display's resolution with this filter: `None`, `"nearest"`, `"bilinear"`, `"bicubic"` or `"area"` | `None` |
 | `config_paths` | files and folders where `display_models.json`, `color_spaces.json` (when `display` is a name) and `cvvdp_parameters.json` are looked for before the library's, as the program's `--config-paths` | `None` |
 

@@ -76,7 +76,7 @@ RGB2XYZ = {
 }
 EOTF_SRGB, EOTF_PQ, EOTF_HLG, EOTF_LINEAR, EOTF_GAMMA = 0, 1, 2, 3, 4
 
-# cvvdp_temporal_padding, cvvdp_heatmap_type, cvvdp_resize
+# cvvdp_temp_padding, cvvdp_heatmap_type, cvvdp_resize
 PADDING = {None: 0, "replicate": 1, "symmetric": 2}
 HEATMAP = {None: 0, "none": 0, "raw": 1, "threshold": 2, "supra-threshold": 3}
 RESIZE = {None: 0, "none": 0, "nearest": 1, "bilinear": 2, "bicubic": 3, "area": 4}
@@ -113,7 +113,7 @@ class ConfigStruct(ctypes.Structure):
         ("version", ctypes.c_char_p),
         ("config_paths", ctypes.POINTER(ctypes.c_char_p)),
         ("display", ctypes.POINTER(DisplayModelStruct)),
-        ("temporal_padding", ctypes.c_int),
+        ("temp_padding", ctypes.c_int),
         ("full_screen_resize", ctypes.c_int),
         ("heatmap", ctypes.c_int),
         ("distogram", ctypes.c_int),

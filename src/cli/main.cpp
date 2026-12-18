@@ -129,7 +129,7 @@ struct Options {
     bool interactive = false;     // -i: read further command lines from the input
     // Overrides (0 / default: the display's, video's or version's own value).
     double pix_per_deg = 0.0;                                       // --pix-per-deg
-    cvvdp_temporal_padding temp_padding = CVVDP_PADDING_DEFAULT;    // --temp-padding
+    cvvdp_temp_padding temp_padding = CVVDP_PADDING_DEFAULT;    // --temp-padding
     std::optional<double> fps;                                      // --fps (videos)
     // --frames first:step:last: which frames of image sequences to compare
     // (as the official, videos and single images ignore it). Unset: all.
@@ -622,7 +622,7 @@ cvvdp_config make_config(const Options &options, cvvdp_display_model &display,
     }
     config.display = &display;
     config.config_paths = paths.data();
-    config.temporal_padding = options.temp_padding;
+    config.temp_padding = options.temp_padding;
     config.full_screen_resize = options.resize;
     config.heatmap = options.heatmap;
     config.distogram = options.distogram ? 1 : 0;

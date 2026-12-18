@@ -272,7 +272,7 @@ class Session:
         "cuda:N", "metal", "vulkan", "opencl" or "opencl:N". Images always
         run on the CPU.
     heatmap: None, "raw", "threshold" or "supra-threshold".
-    temporal_padding: None (the version's), "replicate" or "symmetric".
+    temp_padding: None (the version's), "replicate" or "symmetric".
     full_screen_resize: None, or "nearest", "bilinear", "bicubic", "area":
         frames are scaled to the display's resolution (--full-screen-resize), so test
         and reference can have different sizes.
@@ -282,7 +282,7 @@ class Session:
     """
 
     def __init__(self, test_format, ref_format, fps=0, display="standard_4k", version=None,
-                 device="auto", heatmap=None, temporal_padding=None,
+                 device="auto", heatmap=None, temp_padding=None,
                  full_screen_resize=None, config_paths=None):
         self._handle = None
         if not isinstance(test_format, Format) or not isinstance(ref_format, Format):
@@ -293,8 +293,8 @@ class Session:
                                  "frame at a time (predict() takes whole videos)")
         if heatmap not in _lib.HEATMAP:
             raise ValueError(f"heatmap {heatmap!r}: None, 'raw', 'threshold' or 'supra-threshold'")
-        if temporal_padding not in _lib.PADDING:
-            raise ValueError(f"temporal_padding {temporal_padding!r}: None, 'replicate' or "
+        if temp_padding not in _lib.PADDING:
+            raise ValueError(f"temp_padding {temp_padding!r}: None, 'replicate' or "
                              "'symmetric'")
         if full_screen_resize not in _lib.RESIZE:
             raise ValueError(f"full_screen_resize {full_screen_resize!r}: None, 'nearest', "
@@ -321,7 +321,7 @@ class Session:
         # Kept until the session is open (the library reads them then).
         paths, keep_paths = _lib.path_list(config_paths)
         config.config_paths = paths
-        config.temporal_padding = _lib.PADDING[temporal_padding]
+        config.temp_padding = _lib.PADDING[temp_padding]
         config.full_screen_resize = _lib.RESIZE[full_screen_resize]
         config.heatmap = _lib.HEATMAP[heatmap]
         config.distogram = 1  # for stats' Q_per_ch and rho_band
@@ -470,7 +470,7 @@ def predict(test, ref, test_format, ref_format, fps=0, **options):
         without for one image (e.g. "HWC"). Both must have the same number of
         frames.
     fps: frames per second; 0 (the default) for an image.
-    options: as Session's (display, version, device, heatmap, temporal_padding,
+    options: as Session's (display, version, device, heatmap, temp_padding,
         full_screen_resize, config_paths).
     """
     test_view = _arrays.describe(test, "test")

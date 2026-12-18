@@ -159,19 +159,19 @@ bool read_parameters(const Json &json, const std::string &path, VersionParams &o
         !r.flag("old_band_peaks", p.old_band_peaks, false)) {
         return false;
     }
-    // The temporal padding: the file's "temporal_padding" ("repeat" is
-    // pycvvdp's "replicate"); symmetric if it has none, pycvvdp's default.
+    // The temporal padding: the file's "temp_padding", as pycvvdp reads it;
+    // symmetric if it has none, pycvvdp's default.
     std::string padding;
-    if (!r.text("temporal_padding", padding, "symmetric")) {
+    if (!r.text("temp_padding", padding, "symmetric")) {
         return false;
     }
-    if (padding == "repeat" || padding == "replicate") {
-        p.temporal_padding = TemporalPadding::Replicate;
+    if (padding == "replicate") {
+        p.temp_padding = TempPadding::Replicate;
     } else if (padding == "symmetric") {
-        p.temporal_padding = TemporalPadding::Symmetric;
+        p.temp_padding = TempPadding::Symmetric;
     } else {
-        return r.fail("temporal_padding \"" + padding + "\" isn't supported (\"repeat\", "
-                      "\"replicate\" or \"symmetric\")");
+        return r.fail("temp_padding \"" + padding + "\" isn't supported (\"replicate\" or "
+                      "\"symmetric\")");
     }
 
     // What's fixed in the pipelines.

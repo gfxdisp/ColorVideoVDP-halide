@@ -79,10 +79,10 @@ int symmetric_frame_index(int frame_index, int frame_count) {
 }
 
 std::vector<int> padding_frame_sources(int filter_length, int frames_decoded,
-                                       TemporalPadding padding) {
+                                       TempPadding padding) {
     std::vector<int> sources;
     for (int k = filter_length - 1; k >= 1; k--) {
-        sources.push_back(padding == TemporalPadding::Symmetric
+        sources.push_back(padding == TempPadding::Symmetric
                               ? symmetric_frame_index(-k, frames_decoded)
                               : 0);
     }

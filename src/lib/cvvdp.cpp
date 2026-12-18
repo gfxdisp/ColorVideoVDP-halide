@@ -987,7 +987,7 @@ struct cvvdp_session {
     cvvdp::VersionParams version;  // read from its file when the session opened
     std::string display_name;
     cvvdp::DisplayParams display{};
-    cvvdp::TemporalPadding padding = cvvdp::TemporalPadding::Replicate;
+    cvvdp::TempPadding padding = cvvdp::TempPadding::Replicate;
     // Each side's resize (a cvvdp::ResizeMode value): None if its frames
     // already have the size compared at.
     int test_resize = static_cast<int>(cvvdp::ResizeMode::None);
@@ -1363,7 +1363,7 @@ std::string session_info(const cvvdp_session &s) {
         std::snprintf(line, sizeof(line),
                       "Compared at %g fps; temporal filter: %d frames, %s padding; ring buffers "
                       "%.1f MB\n", s.fps, s.fl,
-                      s.padding == cvvdp::TemporalPadding::Symmetric ? "symmetric" : "replicate",
+                      s.padding == cvvdp::TempPadding::Symmetric ? "symmetric" : "replicate",
                       s.rings->megabytes());
         info += line;
     }
@@ -1460,7 +1460,7 @@ void cvvdp_config_init(cvvdp_config *config) {
     config->version = kDefaultVersion;
     config->display = nullptr;
     config->config_paths = nullptr;
-    config->temporal_padding = CVVDP_PADDING_DEFAULT;
+    config->temp_padding = CVVDP_PADDING_DEFAULT;
     config->full_screen_resize = CVVDP_RESIZE_NONE;
     config->heatmap = CVVDP_HEATMAP_NONE;
     config->distogram = 0;
@@ -1554,10 +1554,10 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
     if (check_display(display) != CVVDP_OK) {
         return nullptr;
     }
-    if (c.temporal_padding < CVVDP_PADDING_DEFAULT || c.temporal_padding > CVVDP_PADDING_SYMMETRIC ||
+    if (c.temp_padding < CVVDP_PADDING_DEFAULT || c.temp_padding > CVVDP_PADDING_SYMMETRIC ||
         c.full_screen_resize < CVVDP_RESIZE_NONE || c.full_screen_resize > CVVDP_RESIZE_AREA ||
         c.heatmap < CVVDP_HEATMAP_NONE || c.heatmap > CVVDP_HEATMAP_SUPRA_THRESHOLD) {
-        fail(CVVDP_ERROR_ARGUMENT, "the config's temporal_padding, full_screen_resize or heatmap "
+        fail(CVVDP_ERROR_ARGUMENT, "the config's temp_padding, full_screen_resize or heatmap "
              "is unknown");
         return nullptr;
     }
@@ -1590,10 +1590,10 @@ cvvdp_session *cvvdp_session_open(const cvvdp_config *config, const cvvdp_format
     s->version = version;
     s->display_name = display.name != nullptr ? display.name : "custom";
     s->display = cvvdp::display_params(display);
-    s->padding = c.temporal_padding == CVVDP_PADDING_DEFAULT ? version.temporal_padding
-                 : c.temporal_padding == CVVDP_PADDING_SYMMETRIC
-                     ? cvvdp::TemporalPadding::Symmetric
-                     : cvvdp::TemporalPadding::Replicate;
+    s->padding = c.temp_padding == CVVDP_PADDING_DEFAULT ? version.temp_padding
+                 : c.temp_padding == CVVDP_PADDING_SYMMETRIC
+                     ? cvvdp::TempPadding::Symmetric
+                     : cvvdp::TempPadding::Replicate;
     s->heatmap = c.heatmap;
     s->distogram = c.distogram != 0;
     s->preview = c.display_preview != 0;

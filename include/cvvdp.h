@@ -280,12 +280,12 @@ CVVDP_API cvvdp_status cvvdp_display_model_init(cvvdp_display_model *display, co
 /* ---- The config ---------------------------------------------------------------------- */
 
 /* How the frames before the first are filled for the temporal filters. */
-typedef enum cvvdp_temporal_padding {
-    CVVDP_PADDING_DEFAULT = 0,   /* the version's parameter file's (temporal_padding):
+typedef enum cvvdp_temp_padding {
+    CVVDP_PADDING_DEFAULT = 0,   /* the version's parameter file's (temp_padding):
                                     0.5.8 replicate, 0.6.0 symmetric */
     CVVDP_PADDING_REPLICATE,
     CVVDP_PADDING_SYMMETRIC
-} cvvdp_temporal_padding;
+} cvvdp_temp_padding;
 
 /* The heatmap's look (as the program's --heatmap). */
 typedef enum cvvdp_heatmap_type {
@@ -339,7 +339,7 @@ typedef struct cvvdp_config {
                                          see cvvdp_display_model_init */
     const cvvdp_display_model *display;  /* NULL (default): "standard_4k", read from the
                                             display files (see config_paths) */
-    cvvdp_temporal_padding temporal_padding;  /* --temp-padding; default: the version's */
+    cvvdp_temp_padding temp_padding;  /* --temp-padding; default: the version's */
     cvvdp_resize full_screen_resize;  /* default CVVDP_RESIZE_NONE; otherwise frames whose
                                          size differs from the display's are scaled to it */
 

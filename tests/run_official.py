@@ -10,9 +10,10 @@ that pycvvdp is the one imported. Not meant to be run by hand, but it can be:
 
 --metric picks the version: 0.6.0 is pycvvdp.cvvdp, 0.5.8 pycvvdp.cvvdp_0_5_8.
 0.5.8 runs with replicate temporal padding (unless --temp-padding says
-otherwise), as its parameter file says ("temporal_padding": "repeat"):
-dev_0_6_0's load_config looks for a "temp_padding" key instead, so on its
-own it uses symmetric padding for both versions.
+otherwise), as its parameter file intends: at the pinned commit, the file
+gives the padding under an older key name, which load_config doesn't read (it reads
+"temp_padding"), so on its own it uses symmetric padding for both versions.
+pycvvdp renamed the key to "temp_padding" in e751b76 (15 Dec).
 
 --fix-pyramid patches gausspyr_reduce's right-edge bug, in memory only (see
 compare_pyramid.py): the 0.5.7 release on PyPI has the bug; the official

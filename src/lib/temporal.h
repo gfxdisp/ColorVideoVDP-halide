@@ -35,7 +35,7 @@ int symmetric_frame_index(int frame_index, int frame_count);
 // (With fl frames, symmetric padding gives frame k for padding frame -k
 // whatever the true length, so the rest of the video isn't needed.)
 std::vector<int> padding_frame_sources(int filter_length, int frames_decoded,
-                                       TemporalPadding padding);
+                                       TempPadding padding);
 
 // The ring buffers' sample type (and images' A, RG, YV): 16-bit float (half
 // the memory of 32-bit; the metric pipelines convert each sample back to
