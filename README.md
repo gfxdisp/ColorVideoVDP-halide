@@ -451,14 +451,14 @@ It isn't a copy of PyTorch cvvdp's interface: it follows the C API.
 **Formats.** Each side's frames are described by a `Format`, with every field given:
 
 ```python
-import cvvdp_halide as cv
+import cvvdp_halide as cvh
 
 # dims: what each array dimension is (H height, W width, C channel, F frame)
-test_format = cv.Format("HWC", 1920, 1080, cv.UINT, 8)      # numpy / Pillow images
-ref_format = cv.Format("CHW", 1920, 1080, cv.FLOAT, 32)     # torch, float32 0..1
+test_format = cvh.Format("HWC", 1920, 1080, cvh.UINT, 8)      # numpy / Pillow images
+ref_format = cvh.Format("CHW", 1920, 1080, cvh.FLOAT, 32)     # torch, float32 0..1
 ```
 
-The sample types are `cv.UINT` (8 or 16 bits, display-encoded, full range) and `cv.FLOAT` (16 or
+The sample types are `cvh.UINT` (8 or 16 bits, display-encoded, full range) and `cvh.FLOAT` (16 or
 32 bits: display-encoded 0 to 1, or linear cd/m^2 for a display with a linear EOTF, as
 pycvvdp takes floats). Test and reference may differ in dims and sample type, and in size with `full_screen_resize`. Frames that
 aren't interleaved RGB (e.g. C x H x W) are copied into interleaved order by the library; GPU
@@ -468,21 +468,21 @@ tensors are copied to the CPU first.
 returns the score:
 
 ```python
-jod, stats = cv.predict(test, ref, test_format, ref_format)
+jod, stats = cvh.predict(test, ref, test_format, ref_format)
 ```
 
 `jod` is the score, a float: 10 means no visible difference, and lower means more visible.
 `stats` holds the details behind it ([below](#the-details-stats)).
 
 For a video, the arrays have a frame dimension: put F in the formats' dims (e.g. `"FHWC"`), and
-give the frame rate, e.g. `cv.predict(test, ref, test_format, ref_format, fps=30)`.
+give the frame rate, e.g. `cvh.predict(test, ref, test_format, ref_format, fps=30)`.
 
 **Streaming, one frame pair at a time:** for videos that don't fit in memory, a `Session`
 is one comparison, fed a frame pair at a time (each array one frame, as `test_format` and
 `ref_format` describe):
 
 ```python
-with cv.Session(test_format, ref_format, fps=30) as session:
+with cvh.Session(test_format, ref_format, fps=30) as session:
     for test_frame, ref_frame in pairs:      # e.g. from a video decoder
         session.push(test_frame, ref_frame)
     jod, stats = session.finish()
@@ -495,9 +495,9 @@ The arrays can be reused as soon as `push()` returns.
 | Argument | Values | Default |
 |----------|--------|---------|
 | `fps` | frames per second; `0` for an image | `0` |
-| `display` | a display name (`cv.displays()` lists them), or a `DisplayModel` (see [Display models](#display-models)) | `"standard_4k"` |
+| `display` | a display name (`cvh.displays()` lists them), or a `DisplayModel` (see [Display models](#display-models)) | `"standard_4k"` |
 | `version` | the ColorVideoVDP version to compute: `"0.5.8"` or `"0.6.0"` | `"0.5.8"` |
-| `device` | `"auto"` (a GPU if there is one, else the CPU), `"cpu"`, `"cuda"`, `"cuda:N"` (NVIDIA GPU number N), `"metal"`, `"vulkan"`, `"opencl"`, `"opencl:N"`; `cv.devices()` lists this machine's. Images always run on the CPU. | `"auto"` |
+| `device` | `"auto"` (a GPU if there is one, else the CPU), `"cpu"`, `"cuda"`, `"cuda:N"` (NVIDIA GPU number N), `"metal"`, `"vulkan"`, `"opencl"`, `"opencl:N"`; `cvh.devices()` lists this machine's. Images always run on the CPU. | `"auto"` |
 | `heatmap` | `None`, `"raw"`, `"threshold"` (0-1 JOD) or `"supra-threshold"` (0-3 JOD) | `None` |
 | `temporal_padding` | how the frames before the first are filled: `None` (the version's), `"replicate"` or `"symmetric"` | `None` |
 | `full_screen_resize` | scale the frames to the display's resolution with this filter: `None`, `"nearest"`, `"bilinear"`, `"bicubic"` or `"area"` | `None` |
@@ -506,7 +506,7 @@ The arrays can be reused as soon as `push()` returns.
 For example, a 60 fps video on an HDR display, with pycvvdp 0.6.0, on the second NVIDIA GPU:
 
 ```python
-jod, stats = cv.predict(test, ref, test_format, ref_format, fps=60,
+jod, stats = cvh.predict(test, ref, test_format, ref_format, fps=60,
                         display="standard_hdr_pq", version="0.6.0", device="cuda:1")
 ```
 
@@ -534,7 +534,7 @@ from PIL import Image
 def save(h):
     Image.frombytes("RGB", (h.width, h.height), h.rgb).save(f"heatmap_{h.frame:04d}.png")
 
-with cv.Session(test_format, ref_format, fps=30, heatmap="threshold") as session:
+with cvh.Session(test_format, ref_format, fps=30, heatmap="threshold") as session:
     for test_frame, ref_frame in pairs:
         for h in session.push(test_frame, ref_frame):  # the frames that became ready (maybe none)
             save(h)
@@ -553,16 +553,16 @@ default); otherwise opening the session raises `CvvdpError`.
 Display models mirror the C API's struct, with pycvvdp's field names:
 
 ```python
-d = cv.DisplayModel("standard_hdr_pq")              # or DisplayModel(name, config_paths=[...])
+d = cvh.DisplayModel("standard_hdr_pq")              # or DisplayModel(name, config_paths=[...])
 d.max_luminance = 4000
 d.E_ambient = 50
-jod, stats = cv.predict(test, ref, test_format, ref_format, display=d)
-cv.displays()      # the display names; cv.versions(), cv.devices()
+jod, stats = cvh.predict(test, ref, test_format, ref_format, display=d)
+cvh.displays()      # the display names; cvh.versions(), cvh.devices()
 ```
 
 A display's colour space comes from `color_spaces.json`: its EOTF, and its primaries as
 `d.rgb2xyz` (linear RGB to XYZ), so any of the file's colour spaces with RGB primaries works
-(sRGB, BT.2020, Display P3, Adobe RGB, ...). `d.colorspace = cv.BT709` or `cv.BT2020` sets those
+(sRGB, BT.2020, Display P3, Adobe RGB, ...). `d.colorspace = cvh.BT709` or `cvh.BT2020` sets those
 primaries. `d.exposure` multiplies the linear colour before the display's limits, as pycvvdp's
 `exposure` (a display in `display_models.json` can set it; default 1). As in pycvvdp, an `EOTF`
 key in a display's entry isn't used: the EOTF comes from its colour space.
@@ -574,21 +574,21 @@ on the PATH) once, and sends it a command line per `predict()`. The keyword argu
 program's options, without dashes and with `_` for `-`:
 
 ```python
-with cv.CLISession() as session:
+with cvh.CLISession() as session:
     jod = session.predict("test.mp4", "ref.mp4", display="standard_fhd", metric="0.6.0")
 ```
 
-It returns the JOD as a float, and raises `cv.CvvdpError` with the program's error message if the
+It returns the JOD as a float, and raises `cvh.CvvdpError` with the program's error message if the
 program fails, or if it isn't found.
 
 For a quick score, `predict_files()` does the same on one session shared by every call, started by
 the first (so later calls don't start the program again) and ended when Python exits:
 
 ```python
-jod = cv.predict_files("test.mp4", "ref.mp4", display="standard_fhd")
+jod = cvh.predict_files("test.mp4", "ref.mp4", display="standard_fhd")
 ```
 
-Errors from the library raise `cv.CvvdpError`, with the library's message and its `status`
+Errors from the library raise `cvh.CvvdpError`, with the library's message and its `status`
 (e.g. `"ERROR_ARGUMENT"`).
 
 `tests/compare_python.py build-win/Release/cvvdp.dll` checks the interface against pycvvdp, for

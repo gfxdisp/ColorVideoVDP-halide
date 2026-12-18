@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.28)
+# vcpkg's FindFFMPEG passes NAMES "": the same either way, but CMake 3.31+
+# warns unless it's told which behaviour to use.
+if (POLICY CMP0174)
+  cmake_policy(SET CMP0174 NEW)
+endif ()
 # The Windows preset uses vcpkg from .vcpkg in this folder (see README.md);
 # say how to get it if it's missing (before project(), which loads it).
 if (CMAKE_TOOLCHAIN_FILE AND NOT EXISTS "${CMAKE_TOOLCHAIN_FILE}")
@@ -557,9 +562,11 @@ else ()
   target_compile_options(api_check PRIVATE -Wall -Wextra)
   target_link_libraries(api_check PRIVATE m)  # fabs, isnan
 endif ()
-file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/api_check")
+# Its files go in api_check_work: not api_check, which on Linux and macOS is
+# the program itself.
+file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/api_check_work")
 add_test(NAME library_api_matches_program
-         COMMAND api_check $<TARGET_FILE:cvvdp-halide> "${CMAKE_BINARY_DIR}/api_check")
+         COMMAND api_check $<TARGET_FILE:cvvdp-halide> "${CMAKE_BINARY_DIR}/api_check_work")
 
 add_test(NAME missing_ref_is_an_error COMMAND cvvdp-halide --test images/parrot.jpg
          WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})

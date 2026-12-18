@@ -253,13 +253,13 @@ def make_cases(work_dir):
     return cases
 
 
-def format_for(cv, array, dims):
+def format_for(cvh, array, dims):
     """The bindings' Format for an array (numpy or torch) laid out as dims."""
     shape = dict(zip(dims, array.shape))
     dtype = str(array.dtype).replace("torch.", "")
-    sample_type, bits = {"uint8": (cv.UINT, 8), "uint16": (cv.UINT, 16),
-                         "float16": (cv.FLOAT, 16), "float32": (cv.FLOAT, 32)}[dtype]
-    return cv.Format(dims, shape["W"], shape["H"], sample_type, bits)
+    sample_type, bits = {"uint8": (cvh.UINT, 8), "uint16": (cvh.UINT, 16),
+                         "float16": (cvh.FLOAT, 16), "float32": (cvh.FLOAT, 32)}[dtype]
+    return cvh.Format(dims, shape["W"], shape["H"], sample_type, bits)
 
 
 # ---- The checks --------------------------------------------------------------------------
@@ -282,7 +282,7 @@ def main():
     import numpy as np
     import torch
     from PIL import Image
-    import cvvdp_halide as cv
+    import cvvdp_halide as cvh
 
     args.work_dir.mkdir(parents=True, exist_ok=True)
     exe = args.exe or args.library.resolve().parent / "cvvdp-halide.exe"
@@ -306,13 +306,13 @@ def main():
                  ref=c["official_ref_path"], dims=c["official_dims"], config=c["config"])
             for c in cases if c["version"] == version], args.work_dir))
 
-    print(f"Library: {args.library}; devices: {' '.join(cv.devices())}")
+    print(f"Library: {args.library}; devices: {' '.join(cvh.devices())}")
     print(f"{'case':<36} {'bindings':>9} {'official':>9} {'diff':>10}")
     for case in cases:
-        tf = format_for(cv, case["test"], case["test_dims"])
-        rf = format_for(cv, case["ref"], case["ref_dims"])
+        tf = format_for(cvh, case["test"], case["test_dims"])
+        rf = format_for(cvh, case["ref"], case["ref_dims"])
         config_paths = [case["config"]] if case["config"] else None
-        jod, stats = cv.predict(case["test"], case["ref"], tf, rf, fps=case["fps"],
+        jod, stats = cvh.predict(case["test"], case["ref"], tf, rf, fps=case["fps"],
                                 display=case["display"], config_paths=config_paths,
                                 version=RELEASE[case["version"]],
                                 full_screen_resize=case["full_screen_resize"])
@@ -324,11 +324,11 @@ def main():
             extra = f"  stats: size {stats['width']}x{stats['height']}, not {size[0]}x{size[1]}"
         if case["fps"] > 0:
             # The same video pushed frame by frame must give the same JOD.
-            frame_tf = cv.Format(tf.dims.replace("F", ""), tf.width, tf.height, tf.sample_type,
+            frame_tf = cvh.Format(tf.dims.replace("F", ""), tf.width, tf.height, tf.sample_type,
                                  tf.bit_depth)
-            frame_rf = cv.Format(rf.dims.replace("F", ""), rf.width, rf.height, rf.sample_type,
+            frame_rf = cvh.Format(rf.dims.replace("F", ""), rf.width, rf.height, rf.sample_type,
                                  rf.bit_depth)
-            with cv.Session(frame_tf, frame_rf, fps=case["fps"], display=case["display"],
+            with cvh.Session(frame_tf, frame_rf, fps=case["fps"], display=case["display"],
                             config_paths=config_paths, version=RELEASE[case["version"]],
                             full_screen_resize=case["full_screen_resize"]) as session:
                 for f in range(case["test"].shape[0]):
@@ -409,11 +409,11 @@ def main():
     failures += not ok
     print(f"program, different sizes without a resize: refused  {'ok' if ok else 'FAIL'}")
     try:
-        cv.predict(sizes_case["test"], sizes_case["ref"], format_for(cv, sizes_case["test"], "HWC"),
-                   format_for(cv, sizes_case["ref"], "HWC"))
+        cvh.predict(sizes_case["test"], sizes_case["ref"], format_for(cvh, sizes_case["test"], "HWC"),
+                   format_for(cvh, sizes_case["ref"], "HWC"))
         failures += 1
         print("bindings, different sizes without a resize: no error  FAIL")
-    except cv.CvvdpError as e:
+    except cvh.CvvdpError as e:
         ok = e.status == "ERROR_ARGUMENT"
         failures += not ok
         print(f"bindings, different sizes without a resize: CvvdpError  {'ok' if ok else 'FAIL'}")
@@ -426,7 +426,7 @@ def main():
         path = args.work_dir / f"cli_{side}.png"
         Image.fromarray(first["0.5.8"][side]).save(path)
         pngs.append(str(path))
-    with cv.CLISession(str(exe)) as session:
+    with cvh.CLISession(str(exe)) as session:
         for version in ("0.5.8", "0.6.0"):
             report(f"CLISession {version}", session.predict(*pngs, metric=version),
                    official[first[version]["name"]])
@@ -434,7 +434,7 @@ def main():
             session.predict(pngs[0], str(args.work_dir / "no_such_file.png"))
             failures += 1
             print("CLISession, missing file: no error  FAIL")
-        except cv.CvvdpError as e:
+        except cvh.CvvdpError as e:
             print(f"CLISession, missing file: CvvdpError ({e})  ok")
         # The session goes on after an error.
         report("CLISession after an error", session.predict(*pngs, metric="0.6.0"),
@@ -442,9 +442,9 @@ def main():
     # predict_files: the program from the PATH, started once for both calls.
     os.environ["PATH"] = str(exe.parent) + os.pathsep + os.environ["PATH"]
     from cvvdp_halide import cli_metric
-    report("predict_files 0.5.8", cv.predict_files(*pngs), official[first["0.5.8"]["name"]])
+    report("predict_files 0.5.8", cvh.predict_files(*pngs), official[first["0.5.8"]["name"]])
     pid = cli_metric._shared._process.pid
-    report("predict_files 0.6.0", cv.predict_files(*pngs, metric="0.6.0"),
+    report("predict_files 0.6.0", cvh.predict_files(*pngs, metric="0.6.0"),
            official[first["0.6.0"]["name"]])
     same = cli_metric._shared._process.pid == pid
     failures += not same
@@ -460,59 +460,59 @@ def main():
     mine["max_luminance"] = 1000
     (folder / "display_models.json").write_text(json.dumps({"my_display": mine}))
     case = cases[0]
-    fmt = format_for(cv, case["test"], "HWC")
-    from_file, _ = cv.predict(case["test"], case["ref"], fmt, fmt, display=cv.DisplayModel(
+    fmt = format_for(cvh, case["test"], "HWC")
+    from_file, _ = cvh.predict(case["test"], case["ref"], fmt, fmt, display=cvh.DisplayModel(
         "my_display", config_paths=[folder]))
-    changed = cv.DisplayModel("standard_4k")
+    changed = cvh.DisplayModel("standard_4k")
     changed.max_luminance = 1000
-    from_struct, _ = cv.predict(case["test"], case["ref"], fmt, fmt, display=changed)
-    default, _ = cv.predict(case["test"], case["ref"], fmt, fmt)
+    from_struct, _ = cvh.predict(case["test"], case["ref"], fmt, fmt, display=changed)
+    default, _ = cvh.predict(case["test"], case["ref"], fmt, fmt)
     ok = abs(from_file - from_struct) < 1e-9 and abs(from_file - default) > 1e-3
     failures += not ok
     print(f"config_paths display: {from_file:.6f}, changed struct {from_struct:.6f}, "
           f"standard_4k {default:.6f}  {'ok' if ok else 'FAIL'}")
-    ok = "my_display" in cv.displays([folder]) and "my_display" not in cv.displays()
+    ok = "my_display" in cvh.displays([folder]) and "my_display" not in cvh.displays()
     failures += not ok
     print(f"displays() with and without config_paths  {'ok' if ok else 'FAIL'}")
 
     # Displays from Python: colorspace and rgb2xyz set the primaries.
     folder = [args.work_dir / "displays"]
-    p3 = cv.DisplayModel("p3", config_paths=folder)
-    by_matrix = cv.DisplayModel("standard_4k")
+    p3 = cvh.DisplayModel("p3", config_paths=folder)
+    by_matrix = cvh.DisplayModel("standard_4k")
     by_matrix.rgb2xyz = p3.rgb2xyz
-    by_name, _ = cv.predict(case["test"], case["ref"], fmt, fmt, display=p3)
-    by_struct, _ = cv.predict(case["test"], case["ref"], fmt, fmt, display=by_matrix)
-    hdr = cv.DisplayModel("standard_hdr_pq")
-    to_bt709 = cv.DisplayModel("standard_hdr_pq")
-    to_bt709.colorspace = cv.BT709
+    by_name, _ = cvh.predict(case["test"], case["ref"], fmt, fmt, display=p3)
+    by_struct, _ = cvh.predict(case["test"], case["ref"], fmt, fmt, display=by_matrix)
+    hdr = cvh.DisplayModel("standard_hdr_pq")
+    to_bt709 = cvh.DisplayModel("standard_hdr_pq")
+    to_bt709.colorspace = cvh.BT709
     ok = (abs(by_name - by_struct) < 1e-9 and p3.colorspace is None and
-          cv.DisplayModel("standard_4k").colorspace == cv.BT709 and hdr.colorspace == cv.BT2020 and
-          to_bt709.rgb2xyz == cv.DisplayModel("standard_4k").rgb2xyz and
-          cv.DisplayModel("srgb_exposure_2", config_paths=folder).exposure == 2.0)
+          cvh.DisplayModel("standard_4k").colorspace == cvh.BT709 and hdr.colorspace == cvh.BT2020 and
+          to_bt709.rgb2xyz == cvh.DisplayModel("standard_4k").rgb2xyz and
+          cvh.DisplayModel("srgb_exposure_2", config_paths=folder).exposure == 2.0)
     failures += not ok
     print(f"DisplayModel rgb2xyz / colorspace / exposure: P3 by name {by_name:.6f}, by rgb2xyz "
           f"{by_struct:.6f}  {'ok' if ok else 'FAIL'}")
     # A display whose colour space has no RGB primaries ('luminance') is refused.
     try:
-        cv.DisplayModel("luminance", config_paths=folder)
+        cvh.DisplayModel("luminance", config_paths=folder)
         failures += 1
         print("'luminance' display: no error  FAIL")
-    except cv.CvvdpError as e:
+    except cvh.CvvdpError as e:
         ok = "RGB2X" in str(e) and e.status == "ERROR_ARGUMENT"
         failures += not ok
         print(f"'luminance' display: CvvdpError  {'ok' if ok else 'FAIL'}")
 
     # Errors come back as CvvdpError with the library's message.
     try:
-        cv.DisplayModel("no_such_display")
+        cvh.DisplayModel("no_such_display")
         failures += 1
         print("unknown display: no error  FAIL")
-    except cv.CvvdpError as e:
+    except cvh.CvvdpError as e:
         ok = "no_such_display" in str(e) and e.status == "ERROR_ARGUMENT"
         failures += not ok
         print(f"unknown display: CvvdpError {e.status}  {'ok' if ok else 'FAIL'}")
     try:
-        cv.predict(case["test"], case["ref"], cv.Format("HWC", fmt.width, fmt.height, cv.UINT, 16),
+        cvh.predict(case["test"], case["ref"], cvh.Format("HWC", fmt.width, fmt.height, cvh.UINT, 16),
                    fmt)
         failures += 1
         print("wrong sample type: no error  FAIL")
@@ -524,7 +524,7 @@ def main():
     for name, repeated in (("numpy broadcast", np.broadcast_to(grey, case["test"].shape)),
                            ("torch expand", torch.from_numpy(grey.copy()).expand(-1, -1, 3))):
         try:
-            cv.predict(repeated, case["ref"], fmt, fmt)
+            cvh.predict(repeated, case["ref"], fmt, fmt)
             failures += 1
             print(f"{name}: no error  FAIL")
         except ValueError as e:

@@ -2,7 +2,7 @@
 the command-line program, on the same video pair.
 
 Times, each on its own:
-  start-up     importing cvvdp_halide; cv.devices(); reading a DisplayModel;
+  start-up     importing cvvdp_halide; cvh.devices(); reading a DisplayModel;
                opening a Session (first and later ones)
   push         Session.push() per frame, split into the Python side (reading
                the arrays' descriptions and building the C frames) and the
@@ -75,12 +75,12 @@ def decode_rgb(path, frames):
     return out, fps, ms(time.perf_counter() - start)
 
 
-def time_push(cv, test, ref, fmt, fps, options, prepare=None):
+def time_push(cvh, test, ref, fmt, fps, options, prepare=None):
     """Pushes every frame through one Session, timing each push and the
     finish. prepare(frame) turns a frame into what's pushed (not timed).
     Returns the timings in ms: open, each push, finish."""
     t = time.perf_counter()
-    session = cv.Session(fmt, fmt, fps=fps, **options)
+    session = cvh.Session(fmt, fmt, fps=fps, **options)
     open_ms = ms(time.perf_counter() - t)
     pushes = []
     for a, b in zip(test, ref):
@@ -121,7 +121,7 @@ def decode_into(path, frames, out, convert=None):
     out.put(None)
 
 
-def decode_and_push(cv, test_path, ref_path, frames, fmt, fps, options, mode, convert=None):
+def decode_and_push(cvh, test_path, ref_path, frames, fmt, fps, options, mode, convert=None):
     """Decodes and pushes the frame pairs (all if frames is 0), through one
     Session (opened inside the timing, as a user would):
       "in_turn"      decode a pair, push it, repeat
@@ -132,7 +132,7 @@ def decode_and_push(cv, test_path, ref_path, frames, fmt, fps, options, mode, co
                      another layout or type, as fmt says
     Returns (total ms, JOD)."""
     start = time.perf_counter()
-    session = cv.Session(fmt, fmt, fps=fps, **options)
+    session = cvh.Session(fmt, fmt, fps=fps, **options)
     if mode == "in_turn":
         for pair in frame_pairs(test_path, ref_path, frames or 10 ** 9):
             session.push(*pair)
@@ -168,7 +168,7 @@ def decode_and_push(cv, test_path, ref_path, frames, fmt, fps, options, mode, co
     return ms(time.perf_counter() - start), jod
 
 
-def python_side_only(cv, frame, fmt, repeats=200):
+def python_side_only(cvh, frame, fmt, repeats=200):
     """The Python work of one push, without the library call: reading both
     arrays' descriptions and building both C frames."""
     from cvvdp_halide import _arrays
@@ -226,12 +226,12 @@ def main():
                          env=dict(os.environ, PYTHONPATH=str(REPO / "python")))
     import_ms = float(out.stdout.strip().splitlines()[-1])
     import numpy as np
-    import cvvdp_halide as cv
+    import cvvdp_halide as cvh
     t = time.perf_counter()
-    cv.devices()
+    cvh.devices()
     devices_ms = ms(time.perf_counter() - t)
     t = time.perf_counter()
-    display = cv.DisplayModel("standard_fhd")
+    display = cvh.DisplayModel("standard_fhd")
     display_ms = ms(time.perf_counter() - t)
     results["startup"] = {"import": import_ms, "devices": devices_ms, "display_model": display_ms}
 
@@ -241,14 +241,14 @@ def main():
     frames = min(len(test), len(ref))
     test, ref = test[:frames], ref[:frames]
     height, width = test[0].shape[:2]
-    fmt = cv.Format("HWC", width, height, cv.UINT, 8)
+    fmt = cvh.Format("HWC", width, height, cvh.UINT, 8)
     options = dict(display=display, version=args.metric, device=args.device)
     results["decoding"] = {"pyav_rgb_both": decode_test_ms + decode_ref_ms,
                            "per_frame_pair": (decode_test_ms + decode_ref_ms) / frames}
 
     # ---- Pushes: uint8 H x W x C, the usual case. The first session sets up
     #      the device; the later ones show the steady state. ----
-    runs = [time_push(cv, test, ref, fmt, fps, options) for _ in range(args.runs)]
+    runs = [time_push(cvh, test, ref, fmt, fps, options) for _ in range(args.runs)]
     fl = 2 * int(np.ceil(0.125 * fps)) + 1  # frames kept before scoring starts
     steady = [p for r in runs[1:] or runs for p in r["push"][fl:]]
     results["session"] = {
@@ -259,15 +259,15 @@ def main():
         "push_first_scored": summary([r["push"][fl - 1] for r in runs[1:] or runs]),
         "push_steady": summary(steady),
         "finish": summary([r["finish"] for r in runs]), "jod": runs[-1]["jod"]}
-    results["python_side_per_push"] = python_side_only(cv, test[0], fmt)
+    results["python_side_per_push"] = python_side_only(cvh, test[0], fmt)
 
     # ---- Other inputs ----
     import torch
     variants = {
-        "float32 HWC (numpy)": (cv.Format("HWC", width, height, cv.FLOAT, 32),
+        "float32 HWC (numpy)": (cvh.Format("HWC", width, height, cvh.FLOAT, 32),
                                 lambda a: (a / np.float32(255)).astype(np.float32)),
         "torch CHW float32 (copied by the library)": (
-            cv.Format("CHW", width, height, cv.FLOAT, 32),
+            cvh.Format("CHW", width, height, cvh.FLOAT, 32),
             lambda a: torch.from_numpy(a).permute(2, 0, 1).float().div(255).contiguous()),
         "flipped view (negative stride)": (fmt, lambda a: a[::-1]),
     }
@@ -276,31 +276,31 @@ def main():
             fmt, lambda a: torch.from_numpy(a).cuda())
     results["variants"] = {}
     for name, (vfmt, prepare) in variants.items():
-        r = time_push(cv, test, ref, vfmt, fps, options, prepare)
+        r = time_push(cvh, test, ref, vfmt, fps, options, prepare)
         results["variants"][name] = {"push_steady": summary(r["push"][fl:]), "jod": r["jod"]}
 
     # ---- Every way to score the pair of files, decoding included ----
     whole_test, _, _ = decode_rgb(test_path, 0)
     whole_ref, _, _ = decode_rgb(ref_path, 0)
     video_frames = min(len(whole_test), len(whole_ref))
-    video_fmt = cv.Format("FHWC", width, height, cv.UINT, 8)
+    video_fmt = cvh.Format("FHWC", width, height, cvh.UINT, 8)
     in_memory = (np.stack(whole_test[:video_frames]), np.stack(whole_ref[:video_frames]))
     del whole_test, whole_ref
     prog_args = ["--metric", args.metric, "-d", "standard_fhd", "--device", args.device]
     file_options = dict(metric=args.metric, display="standard_fhd", device=args.device)
     os.environ["PATH"] = str(args.exe.resolve().parent) + os.pathsep + os.environ["PATH"]
-    cli_session = cv.CLISession(str(args.exe))
+    cli_session = cvh.CLISession(str(args.exe))
     program_metric = []
 
     def decode_then_predict():
         t = time.perf_counter()
         tv, _, _ = decode_rgb(test_path, 0)
         rv, _, _ = decode_rgb(ref_path, 0)
-        jod, _ = cv.predict(np.stack(tv), np.stack(rv), video_fmt, video_fmt, fps=fps, **options)
+        jod, _ = cvh.predict(np.stack(tv), np.stack(rv), video_fmt, video_fmt, fps=fps, **options)
         return ms(time.perf_counter() - t), jod
 
     def session_way(mode, way_fmt=fmt, convert=None):
-        return lambda: decode_and_push(cv, test_path, ref_path, 0, way_fmt, fps, options, mode,
+        return lambda: decode_and_push(cvh, test_path, ref_path, 0, way_fmt, fps, options, mode,
                                        convert)
 
     # Layouts the library copies into interleaved order before using them:
@@ -308,8 +308,8 @@ def main():
     # (also 4 times the data to upload to a GPU). Converted in the decoder
     # threads, as a user's own code would.
     import torch
-    chw_uint8 = cv.Format("CHW", width, height, cv.UINT, 8)
-    chw_float = cv.Format("CHW", width, height, cv.FLOAT, 32)
+    chw_uint8 = cvh.Format("CHW", width, height, cvh.UINT, 8)
+    chw_float = cvh.Format("CHW", width, height, cvh.FLOAT, 32)
 
     def to_chw_uint8(rgb):
         return np.ascontiguousarray(rgb.transpose(2, 0, 1))
@@ -328,10 +328,10 @@ def main():
         return wall, jod
 
     def predict_in_memory():
-        return timed(lambda: cv.predict(*in_memory, video_fmt, video_fmt, fps=fps, **options)[0])
+        return timed(lambda: cvh.predict(*in_memory, video_fmt, video_fmt, fps=fps, **options)[0])
 
     ways = [
-        ("decode everything (PyAV), then cv.predict()", decode_then_predict),
+        ("decode everything (PyAV), then cvh.predict()", decode_then_predict),
         ("Session: decode a pair, push it (in turn)", session_way("in_turn")),
         ("Session: one decoder thread for both videos", session_way("one_thread")),
         ("Session: a decoder thread per video", session_way("two_threads")),
@@ -341,10 +341,10 @@ def main():
          session_way("two_threads", chw_float, to_chw_float)),
         ("CLISession.predict() (program started once)",
          lambda: timed(lambda: cli_session.predict(str(test_path), str(ref_path), **file_options))),
-        ("cv.predict_files() (shared program)",
-         lambda: timed(lambda: cv.predict_files(str(test_path), str(ref_path), **file_options))),
+        ("cvh.predict_files() (shared program)",
+         lambda: timed(lambda: cvh.predict_files(str(test_path), str(ref_path), **file_options))),
         ("cvvdp-halide as a new process per pair", program_new_process),
-        ("reference: cv.predict(), frames already in memory", predict_in_memory),
+        ("reference: cvh.predict(), frames already in memory", predict_in_memory),
     ]
     # One warm-up each (device set-up, the programs starting, file caches),
     # then the runs, each way in turn.
@@ -376,7 +376,7 @@ def print_report(r):
     print(f"\n==== {r['size']}, {s['device']}, version {r['metric']}, {n} frames at {s['fps']:g} fps "
           f"(filter: {s['filter_frames']} frames) ====")
     st = r["startup"]
-    print(f"\nStart-up        import cvvdp_halide {st['import']:7.1f} ms   cv.devices() "
+    print(f"\nStart-up        import cvvdp_halide {st['import']:7.1f} ms   cvh.devices() "
           f"{st['devices']:7.1f} ms   DisplayModel {st['display_model']:5.1f} ms")
     later = s["open_later"]
     print(f"Session open    first {s['open_first']:7.1f} ms   later "

@@ -1,21 +1,21 @@
 """cvvdp_halide: ColorVideoVDP, the Halide version, from Python.
 
-    import cvvdp_halide as cv
+    import cvvdp_halide as cvh
 
     # Whole images or videos in memory (numpy arrays or torch tensors):
-    fmt = cv.Format("HWC", 1920, 1080, cv.UINT, 8)
-    jod, stats = cv.predict(test, ref, fmt, fmt, display="standard_4k")
+    fmt = cvh.Format("HWC", 1920, 1080, cvh.UINT, 8)
+    jod, stats = cvh.predict(test, ref, fmt, fmt, display="standard_4k")
 
     # Streaming, one frame pair at a time:
-    with cv.Session(fmt, fmt, fps=30) as session:
+    with cvh.Session(fmt, fmt, fps=30) as session:
         for t, r in pairs:
             session.push(t, r)
         jod, stats = session.finish()
 
     # Files, through the cvvdp-halide program (on the PATH), started once:
-    with cv.CLISession() as session:
+    with cvh.CLISession() as session:
         jod = session.predict("test.mp4", "ref.mp4", display="standard_fhd")
-    jod = cv.predict_files("test.mp4", "ref.mp4")   # the same, on a shared session
+    jod = cvh.predict_files("test.mp4", "ref.mp4")   # the same, on a shared session
 
 Needs no other package: numpy and torch arrays are read through their own
 memory descriptions. The library (cvvdp.dll, libcvvdp.so or libcvvdp.dylib)
