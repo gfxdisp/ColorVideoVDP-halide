@@ -160,6 +160,10 @@ bool read_parameters(const Json &json, const std::string &path, VersionParams &o
         !r.flag("old_band_peaks", p.old_band_peaks, false)) {
         return false;
     }
+    // The band count goes with the peaks, as in pycvvdp's lpyr_dec: the old
+    // peaks (0.5.8) keep the first band at or below 0.2 cycles/degree and one
+    // more (the baseband); 0.6.0's stop just before it. See bands.h.
+    p.bands_below_min_freq = p.old_band_peaks ? 2 : 0;
     // The temporal padding: the file's "temp_padding", as pycvvdp reads it;
     // symmetric if it has none, pycvvdp's default.
     std::string padding;

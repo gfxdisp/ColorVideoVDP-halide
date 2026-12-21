@@ -27,7 +27,7 @@ OFFICIAL_DIR = REPO / "test_data" / "official"
 # Folder name -> what pip installs.
 OFFICIAL = {
     "dev_0_6_0": "git+https://github.com/gfxdisp/ColorVideoVDP.git"
-                 "@d4111593d8300295ecc7de871ed976752855a1f9",  # dev_0_6_0, 13 Dec 2026
+                 "@176359bb8a05e04c43f7d09d02f4ecb8a231b223",  # dev_0_6_0, 21 Dec 2026
 }
 
 

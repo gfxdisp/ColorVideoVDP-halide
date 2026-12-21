@@ -10,11 +10,11 @@ namespace cvvdp {
 // width x height video on a display with the given pixels per degree. The
 // vector's size is the number of bands; the last is the baseband.
 //
-// Same band count and frequencies as pycvvdp's lpyr_dec (dev_0_6_0, for
-// both versions): the bands stop just before the first one at or below
-// kMinFrequency (0.2 cycles/degree), and when the image can't be halved
-// again. bands_below_min_freq keeps that many more (0 for both versions now;
-// pycvvdp 0.5.7's code kept 2).
+// Same band count and frequencies as pycvvdp's lpyr_dec (dev_0_6_0): the
+// bands stop when the image can't be halved again, and at kMinFrequency (0.2
+// cycles/degree): bands_below_min_freq is how many bands at or below it are
+// kept, 0 (0.6.0: stop just before the first) or 2 (0.5.8: keep the first
+// and one more, the baseband; VersionParams sets it from old_band_peaks).
 //
 // The peaks (VersionParams::old_band_peaks):
 //   true (0.5.8):  the original paper's formula: ppd/2, then 0.3228 * ppd/2,
@@ -27,8 +27,8 @@ namespace cvvdp {
 //                  bands, the table's length.
 //
 // Returns an empty vector if the input is too small: no bands at all
-// (shorter side under 2 pixels), or, with bands_below_min_freq 0, only a
-// baseband, which pycvvdp rejects. Callers must reject an empty result.
+// (shorter side under 2 pixels), or only a baseband, which pycvvdp rejects.
+// Callers must reject an empty result.
 std::vector<double> band_frequencies(int width, int height, double ppd, int bands_below_min_freq,
                                      bool old_band_peaks);
 

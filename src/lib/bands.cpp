@@ -45,8 +45,8 @@ std::vector<double> band_frequencies(int width, int height, double ppd,
         first_low_band++;
     }
     // The bands above kMinFrequency, plus bands_below_min_freq more:
-    //   pycvvdp 0.5.7: 2 (it kept the first low band and the baseband below it)
-    //   dev_0_6_0, both versions: 0 (it stops just before the first low band)
+    //   0.5.8: 2 (the first low band and the baseband below it)
+    //   0.6.0: 0 (it stops just before the first low band)
     const int bands_for_ppd = first_low_band + bands_below_min_freq;
     // The image can be halved floor(log2(min(width, height))) - 1 times
     // (official max_levels), giving that many bands plus the baseband.
@@ -54,8 +54,8 @@ std::vector<double> band_frequencies(int width, int height, double ppd,
         static_cast<int>(std::floor(std::log2(std::min(width, height))));
     const int band_count = std::max(0, std::min({bands_for_ppd, bands_for_resolution, max_bands}));
 
-    // The 0.6.0 code also refuses a pyramid that is only a baseband.
-    if (bands_below_min_freq == 0 && band_count < 2) {
+    // pycvvdp refuses a pyramid that is only a baseband (for both versions).
+    if (band_count < 2) {
         return {};
     }
 

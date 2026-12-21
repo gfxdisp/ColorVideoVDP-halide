@@ -74,16 +74,15 @@ struct VersionParams {
     // true: the original paper's formula (0.5.8); false: 0.6.0's table of
     // measured peaks. See band_frequencies() in bands.h.
     bool old_band_peaks;
-    // Two behaviours of pycvvdp 0.5.7's code, which its dev_0_6_0 branch no
-    // longer has: 0.5.8 there runs on 0.6.0's code. Not in the files; kept
-    // (unused) at 0.6.0's settings.
     // How many spatial bands at or below kMinFrequency to keep (the last of
-    // them is the baseband): 0.5.7's code 2, 0.6.0's 0. See
-    // band_frequencies() in bands.h.
+    // them is the baseband): 2 with old_band_peaks (0.5.8, as pycvvdp's main
+    // and, since 176359b, dev_0_6_0), else 0 (0.6.0). Not in the files: set
+    // from old_band_peaks when they're read. See band_frequencies() in bands.h.
     int bands_below_min_freq = 0;
     // Above the CSF table's highest luminance (10000 cd/m^2): true: continue
     // the last segment (0.6.0's interp1d_equally_spaced); false: hold the
-    // top value (0.5.7's interp1q).
+    // top value (0.5.7's interp1q). Kept (unused) at true: pycvvdp's
+    // dev_0_6_0 extrapolates for both versions.
     bool csf_extrapolate = true;
 };
 
