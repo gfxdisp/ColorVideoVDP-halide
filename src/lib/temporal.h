@@ -19,7 +19,9 @@ int temporal_filter_length(double fps);
 // them, as a (fl, 4) buffer: filters(j, channel) is the weight of the frame j
 // frames before the current one (j = 0 is the current frame).
 // Channels: 0 sustained A, 1 sustained RG, 2 sustained YV, 3 transient A.
-Halide::Runtime::Buffer<float, 2> temporal_filters(double fps);
+// sigma_tf, beta_tf: the version's (VersionParams), per channel.
+Halide::Runtime::Buffer<float, 2> temporal_filters(double fps, const float sigma_tf[4],
+                                                   const float beta_tf[4]);
 
 // Which real frame stands in for padding frame `frame_index` (negative:
 // -1 is the frame just before frame 0) with symmetric padding. A port of the
@@ -33,7 +35,7 @@ int symmetric_frame_index(int frame_index, int frame_count);
 // (With fl frames, symmetric padding gives frame k for padding frame -k
 // whatever the true length, so the rest of the video isn't needed.)
 std::vector<int> padding_frame_sources(int filter_length, int frames_decoded,
-                                       TemporalPadding padding);
+                                       TempPadding padding);
 
 // The ring buffers' sample type (and images' A, RG, YV): 16-bit float (half
 // the memory of 32-bit; the metric pipelines convert each sample back to

@@ -5,7 +5,7 @@ ColorVideoVDP is a full-reference metric of image and video quality. It predicts
 differences between a test and a reference video are, in JOD units (just-objectionable differences;
 10 means no visible difference). This port is a single command-line program, `cvvdp-halide`, that
 gives the same JOD scores as pycvvdp, the PyTorch version
-([gfxdisp/ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP), model versions 0.5.6 and
+([gfxdisp/ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP), versions 0.5.8 and
 0.6.0). It runs on the CPU or on an NVIDIA GPU.
 
 ## Performance
@@ -51,105 +51,6 @@ runs. Each after a warm-up run. Only the metric is timed: both programs start fr
 frames in memory. Measured with `timing/run_benchmarks.py` (its test videos aren't in this
 repository); more machines' plots are in [`timing/plots/`](timing/plots/).*
 
-## Building on Windows
-
-### 1. Requirements
-
-- **Visual Studio 2026** with the *Desktop development with C++* workload.
-- **Git**.
-- **uv**, which sets up the project's Python venv: Python 3.12, with Halide 22.1.0 and CMake
-  installed in it (see `requirements.txt`).
-
-Everything else is set up inside the repository folder: the venv in `.venv`, and
-[vcpkg](https://vcpkg.io/), which builds the C libraries the program uses (FFmpeg, libpng,
-libjpeg-turbo; see `vcpkg.json`), in `.vcpkg`.
-- For the GPU version, an **NVIDIA GPU** of compute capability 6.1 or newer (GTX 10-series or
-  later) and its driver. The CUDA toolkit is *not* needed: Halide generates the GPU code itself.
-
-Run all the commands below in the **x64 Native Tools Command Prompt for VS 2026**.
-
-### 2. Install uv
-
-[uv](https://docs.astral.sh/uv/) makes Python venvs, and downloads the Python version a venv
-needs if it isn't installed, so you don't need to install Python 3.12 yourself:
-
-```bat
-powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
-```
-
-Open a new command prompt afterwards, so it finds `uv`.
-
-### 3. Get the code, vcpkg and the venv
-
-```bat
-git clone https://github.com/gfxdisp/ColorVideoVDP-halide.git
-cd ColorVideoVDP-halide
-git clone https://github.com/microsoft/vcpkg .vcpkg
-uv venv --seed --python 3.12 .venv
-.venv\Scripts\activate
-uv pip install -r requirements.txt
-```
-
-- **vcpkg** goes into `.vcpkg` in the repository folder. The build uses it to install the C
-  libraries listed in `vcpkg.json`, at the versions fixed there (and downloads the vcpkg program
-  itself the first time); you don't install them yourself.
-- **The venv** goes into `.venv` (with Python 3.12, which uv downloads if needed), with Halide and
-  CMake installed into it. The build finds Halide there by itself.
-- **Activating the venv** makes `cmake` mean the venv's CMake. Do it again (the last line) in each
-  new command prompt you build in.
-
-Both folders are ignored by git.
-
-### 4. Build
-
-From the repository folder, with the venv active:
-
-```bat
-cmake --preset windows
-cmake --build --preset release --parallel
-```
-
-The program is `build\Release\cvvdp-halide.exe`. vcpkg copies the DLLs it needs next to it.
-`--parallel` lets MSBuild build several pipelines at once, up to the number of CPU cores (without
-it, it builds them one at a time).
-
-**The first configure (`cmake --preset windows`) is slow**: vcpkg builds FFmpeg, libpng,
-libjpeg-turbo and OpenEXR, which takes a while. It keeps a copy in its cache (in `%LOCALAPPDATA%\vcpkg`), so other build folders, and later
-clones, reuse them instead of building them again.
-
-> **Licence note:** vcpkg builds FFmpeg without any GPL parts (no libx264: video heatmaps are
-> written with FFmpeg's own MPEG-4 encoder), so its DLLs are LGPL. This project's own code is
-> MIT; the `cvvdp` library doesn't use FFmpeg at all.
-
-**The first build is slow too.** Halide compiles every pipeline ahead of time, for 8-bit and
-16-bit input (and for RGB, float16 and float32 input too). The CPU pipelines take a few minutes each, and the CUDA ones take much longer (40
-minutes or more each). Later builds only rebuild the pipelines when the generators
-(`src/generators/`) change.
-
-### Build options
-
-Pass these to the configure step, e.g. `cmake --preset windows -DCVVDP_CUDA=OFF`:
-
-| Option               | Default | What it does |
-|----------------------|---------|--------------|
-| `CVVDP_CUDA`         | `ON` (`OFF` on macOS) | Also build the CUDA versions of the video pipelines. `OFF` gives a CPU-only program and a much shorter build. |
-| `CVVDP_METAL`        | `ON` on macOS, else `OFF` | Also build the Metal versions of the video pipelines, for the Mac's GPU (macOS only). Run them with `--device metal`. |
-| `CVVDP_CUDA_CAPABILITY` | `auto` | The NVIDIA compute capability the CUDA pipelines are built for, e.g. `61` (GTX 10-series), `86` (A10, RTX 30-series), `90` (H100). `auto` uses this machine's GPU, or `61` if it has none. The program runs on GPUs of that capability or newer only. |
-| `CVVDP_VULKAN`       | `OFF`   | Also build Vulkan versions of the video pipelines (experimental), for any GPU with a Vulkan 1.3 driver, e.g. AMD or Intel. Run them with `--device vulkan`; `auto` tries CUDA first. |
-| `CVVDP_HEATMAP`      | `ON`    | Build the heatmap pipelines, for `--heatmap` (on the CPU and every GPU API that's on). `OFF` gives a shorter build, and `--heatmap` is then an error. |
-| `CVVDP_PROFILE`      | `OFF`   | Build the video pipelines with Halide's profiler, which prints where the time goes when the program exits. |
-
-### Troubleshooting
-
-- **`'cmake' is not recognized`.** The venv isn't active in this command prompt: run
-  `.venv\Scripts\activate` in the repository folder.
-- **`No Python venv at …` or `The venv … has no halide package`.** Make the venv and install the
-  requirements, as in step 3.
-- **`No vcpkg at …`.** Clone vcpkg into `.vcpkg`, as in step 3.
-- **The build fails with `MSB8066` (“batch label VCEnd”).** This usually means the temporary
-  folder's drive is full: the Halide generators write large temporary files. Free some space on it,
-  or set `TEMP` and `TMP` to a folder on a drive with more room before building.
-
 ## Building on Linux
 
 Tested on **Ubuntu 24.04**. Other distributions need the same packages, under their own names.
@@ -164,8 +65,8 @@ Ubuntu doesn't have, comes from pip, into a venv in the repository folder.
 - **FFmpeg** 6 or newer, **libpng** and **libjpeg** development
   packages, found with **pkg-config**.
 - **Python 3.12 or newer** with `venv` (Ubuntu 24.04's Python is 3.12), for Halide 22.1.0.
-- For the GPU version, an NVIDIA GPU and its driver, as on Windows. The CUDA toolkit is *not*
-  needed.
+- For the GPU version, an **NVIDIA GPU** of compute capability 6.1 or newer (GTX 10-series or
+  later) and its driver. The CUDA toolkit is *not* needed: Halide generates the GPU code itself.
 
 ### 2. Install the packages
 
@@ -204,19 +105,31 @@ cmake --build --preset linux-release --parallel $(nproc)
 ```
 
 The program is `build-linux/cvvdp-halide`. `$(nproc)` is the number of CPU cores, so that many
-build steps run at once. The [build options](#build-options) are the same as on Windows, e.g.
+build steps run at once. The [build options](#build-options) go on the configure step, e.g.
 `cmake --preset linux -DCVVDP_HEATMAP=OFF`.
 
-**The first build is slow**, as on Windows: each pipeline is built on a single core, so more
-cores only let more pipelines build side by side. On a 30-core cloud machine it took about 2
+**The first build is slow.** Halide compiles every pipeline ahead of time, each on a single core,
+so more cores only let more pipelines build side by side. On a 30-core cloud machine it took about 2
 hours, most of it for the last CUDA pipeline (`cvvdp_frame_heatmap_cuda`, ~1 hour more than the
 others); `-DCVVDP_HEATMAP=OFF` leaves it out.
 
-Run it as on Windows, with `/` in paths:
+Run it:
 
 ```bash
 build-linux/cvvdp-halide -t images/blurry_parrot.png -r images/parrot.jpg
 ```
+
+### 5. Install (optional)
+
+To copy the program, library, header and data files into the usual folders, e.g. under `/usr/local`:
+
+```bash
+sudo cmake --install build-linux --prefix /usr/local
+```
+
+That gives `bin/cvvdp-halide`, `lib/libcvvdp.so`, `include/cvvdp.h` and, in
+`share/cvvdp-halide/`, the parameter and display files (`cvvdp_parameters*.json`,
+`display_models.json`, `color_spaces.json`), which the library finds there by itself.
 
 ### Troubleshooting
 
@@ -230,10 +143,96 @@ build-linux/cvvdp-halide -t images/blurry_parrot.png -r images/parrot.jpg
   it), e.g. for 580: `sudo apt install libnvidia-gl-580-server` (or `libnvidia-gl-580` for the
   desktop driver).
 
+## Building on Windows
+
+### 1. Requirements
+
+- **Visual Studio 2026** with the *Desktop development with C++* workload.
+- **Git**.
+- **Python 3.12 or newer**, for the project's Python venv, with Halide 22.1.0 and CMake installed
+  in it (see `requirements.txt`).
+
+Everything else is set up inside the repository folder: the venv in `.venv`, and
+[vcpkg](https://vcpkg.io/), which builds the C libraries the program uses (FFmpeg, libpng,
+libjpeg-turbo; see `vcpkg.json`), in `.vcpkg`.
+- For the GPU version, an **NVIDIA GPU** of compute capability 6.1 or newer (GTX 10-series or
+  later) and its driver. The CUDA toolkit is *not* needed: Halide generates the GPU code itself.
+
+Run all the commands below in the **x64 Native Tools Command Prompt for VS 2026**.
+
+### 2. Install Python
+
+If you don't have Python 3.12 or newer, install it, e.g. with winget (or the installer from
+[python.org](https://www.python.org/downloads/windows/)):
+
+```bat
+winget install Python.Python.3.12
+```
+
+Open a new command prompt afterwards, so it finds `py` (the Python launcher, which comes with it).
+
+### 3. Get the code, vcpkg and the venv
+
+```bat
+git clone https://github.com/gfxdisp/ColorVideoVDP-halide.git
+cd ColorVideoVDP-halide
+git clone https://github.com/microsoft/vcpkg .vcpkg
+py -3.12 -m venv .venv
+.venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+- **vcpkg** goes into `.vcpkg` in the repository folder. The build uses it to install the C
+  libraries listed in `vcpkg.json`, at the versions fixed there (and downloads the vcpkg program
+  itself the first time); you don't install them yourself.
+- **The venv** goes into `.venv`, with Python 3.12 (`py -3.13` etc. for a newer one you have),
+  and Halide and CMake installed into it. The build finds Halide there by itself.
+- **Activating the venv** makes `cmake` mean the venv's CMake. Do it again (the last line) in each
+  new command prompt you build in.
+
+Both folders are ignored by git.
+
+### 4. Build
+
+From the repository folder, with the venv active:
+
+```bat
+cmake --preset windows
+cmake --build --preset release --parallel
+```
+
+The program is `build-win\\Release\\cvvdp-halide.exe`. vcpkg copies the DLLs it needs next to it.
+`--parallel` lets MSBuild build several pipelines at once, up to the number of CPU cores (without
+it, it builds them one at a time).
+
+**The first configure (`cmake --preset windows`) is slow**: vcpkg builds FFmpeg, libpng,
+libjpeg-turbo and OpenEXR, which takes a while. It keeps a copy in its cache (in `%LOCALAPPDATA%\vcpkg`), so other build folders, and later
+clones, reuse them instead of building them again.
+
+> **Licence note:** vcpkg builds FFmpeg without any GPL parts (no libx264: video heatmaps are
+> written with FFmpeg's own MPEG-4 encoder), so its DLLs are LGPL. This project's own code is
+> MIT; the `cvvdp` library doesn't use FFmpeg at all.
+
+**The first build is slow too.** Halide compiles every pipeline ahead of time, for 8-bit and
+16-bit input (and for RGB, float16 and float32 input too). The CPU pipelines take a few minutes each, and the CUDA ones take much longer (40
+minutes or more each). Later builds only rebuild the pipelines when the generators
+(`src/generators/`) change.
+
+### Troubleshooting
+
+- **`'cmake' is not recognized`.** The venv isn't active in this command prompt: run
+  `.venv\Scripts\activate` in the repository folder.
+- **`No Python venv at …` or `The venv … has no halide package`.** Make the venv and install the
+  requirements, as in step 3.
+- **`No vcpkg at …`.** Clone vcpkg into `.vcpkg`, as in step 3.
+- **The build fails with `MSB8066` (“batch label VCEnd”).** This usually means the temporary
+  folder's drive is full: the Halide generators write large temporary files. Free some space on it,
+  or set `TEMP` and `TMP` to a folder on a drive with more room before building.
+
 ## Building on macOS
 
 The packages come from [Homebrew](https://brew.sh/), and Halide 22 from pip, into a venv in the
-repository folder, as on Linux. A macOS build has the CPU and **Metal** (the Mac's GPU)
+repository folder. A macOS build has the CPU and **Metal** (the Mac's GPU)
 versions of the pipelines; CUDA is off by default.
 
 ### 1. Install the tools and packages
@@ -262,9 +261,27 @@ cmake --preset macos
 cmake --build --preset macos-release --parallel $(sysctl -n hw.ncpu)
 ```
 
-The program is `build-macos/cvvdp-halide`. The [build options](#build-options) are the same as on
-the other systems, e.g. `cmake --preset macos -DCVVDP_HEATMAP=OFF`. Videos run on the GPU
+The program is `build-macos/cvvdp-halide`. The [build options](#build-options) go on the configure
+step, e.g. `cmake --preset macos -DCVVDP_HEATMAP=OFF`. Videos run on the GPU
 through Metal by default (`--device metal`); `--device cpu` runs them on the CPU.
+
+To install: `cmake --install build-macos --prefix <folder>` gives `bin/`, `lib/`
+(`libcvvdp.dylib`), `include/` and `share/cvvdp-halide/` (the JSON files).
+
+## Build options
+
+Pass these to the configure step on any system, e.g. `cmake --preset linux -DCVVDP_CUDA=OFF`
+(or `--preset windows`, `--preset macos`):
+
+| Option               | Default | What it does |
+|----------------------|---------|--------------|
+| `CVVDP_CUDA`         | `ON` (`OFF` on macOS) | Also build the CUDA versions of the video pipelines. `OFF` gives a CPU-only program and a much shorter build. |
+| `CVVDP_METAL`        | `ON` on macOS, else `OFF` | Also build the Metal versions of the video pipelines, for the Mac's GPU (macOS only). Run them with `--device metal`. |
+| `CVVDP_CUDA_CAPABILITY` | `auto` | The NVIDIA compute capability the CUDA pipelines are built for, e.g. `61` (GTX 10-series), `86` (A10, RTX 30-series), `90` (H100). `auto` uses this machine's GPU, or `61` if it has none. The program runs on GPUs of that capability or newer only. |
+| `CVVDP_VULKAN`       | `OFF`   | Also build Vulkan versions of the video pipelines (experimental), for any GPU with a Vulkan 1.3 driver, e.g. AMD or Intel. Run them with `--device vulkan`; `auto` tries CUDA first. |
+| `CVVDP_OPENCL`       | `OFF`   | Also build OpenCL versions of the video pipelines (experimental), for GPUs whose OpenCL driver has float16 (`cl_khr_fp16`), e.g. most AMD and Intel GPUs, but not NVIDIA's. Run them with `--device opencl`; `auto` tries them last. |
+| `CVVDP_HEATMAP`      | `ON`    | Build the heatmap pipelines, for `--heatmap` (on the CPU and every GPU API that's on). `OFF` gives a shorter build, and `--heatmap` is then an error. |
+| `CVVDP_PROFILE`      | `OFF`   | Build the video pipelines with Halide's profiler, which prints where the time goes when the program exits. |
 
 ## Usage
 
@@ -285,7 +302,7 @@ and the time taken; e.g. for the example images in `images/`:
 
 ```
 Device: cpu
-ColorVideoVDP v0.5.6, 75.4 [pix/deg], Lpeak=200, Lblack=0.5979 [cd/m^2], (standard_4k)
+ColorVideoVDP v0.5.8, 75.4 [pix/deg], Lpeak=200, Lblack=0.5979 [cd/m^2], (standard_4k)
 JOD: 9.799397
 Time: 22.342 ms
 ```
@@ -334,6 +351,23 @@ Run on the second NVIDIA GPU (`--device ?` lists the devices this machine has):
 cvvdp-halide -t test.mp4 -r ref.mp4 --device cuda:1
 ```
 
+### Parameter files
+
+The model's parameters are pycvvdp's own files, read when the program runs, from next to the
+library (the build copies them from `data/`): `cvvdp_parameters-0_5_8.json` for 0.5.8 and
+`cvvdp_parameters.json` for 0.6.0. As in pycvvdp, 0.6.0's file can be replaced by one found first
+through `--config-paths` (Python: `config_paths`; C: `cvvdp_config.config_paths`) or the
+`CVVDP_PATH` environment variable: a folder holding a `cvvdp_parameters.json`, or the file itself
+(its name must start with `cvvdp_parameters` and end with `.json`). The display files are found
+the same way, but every file found is used: a display comes from the first file that has it, so
+your own `display_models.json` only needs your displays (pycvvdp reads only the first file).
+
+All of a file's values are used, except `pu_dilate`, which sets the size of a blur built into
+the Halide pipelines, and the settings that choose a method (`masking_model`, `local_adapt`,
+`contrast`, `csf`, `xchannel_masking`, `dclamp_type`, `spatial_padding`, `filter_len`), of
+which only the one both versions use is implemented. A file with a different `pu_dilate` or
+method is refused with an error naming the setting.
+
 ### All options
 
 **Inputs**
@@ -347,9 +381,9 @@ cvvdp-halide -t test.mp4 -r ref.mp4 --device cuda:1
 
 | Option | What it does |
 |--------|--------------|
-| `--metric M` | The pycvvdp release to compute: `0.5.7` (default; the release on PyPI, which implements model version 0.5.6) or `0.6.0`. The output's `ColorVideoVDP v…` line shows the model version. |
+| `--metric M` | The ColorVideoVDP version to compute: `0.5.8` (default; the 0.5.7 release's parameters) or `0.6.0`. Its parameters are read when the program runs from pycvvdp's files next to the library, `cvvdp_parameters-0_5_8.json` or `cvvdp_parameters.json` (see [Parameter files](#parameter-files)). |
 | `-d`, `--display NAME` | The display model (default `standard_4k`); `-d ?` lists them. The displays are read when the program runs from `display_models.json` and `color_spaces.json` next to the library (copies of PyCvvdp's, from `data/`), in pycvvdp's format. |
-| `--config-paths DIR...` | Folders with their own `display_models.json` and/or `color_spaces.json` (pycvvdp's format), read before the library's: to add displays, or replace ones of the same name. |
+| `--config-paths PATH...` | Files and folders with their own `display_models.json`, `color_spaces.json` and/or `cvvdp_parameters.json` (pycvvdp's formats), looked for before the library's, as pycvvdp's `--config-paths`: to add displays, replace ones of the same name, or use other 0.6.0 parameters (see [Parameter files](#parameter-files)). |
 | `--pix-per-deg PPD` | Use this many pixels per degree instead of the display's. |
 
 **Where it runs**
@@ -358,12 +392,14 @@ Videos run on the CPU or a GPU, chosen with `--device D`. Images always run on t
 
 | `--device` | Runs on |
 |------------|---------|
-| `auto` (default) | The first CUDA GPU if there is one, else the Mac's GPU through Metal, else a Vulkan GPU, else the CPU. |
+| `auto` (default) | The first CUDA GPU if there is one, else the Mac's GPU through Metal, else a Vulkan GPU, else an OpenCL GPU, else the CPU. |
 | `cpu` | The CPU. |
 | `cuda` | The first NVIDIA GPU (the same as `cuda:0`). |
 | `cuda:N` | NVIDIA GPU number `N`, counted from 0 as `nvidia-smi` numbers them, e.g. `cuda:1` for the second. |
 | `metal` | The Mac's GPU, through Metal (macOS builds). |
 | `vulkan` | The first GPU with a Vulkan 1.3 driver (needs a build with `-DCVVDP_VULKAN=ON`). Vulkan can't choose between several GPUs: Halide always uses the first one. |
+| `opencl` | The first OpenCL GPU (the same as `opencl:0`; needs a build with `-DCVVDP_OPENCL=ON`, and a GPU whose OpenCL has float16, so not NVIDIA's). |
+| `opencl:N` | OpenCL GPU number `N`, counted from 0, among the GPUs of the first OpenCL platform. |
 | `?` | Lists the devices this build can use on this machine, e.g. `Devices: cpu cuda:0 cuda:1 vulkan`. |
 
 **Output**
@@ -383,7 +419,7 @@ Videos run on the CPU or a GPU, chosen with `--device D`. Images always run on t
 | Option | What it does |
 |--------|--------------|
 | `--fps FPS` | Use this frame rate instead of the videos' own. Image sequences need it. |
-| `--temp-padding P` | How the frames before the first are filled for the temporal filters: `replicate` or `symmetric` (default: the model version's). |
+| `--temp-padding P` | How the frames before the first are filled for the temporal filters: `replicate` or `symmetric` (default: the version's parameter file's: 0.5.8 replicate, 0.6.0 symmetric). |
 | `--temp-resample [MAX]` | Compare videos with different frame rates, at a common rate of at most MAX fps (default 166), by repeating frames. |
 | `-f`, `--full-screen-resize F` | Scale both videos or images to the display's resolution with filter F: `bilinear`, `bicubic`, `nearest` or `area`. The two can then have different sizes. (pycvvdp only supports it for video files.) |
 | `--frames RANGE` | Image sequences only: the frames to compare, as `first:step:last`, `first:last` or `first:`, e.g. `0:2:20` for frames 0, 2, 4 … 20, or `5:` for frame 5 onwards. Each part can be left out (first 0, step 1, last 10000). |
@@ -392,7 +428,7 @@ Videos run on the CPU or a GPU, chosen with `--device D`. Images always run on t
 
 | Option | What it does |
 |--------|--------------|
-| `-i`, `--interactive` | Read command lines (with these options) from the input, one per line, until it ends, so the program only starts up once. |
+| `-i`, `--interactive` | Read command lines (with these options) from the input, one per line, until it ends, so the program only starts up once. After each line it prints `#done <exit code>` on stdout (0, 1 if a pair failed, 2 for bad arguments), so a program driving it knows the line is finished. |
 | `-h`, `--help` | Print the list of options. |
 
 An image sequence is a file name with a frame number in it, e.g. `frames/test_%04d.png`: frames 0,
@@ -406,7 +442,7 @@ It loads the library from its own folder, or from the file the `CVVDP_LIBRARY` e
 use a build:
 
 ```bat
-set CVVDP_LIBRARY=build\Release\cvvdp.dll
+set CVVDP_LIBRARY=build-win\\Release\\cvvdp.dll
 set PYTHONPATH=python
 ```
 
@@ -415,14 +451,14 @@ It isn't a copy of PyTorch cvvdp's interface: it follows the C API.
 **Formats.** Each side's frames are described by a `Format`, with every field given:
 
 ```python
-import cvvdp_halide as cv
+import cvvdp_halide as cvh
 
 # dims: what each array dimension is (H height, W width, C channel, F frame)
-test_format = cv.Format("HWC", 1920, 1080, cv.UINT, 8)      # numpy / Pillow images
-ref_format = cv.Format("CHW", 1920, 1080, cv.FLOAT, 32)     # torch, float32 0..1
+test_format = cvh.Format("HWC", 1920, 1080, cvh.UINT, 8)      # numpy / Pillow images
+ref_format = cvh.Format("CHW", 1920, 1080, cvh.FLOAT, 32)     # torch, float32 0..1
 ```
 
-The sample types are `cv.UINT` (8 or 16 bits, display-encoded, full range) and `cv.FLOAT` (16 or
+The sample types are `cvh.UINT` (8 or 16 bits, display-encoded, full range) and `cvh.FLOAT` (16 or
 32 bits: display-encoded 0 to 1, or linear cd/m^2 for a display with a linear EOTF, as
 pycvvdp takes floats). Test and reference may differ in dims and sample type, and in size with `full_screen_resize`. Frames that
 aren't interleaved RGB (e.g. C x H x W) are copied into interleaved order by the library; GPU
@@ -432,21 +468,21 @@ tensors are copied to the CPU first.
 returns the score:
 
 ```python
-jod, stats = cv.predict(test, ref, test_format, ref_format)
+jod, stats = cvh.predict(test, ref, test_format, ref_format)
 ```
 
 `jod` is the score, a float: 10 means no visible difference, and lower means more visible.
 `stats` holds the details behind it ([below](#the-details-stats)).
 
 For a video, the arrays have a frame dimension: put F in the formats' dims (e.g. `"FHWC"`), and
-give the frame rate, e.g. `cv.predict(test, ref, test_format, ref_format, fps=30)`.
+give the frame rate, e.g. `cvh.predict(test, ref, test_format, ref_format, fps=30)`.
 
 **Streaming, one frame pair at a time:** for videos that don't fit in memory, a `Session`
 is one comparison, fed a frame pair at a time (each array one frame, as `test_format` and
 `ref_format` describe):
 
 ```python
-with cv.Session(test_format, ref_format, fps=30) as session:
+with cvh.Session(test_format, ref_format, fps=30) as session:
     for test_frame, ref_frame in pairs:      # e.g. from a video decoder
         session.push(test_frame, ref_frame)
     jod, stats = session.finish()
@@ -459,18 +495,18 @@ The arrays can be reused as soon as `push()` returns.
 | Argument | Values | Default |
 |----------|--------|---------|
 | `fps` | frames per second; `0` for an image | `0` |
-| `display` | a display name (`cv.displays()` lists them), or a `DisplayModel` (see [Display models](#display-models)) | `"standard_4k"` |
-| `version` | the pycvvdp release to compute: `"0.5.7"` (model version 0.5.6) or `"0.6.0"` | `"0.5.7"` |
-| `device` | `"auto"` (a GPU if there is one, else the CPU), `"cpu"`, `"cuda"`, `"cuda:N"` (NVIDIA GPU number N), `"metal"`, `"vulkan"`; `cv.devices()` lists this machine's. Images always run on the CPU. | `"auto"` |
+| `display` | a display name (`cvh.displays()` lists them), or a `DisplayModel` (see [Display models](#display-models)) | `"standard_4k"` |
+| `version` | the ColorVideoVDP version to compute: `"0.5.8"` or `"0.6.0"` | `"0.5.8"` |
+| `device` | `"auto"` (a GPU if there is one, else the CPU), `"cpu"`, `"cuda"`, `"cuda:N"` (NVIDIA GPU number N), `"metal"`, `"vulkan"`, `"opencl"`, `"opencl:N"`; `cvh.devices()` lists this machine's. Images always run on the CPU. | `"auto"` |
 | `heatmap` | `None`, `"raw"`, `"threshold"` (0-1 JOD) or `"supra-threshold"` (0-3 JOD) | `None` |
-| `temporal_padding` | how the frames before the first are filled: `None` (the release's), `"replicate"` or `"symmetric"` | `None` |
+| `temp_padding` | how the frames before the first are filled: `None` (the version's), `"replicate"` or `"symmetric"` | `None` |
 | `full_screen_resize` | scale the frames to the display's resolution with this filter: `None`, `"nearest"`, `"bilinear"`, `"bicubic"` or `"area"` | `None` |
-| `config_paths` | folders with their own `display_models.json` / `color_spaces.json`, read before the library's, when `display` is a name | `None` |
+| `config_paths` | files and folders where `display_models.json`, `color_spaces.json` (when `display` is a name) and `cvvdp_parameters.json` are looked for before the library's, as the program's `--config-paths` | `None` |
 
 For example, a 60 fps video on an HDR display, with pycvvdp 0.6.0, on the second NVIDIA GPU:
 
 ```python
-jod, stats = cv.predict(test, ref, test_format, ref_format, fps=60,
+jod, stats = cvh.predict(test, ref, test_format, ref_format, fps=60,
                         display="standard_hdr_pq", version="0.6.0", device="cuda:1")
 ```
 
@@ -498,7 +534,7 @@ from PIL import Image
 def save(h):
     Image.frombytes("RGB", (h.width, h.height), h.rgb).save(f"heatmap_{h.frame:04d}.png")
 
-with cv.Session(test_format, ref_format, fps=30, heatmap="threshold") as session:
+with cvh.Session(test_format, ref_format, fps=30, heatmap="threshold") as session:
     for test_frame, ref_frame in pairs:
         for h in session.push(test_frame, ref_frame):  # the frames that became ready (maybe none)
             save(h)
@@ -517,17 +553,45 @@ default); otherwise opening the session raises `CvvdpError`.
 Display models mirror the C API's struct, with pycvvdp's field names:
 
 ```python
-d = cv.DisplayModel("standard_hdr_pq")              # or DisplayModel(name, config_paths=[...])
+d = cvh.DisplayModel("standard_hdr_pq")              # or DisplayModel(name, config_paths=[...])
 d.max_luminance = 4000
 d.E_ambient = 50
-jod, stats = cv.predict(test, ref, test_format, ref_format, display=d)
-cv.displays()      # the display names; cv.versions(), cv.devices()
+jod, stats = cvh.predict(test, ref, test_format, ref_format, display=d)
+cvh.displays()      # the display names; cvh.versions(), cvh.devices()
 ```
 
-Errors from the library raise `cv.CvvdpError`, with the library's message and its `status`
+A display's colour space comes from `color_spaces.json`: its EOTF, and its primaries as
+`d.rgb2xyz` (linear RGB to XYZ), so any of the file's colour spaces with RGB primaries works
+(sRGB, BT.2020, Display P3, Adobe RGB, ...). `d.colorspace = cvh.BT709` or `cvh.BT2020` sets those
+primaries. `d.exposure` multiplies the linear colour before the display's limits, as pycvvdp's
+`exposure` (a display in `display_models.json` can set it; default 1). As in pycvvdp, an `EOTF`
+key in a display's entry isn't used: the EOTF comes from its colour space.
+
+#### Files, through the program
+
+`CLISession` scores files instead of arrays: it starts `cvvdp-halide --interactive` (which must be
+on the PATH) once, and sends it a command line per `predict()`. The keyword arguments are the
+program's options, without dashes and with `_` for `-`:
+
+```python
+with cvh.CLISession() as session:
+    jod = session.predict("test.mp4", "ref.mp4", display="standard_fhd", metric="0.6.0")
+```
+
+It returns the JOD as a float, and raises `cvh.CvvdpError` with the program's error message if the
+program fails, or if it isn't found.
+
+For a quick score, `predict_files()` does the same on one session shared by every call, started by
+the first (so later calls don't start the program again) and ended when Python exits:
+
+```python
+jod = cvh.predict_files("test.mp4", "ref.mp4", display="standard_fhd")
+```
+
+Errors from the library raise `cvh.CvvdpError`, with the library's message and its `status`
 (e.g. `"ERROR_ARGUMENT"`).
 
-`tests/compare_python.py build/Release/cvvdp.dll` checks the interface against pycvvdp, for
+`tests/compare_python.py build-win/Release/cvvdp.dll` checks the interface against pycvvdp, for
 every sample type and layout, linear HDR (and `.exr` files through the program), videos streamed
 and all at once, and displays from `config_paths`.
 

@@ -44,7 +44,7 @@ def _check(status):
 
 
 def versions():
-    """The official releases the library computes, e.g. ["0.5.7", "0.6.0"]."""
+    """The versions the library computes: ["0.5.8", "0.6.0"], the default first."""
     return _lib.versions().decode().split()
 
 
@@ -74,17 +74,26 @@ class DisplayModel:
         d = DisplayModel("standard_hdr_pq")          # read from the JSON files
         d.max_luminance = 4000                        # then change any field
 
-    config_paths: folders whose display_models.json and color_spaces.json are
-    read before the library's (the official's config_paths), to add displays
-    or replace ones of the same name.
+    config_paths: files and folders where display_models.json and
+    color_spaces.json are looked for before the library's, as pycvvdp's
+    config_paths (also the CVVDP_PATH environment variable), to add displays
+    or replace ones of the same name. Every file found is read (pycvvdp reads
+    only the first), so your own file can hold just your displays.
 
     Fields: name, max_luminance, contrast, E_ambient, k_refl, EOTF (EOTF_SRGB,
-    EOTF_PQ, EOTF_HLG, EOTF_LINEAR, EOTF_GAMMA), gamma, colorspace (BT709,
-    BT2020), resolution (width, height), viewing_distance_meters,
-    diagonal_size_inches, fov_diagonal, pixels_per_degree.
+    EOTF_PQ, EOTF_HLG, EOTF_LINEAR, EOTF_GAMMA), gamma, exposure (multiplies
+    the linear colour; 1: none), rgb2xyz (the primaries: linear RGB -> XYZ,
+    3 rows X, Y, Z, as color_spaces.json's RGB2X, RGB2Y, RGB2Z), resolution
+    (width, height), viewing_distance_meters, diagonal_size_inches,
+    fov_diagonal, pixels_per_degree.
+
+    colorspace is a shortcut for rgb2xyz: setting it to BT709 or BT2020 sets
+    those primaries; reading it gives BT709, BT2020, or None for other
+    primaries (e.g. a display in Display P3).
     """
 
     _FIELDS = [name for name, _ in _lib.DisplayModelStruct._fields_]
+    _EXTRA = ["colorspace"]
 
     def __init__(self, name="standard_4k", config_paths=None):
         struct = _lib.DisplayModelStruct()
@@ -95,6 +104,11 @@ class DisplayModel:
         object.__setattr__(self, "_name", None)
 
     def __getattr__(self, field):
+        if field == "colorspace":
+            for space, matrix in _lib.RGB2XYZ.items():
+                if self.rgb2xyz == matrix:
+                    return space
+            return None
         if field not in DisplayModel._FIELDS:
             raise AttributeError(f"DisplayModel has no field '{field}'")
         value = getattr(self._struct, field)
@@ -102,9 +116,16 @@ class DisplayModel:
             return value.decode("utf-8") if value is not None else None
         if field == "resolution":
             return (value[0], value[1])
+        if field == "rgb2xyz":
+            return tuple(tuple(row) for row in value)
         return value
 
     def __setattr__(self, field, value):
+        if field == "colorspace":
+            if value not in _lib.RGB2XYZ:
+                raise ValueError(f"colorspace {value!r}: BT709 or BT2020 (other primaries: set "
+                                 "rgb2xyz)")
+            field, value = "rgb2xyz", _lib.RGB2XYZ[value]
         if field not in DisplayModel._FIELDS:
             raise AttributeError(f"DisplayModel has no field '{field}'")
         if field == "name":
@@ -115,6 +136,13 @@ class DisplayModel:
             width, height = value
             self._struct.resolution[0] = int(width)
             self._struct.resolution[1] = int(height)
+        elif field == "rgb2xyz":
+            rows = [[float(v) for v in row] for row in value]
+            if len(rows) != 3 or any(len(row) != 3 for row in rows):
+                raise ValueError("rgb2xyz: 3 rows of 3 numbers (X, Y, Z)")
+            for r in range(3):
+                for c in range(3):
+                    self._struct.rgb2xyz[r][c] = rows[r][c]
         else:
             setattr(self._struct, field, value)
 
@@ -237,18 +265,24 @@ class Session:
         sample type, and with full_screen_resize in size). Each push's frames have no F.
     fps: frames per second; 0 for an image (one pair).
     display: a display name (read with config_paths) or a DisplayModel.
-    version: the official release, "0.5.7" (default) or "0.6.0".
+    version: "0.5.8" (default) or "0.6.0". Its parameters are read from
+        pycvvdp's cvvdp_parameters.json (0.6.0, which config_paths can
+        replace) or cvvdp_parameters-0_5_8.json, next to the library.
     device: "auto" (default: a GPU if there is one), "cpu", "cuda",
-        "cuda:N", "metal" or "vulkan". Images always run on the CPU.
+        "cuda:N", "metal", "vulkan", "opencl" or "opencl:N". Images always
+        run on the CPU.
     heatmap: None, "raw", "threshold" or "supra-threshold".
-    temporal_padding: None (the release's), "replicate" or "symmetric".
+    temp_padding: None (the version's), "replicate" or "symmetric".
     full_screen_resize: None, or "nearest", "bilinear", "bicubic", "area":
         frames are scaled to the display's resolution (--full-screen-resize), so test
         and reference can have different sizes.
+    config_paths: files and folders where the display files (for a display
+        name) and 0.6.0's cvvdp_parameters.json are looked for first, as
+        pycvvdp's config_paths (see DisplayModel).
     """
 
     def __init__(self, test_format, ref_format, fps=0, display="standard_4k", version=None,
-                 device="auto", heatmap=None, temporal_padding=None,
+                 device="auto", heatmap=None, temp_padding=None,
                  full_screen_resize=None, config_paths=None):
         self._handle = None
         if not isinstance(test_format, Format) or not isinstance(ref_format, Format):
@@ -259,8 +293,8 @@ class Session:
                                  "frame at a time (predict() takes whole videos)")
         if heatmap not in _lib.HEATMAP:
             raise ValueError(f"heatmap {heatmap!r}: None, 'raw', 'threshold' or 'supra-threshold'")
-        if temporal_padding not in _lib.PADDING:
-            raise ValueError(f"temporal_padding {temporal_padding!r}: None, 'replicate' or "
+        if temp_padding not in _lib.PADDING:
+            raise ValueError(f"temp_padding {temp_padding!r}: None, 'replicate' or "
                              "'symmetric'")
         if full_screen_resize not in _lib.RESIZE:
             raise ValueError(f"full_screen_resize {full_screen_resize!r}: None, 'nearest', "
@@ -284,7 +318,10 @@ class Session:
         if version is not None:
             config.version = str(version).encode("utf-8")
         config.display = ctypes.pointer(self.display._struct)
-        config.temporal_padding = _lib.PADDING[temporal_padding]
+        # Kept until the session is open (the library reads them then).
+        paths, keep_paths = _lib.path_list(config_paths)
+        config.config_paths = paths
+        config.temp_padding = _lib.PADDING[temp_padding]
         config.full_screen_resize = _lib.RESIZE[full_screen_resize]
         config.heatmap = _lib.HEATMAP[heatmap]
         config.distogram = 1  # for stats' Q_per_ch and rho_band
@@ -433,7 +470,7 @@ def predict(test, ref, test_format, ref_format, fps=0, **options):
         without for one image (e.g. "HWC"). Both must have the same number of
         frames.
     fps: frames per second; 0 (the default) for an image.
-    options: as Session's (display, version, device, heatmap, temporal_padding,
+    options: as Session's (display, version, device, heatmap, temp_padding,
         full_screen_resize, config_paths).
     """
     test_view = _arrays.describe(test, "test")

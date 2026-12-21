@@ -2,16 +2,22 @@
 JSON (one line): {"version", "jod", "frame_q", "seconds"}.
 
 compare_jod.py runs this in its own process for each case, with
-PYTHONPATH set to the version's folder in build/official/ (see
-install_official.py), so that version's pycvvdp is the one imported. Not
-meant to be run by hand, but it can be:
+PYTHONPATH set to test_data/official/dev_0_6_0 (see install_official.py), so
+that pycvvdp is the one imported. Not meant to be run by hand, but it can be:
 
-    set PYTHONPATH=build\\official\\0.6.0
-    .venv\\Scripts\\python tests/run_official.py --test T --ref R --display standard_4k
+    set PYTHONPATH=test_data\\\\official\\dev_0_6_0
+    .venv\\Scripts\\python tests/run_official.py --test T --ref R --display standard_4k --metric 0.6.0
+
+--metric picks the version: 0.6.0 is pycvvdp.cvvdp, 0.5.8 pycvvdp.cvvdp_0_5_8.
+0.5.8 runs with replicate temporal padding (unless --temp-padding says
+otherwise), as its parameter file intends: at the pinned commit, the file
+gives the padding under an older key name, which load_config doesn't read (it reads
+"temp_padding"), so on its own it uses symmetric padding for both versions.
+pycvvdp renamed the key to "temp_padding" in e751b76 (15 Dec).
 
 --fix-pyramid patches gausspyr_reduce's right-edge bug, in memory only (see
 compare_pyramid.py): the 0.5.7 release on PyPI has the bug; the official
-main branch (build/official/0.5.7) and the 0.6.0 branch have it fixed.
+main and dev_0_6_0 branches have it fixed.
 """
 
 import argparse
@@ -69,6 +75,7 @@ def main():
     parser.add_argument("--test", required=True)
     parser.add_argument("--ref", required=True)
     parser.add_argument("--display", required=True)
+    parser.add_argument("--metric", default="0.6.0", choices=["0.5.8", "0.6.0"])
     parser.add_argument("--device", default="auto", choices=["auto", "cpu", "cuda"])
     parser.add_argument("--fix-pyramid", action="store_true")
     # The official run_cvvdp.py's options (compare_jod.py's command-line
@@ -111,7 +118,14 @@ def main():
                        device=torch.device(device_name), quiet=True)
     if args.temp_padding is not None:
         metric_args["temp_padding"] = args.temp_padding
-    metric = pycvvdp.cvvdp(**metric_args)
+    elif args.metric == "0.5.8":
+        metric_args["temp_padding"] = "replicate"  # its file's (see the top)
+    if args.metric == "0.5.8":
+        # config_paths=[] each time: cvvdp_0_5_8 inserts its file into the
+        # list it's given, and the default list is shared between calls.
+        metric = pycvvdp.cvvdp_0_5_8(config_paths=[], **metric_args)
+    else:
+        metric = pycvvdp.cvvdp(**metric_args)
     # As run_cvvdp.py: -2 asks the reader to count the frames (and -n, the
     # frame count, isn't used here, so -1: all frames).
     frames = -2 if args.count_frames else -1

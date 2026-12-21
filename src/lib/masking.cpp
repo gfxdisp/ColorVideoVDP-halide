@@ -18,6 +18,7 @@ MaskingParams masking_params(const VersionParams &version) {
         }
     }
     params.d_max_pow = std::pow(10.0f, version.d_max);
+    params.mask_c_pow = std::pow(10.0f, version.mask_c);
     return params;
 }
 

@@ -11,13 +11,13 @@ namespace {
 
 // 0.6.0's peak frequency of each band, in cycles per pixel (times ppd:
 // cycles/degree), finest first, the last the baseband; from the official
-// lpyr_dec (freq_peaks).
-constexpr double kBandPeaks[] = {0.499756,   0.148438,   0.0705566,  0.0349121,  0.017334,
-                                 0.00878906, 0.00439453, 0.00219727, 0.000976562};
+// lpyr_dec (freq_peaks, dev_0_6_0 of 13 Dec 2026).
+constexpr double kBandPeaks[] = {0.5,        0.122559,   0.0585938,  0.0290527,  0.0144043,
+                                 0.00732422, 0.00366211, 0.00170898, 0.000976562};
 constexpr int kBandPeakCount = static_cast<int>(sizeof(kBandPeaks) / sizeof(kBandPeaks[0]));
 
 // The peak frequency of band b, in cycles/degree.
-//   old_band_peaks (0.5.6): band 0 at ppd/2 (the highest frequency the
+//   old_band_peaks (0.5.8): band 0 at ppd/2 (the highest frequency the
 //     pixels can show), band b >= 1 at 0.3228 * ppd/2 / 2^(b-1), halving
 //     each level (the original paper's formula).
 //   otherwise (0.6.0): kBandPeaks[b] * ppd (b < kBandPeakCount).
@@ -45,8 +45,8 @@ std::vector<double> band_frequencies(int width, int height, double ppd,
         first_low_band++;
     }
     // The bands above kMinFrequency, plus bands_below_min_freq more:
-    //   0.5.6: 2 (the official keeps the first low band and the baseband below it)
-    //   0.6.0: 0 (it stops just before the first low band)
+    //   pycvvdp 0.5.7: 2 (it kept the first low band and the baseband below it)
+    //   dev_0_6_0, both versions: 0 (it stops just before the first low band)
     const int bands_for_ppd = first_low_band + bands_below_min_freq;
     // The image can be halved floor(log2(min(width, height))) - 1 times
     // (official max_levels), giving that many bands plus the baseband.

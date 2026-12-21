@@ -5,7 +5,7 @@
  * same with deterministic noise as the test; 640x360, Y'CbCr 4:2:0, 8-bit, 12
  * frames at 25 fps: more than the 9-frame temporal filter, so both the kept
  * frames and the frames scored as pushed are used) and writes it as .y4m
- * files, which cvvdp-halide reads with FFmpeg. Then, for releases 0.5.7 and
+ * files, which cvvdp-halide reads with FFmpeg. Then, for versions 0.5.8 and
  * 0.6.0:
  *   1. streamed frame by frame (with a heatmap, if the build has them): the
  *      JOD matches cvvdp-halide's on the .y4m files, and every frame's
@@ -300,7 +300,7 @@ int main(int argc, char **argv) {
 
     printf("Versions: %s\nDevices: %s\n\n", cvvdp_versions(), cvvdp_devices());
 
-    const char *versions[2] = {"0.5.7", "0.6.0"};
+    const char *versions[2] = {"0.5.8", "0.6.0"};
     for (int v = 0; v < 2; v++) {
         const char *version = versions[v];
         char what[256];
@@ -356,7 +356,7 @@ int main(int argc, char **argv) {
         cvvdp_session_close(session);
     }
     int ignored = 0;
-    const double standard = all_at_once_jod("0.5.7", &ignored);
+    const double standard = all_at_once_jod("0.5.8", &ignored);
     char what[256];
     snprintf(what, sizeof(what), "1000 cd/m^2: JOD %.6f, differs from 200 cd/m^2's %.6f",
              brighter, standard);

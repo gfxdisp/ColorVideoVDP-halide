@@ -139,7 +139,7 @@ int main(int argc, char **argv) {
 
     // Padding, as main does it: main decodes min(fl, N) frames ahead.
     const int decoded_ahead = std::min(fl, static_cast<int>(frames.size()));
-    for (int source : cvvdp::padding_frame_sources(fl, decoded_ahead, version->temporal_padding)) {
+    for (int source : cvvdp::padding_frame_sources(fl, decoded_ahead, version->temp_padding)) {
         FramePair &pair = frames[source];
         const int slot = rings.take_slot();
         Halide::Runtime::Buffer<float, 3> test_slot = rings.test.sliced(3, slot);

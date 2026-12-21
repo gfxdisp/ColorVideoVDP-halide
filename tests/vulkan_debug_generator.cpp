@@ -127,6 +127,7 @@ public:
     Input<Buffer<float, 1>> mask_q{"mask_q"};
     Input<Buffer<float, 2>> xcm_pow{"xcm_pow"};
     Input<float> d_max_pow{"d_max_pow"};
+    Input<float> mask_c_pow{"mask_c_pow"};
 
     // Each (x, y, ch), the frame's size, 4 channels.
     Output<Buffer<float, 3>> temporal{"temporal"};
@@ -144,7 +145,7 @@ public:
         const Sensitivities s = contrast_sensitivity(test_pyr, ref_pyr, csf_curves,
                                                      lum_adapt_reference, csf_extrapolate);
         differences = masked_differences(test_pyr, ref_pyr, s, band_count, lum_adapt_reference,
-                                         mask_p, mask_q, xcm_pow, d_max_pow, 4);
+                                         mask_p, mask_q, xcm_pow, d_max_pow, mask_c_pow, 4);
         temporal(x, y, c) = test_temporal(x, y, c);
         contrast(x, y, c) = test_pyr.contrast[0](x, y, c);
         sensitivity_out(x, y, c) = s.test[0](x, y, c);

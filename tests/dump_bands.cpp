@@ -2,6 +2,7 @@
 // degree and the spatial frequency bands chosen for the given sizes.
 //
 // Usage: dump_bands <version> <width> <height> [<width> <height> ...]
+// (version: 0.5.8 or 0.6.0, read from its parameter file next to the program)
 // Prints one line per display and size:
 //   <display> <width> <height> <ppd> <band count> <frequency 0> <frequency 1> ...
 
@@ -12,24 +13,22 @@
 #include <vector>
 
 #include "bands.h"
-#include "cvvdp_versions.h"
 #include "display_model.h"
+#include "parameters.h"
 
 int main(int argc, char **argv) {
     if (argc < 4 || argc % 2 != 0) {
         std::fprintf(stderr, "Usage: dump_bands <version> <width> <height> [<width> <height> ...]\n");
         return 2;
     }
-    const cvvdp::VersionParams *version = nullptr;
-    for (const cvvdp::VersionParams &v : cvvdp::kVersions) {
-        if (std::string(argv[1]) == v.version) {
-            version = &v;
-        }
-    }
-    if (version == nullptr) {
-        std::fprintf(stderr, "error: unknown version '%s'\n", argv[1]);
+    // The version's parameters, from its file next to the program.
+    cvvdp::VersionParams parameters;
+    std::string parameters_error;
+    if (!cvvdp::load_parameters(argv[1], nullptr, parameters, parameters_error)) {
+        std::fprintf(stderr, "error: %s\n", parameters_error.c_str());
         return 2;
     }
+    const cvvdp::VersionParams *version = &parameters;
     // Every display in the library's display_models.json.
     std::vector<std::string> names;
     std::string error;

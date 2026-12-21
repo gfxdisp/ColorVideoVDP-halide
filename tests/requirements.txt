@@ -1,7 +1,8 @@
 # Python packages for the tests and benchmarks (compare_jod.py,
 # timing/run_benchmarks.py, ...): the official PyTorch ColorVideoVDP and what it
 # needs. Install into the same ./.venv as the build's requirements.txt:
-#   uv pip install -r tests/requirements.txt
+#   .venv/bin/pip install -r tests/requirements.txt       (Linux, macOS)
+#   .venv\Scripts\pip install -r tests/requirements.txt   (Windows)
 #
 # The CUDA 12.6 build of PyTorch is used because it still supports older
 # NVIDIA GPUs (e.g. GTX 10-series, compute capability 6.1); the CUDA 12.8+

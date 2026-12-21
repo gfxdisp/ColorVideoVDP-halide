@@ -15,7 +15,7 @@ the correct mirrored edge instead, so the official function is patched here
 to do the same (only that one check changes).
 
 Usage:
-    python tests/compare_pyramid.py build/Release/dump_pyramid.exe
+    python tests/compare_pyramid.py build-win/Release/dump_pyramid.exe
 """
 
 import argparse
@@ -120,7 +120,7 @@ def official_pyramid(test_path, ref_path, version, display, frame_count):
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("exe", type=Path, help="path to the dump_pyramid executable")
-    parser.add_argument("--work-dir", type=Path, default=REPO / "build" / "pyramid_cases")
+    parser.add_argument("--work-dir", type=Path, default=REPO / "test_data" / "pyramid_cases")
     parser.add_argument("--tolerance", type=float, default=1e-4,
                         help="largest allowed error, relative to each channel's largest "
                              "value at that level (default: 1e-4)")

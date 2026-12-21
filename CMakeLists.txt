@@ -1,4 +1,9 @@
 cmake_minimum_required(VERSION 3.28)
+# vcpkg's FindFFMPEG passes NAMES "": the same either way, but CMake 3.31+
+# warns unless it's told which behaviour to use.
+if (POLICY CMP0174)
+  cmake_policy(SET CMP0174 NEW)
+endif ()
 # The Windows preset uses vcpkg from .vcpkg in this folder (see README.md);
 # say how to get it if it's missing (before project(), which loads it).
 if (CMAKE_TOOLCHAIN_FILE AND NOT EXISTS "${CMAKE_TOOLCHAIN_FILE}")
@@ -18,8 +23,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 if (NOT Halide_DIR)
   if (WIN32)
     set(venv_python "${CMAKE_SOURCE_DIR}/.venv/Scripts/python.exe")
-    set(make_venv "uv venv --seed --python 3.12 .venv")
-    set(install_requirements "uv pip install -r requirements.txt")
+    set(make_venv "py -3.12 -m venv .venv")
+    set(install_requirements ".venv\\Scripts\\pip install -r requirements.txt")
   else ()
     set(venv_python "${CMAKE_SOURCE_DIR}/.venv/bin/python")
     set(make_venv "python3 -m venv .venv")
@@ -79,14 +84,12 @@ endif ()
 # macOS: brew install openexr. Only the program uses it, not the library.
 find_package(OpenEXR CONFIG REQUIRED)
 
-# ---- Version parameters: data/cvvdp_versions.json -> cvvdp_versions.h -------
-include(cmake/generate_versions.cmake)
-cvvdp_generate_versions("${CMAKE_SOURCE_DIR}/data/cvvdp_versions.json"
-                        "${CMAKE_BINARY_DIR}/generated/cvvdp_versions.h")
-
-# ---- Display models: data/display_models.json + color_spaces.json -----------
-# Read by the library at run time (src/lib/display_model.cpp), from next to
-# the library: copied there after each build of cvvdp (below).
+# ---- Parameters and display models: data/*.json -----------------------------
+# Read by the library at run time, from next to the library (copied there
+# after each build of cvvdp, below) or from config_paths:
+# cvvdp_parameters.json (0.6.0) and cvvdp_parameters-0_5_8.json (0.5.8),
+# pycvvdp's files unchanged (src/lib/parameters.cpp); display_models.json and
+# color_spaces.json (src/lib/display_model.cpp).
 
 # ---- CSF table: data/csf_lut_weber_fixed_size.json -> csf_lut.h ---------------
 include(cmake/generate_csf_lut.cmake)
@@ -124,7 +127,7 @@ option(CVVDP_PROFILE "Build the frame pipelines with Halide's profiler" OFF)
 # GPU when it runs (the device).
 # Every pipeline's name says its device (_cpu, _cuda, ...): the plain names
 # would clash with cvvdp.h (cvvdp_frame is its frame type). Halide generates the GPU code itself, so
-# building needs no CUDA toolkit or Vulkan SDK; running needs only the GPU
+# building needs no CUDA toolkit, Vulkan SDK or OpenCL SDK; running needs only the GPU
 # driver.
 #   CVVDP_CUDA (on by default, except on macOS, which has no NVIDIA driver):
 #     NVIDIA GPUs, built for one compute capability (CVVDP_CUDA_CAPABILITY,
@@ -135,6 +138,9 @@ option(CVVDP_PROFILE "Build the frame pipelines with Halide's profiler" OFF)
 #   CVVDP_VULKAN (off by default; experimental): any GPU with a Vulkan 1.3
 #     driver (NVIDIA, AMD, Intel), with 8- and 16-bit storage (for the
 #     input samples).
+#   CVVDP_OPENCL (off by default; experimental): any GPU with an OpenCL
+#     driver that has float16 (the cl_khr_fp16 extension, for the float16
+#     ring buffers): most AMD and Intel GPUs, but not NVIDIA's OpenCL.
 if (APPLE)
   set(cuda_default OFF)
   set(metal_default ON)
@@ -145,6 +151,7 @@ endif ()
 option(CVVDP_CUDA "Also build CUDA versions of the video pipelines" ${cuda_default})
 option(CVVDP_METAL "Also build Metal versions of the video pipelines (macOS only)" ${metal_default})
 option(CVVDP_VULKAN "Also build Vulkan versions of the video pipelines (experimental)" OFF)
+option(CVVDP_OPENCL "Also build OpenCL versions of the video pipelines (experimental)" OFF)
 if (CVVDP_METAL AND NOT APPLE)
   message(FATAL_ERROR "CVVDP_METAL is only for macOS: configure with -DCVVDP_METAL=OFF")
 endif ()
@@ -195,6 +202,9 @@ set(cuda_features cuda cuda_capability_${cuda_capability})
 set(metal_features metal)
 # vk_float16: the ring buffers are float16 (see the colour pipelines below).
 set(vulkan_features vulkan vk_int8 vk_int16 vk_float16 vk_v13)
+# cl_half: the ring buffers are float16; Halide won't build OpenCL code that
+# stores float16 without it, and it then needs a GPU with cl_khr_fp16.
+set(opencl_features opencl cl_half)
 set(gpu_apis "")
 if (CVVDP_CUDA)
   list(APPEND gpu_apis cuda)
@@ -204,6 +214,9 @@ if (CVVDP_METAL)
 endif ()
 if (CVVDP_VULKAN)
   list(APPEND gpu_apis vulkan)
+endif ()
+if (CVVDP_OPENCL)
+  list(APPEND gpu_apis opencl)
 endif ()
 # Heatmaps (--heatmap): with CVVDP_HEATMAP off, none of the heatmap pipelines
 # are built (cvvdp_frame_heatmap_cpu, cvvdp_image_heatmap_cpu, and each GPU's
@@ -224,7 +237,7 @@ option(CVVDP_HEATMAP "Build the heatmap pipelines (--heatmap)" ON)
 #     internal error, "iter != m.end()"), and Anderson2021 crashes on
 #     cvvdp_frame_cuda. So for now build-auto is built with CVVDP_CUDA=OFF.
 # Only the pipelines the benchmark uses are set up for it, so heatmaps,
-# Metal and Vulkan must be off.
+# Metal, Vulkan and OpenCL must be off.
 option(CVVDP_AUTOSCHEDULE "Schedule the pipelines with Halide's autoschedulers" OFF)
 # Each is the AUTOSCHEDULER argument and its parameters (added to the
 # libraries' PARAMS below); empty without CVVDP_AUTOSCHEDULE.
@@ -233,9 +246,9 @@ set(cpu_autoschedule_params "")
 set(cuda_autoscheduler "")
 set(cuda_autoschedule_params "")
 if (CVVDP_AUTOSCHEDULE)
-  if (CVVDP_HEATMAP OR CVVDP_METAL OR CVVDP_VULKAN)
-    message(FATAL_ERROR "CVVDP_AUTOSCHEDULE needs CVVDP_HEATMAP=OFF, CVVDP_METAL=OFF and "
-                        "CVVDP_VULKAN=OFF")
+  if (CVVDP_HEATMAP OR CVVDP_METAL OR CVVDP_VULKAN OR CVVDP_OPENCL)
+    message(FATAL_ERROR "CVVDP_AUTOSCHEDULE needs CVVDP_HEATMAP=OFF, CVVDP_METAL=OFF, "
+                        "CVVDP_VULKAN=OFF and CVVDP_OPENCL=OFF")
   endif ()
   set(cpu_autoscheduler AUTOSCHEDULER Halide::Adams2019)
   set(cpu_autoschedule_params autoscheduler.parallelism=16 autoscheduler.beam_size=1)
@@ -345,21 +358,20 @@ endforeach ()
 # include/cvvdp.h) is built from it, and the test tools link it to reach the
 # C++ functions directly. Position-independent, so it can go into a shared
 # library on Linux and macOS.
-add_library(cvvdp_core STATIC src/lib/display_model.cpp src/lib/temporal.cpp src/lib/bands.cpp
-            src/lib/csf.cpp src/lib/masking.cpp src/lib/cuda_memory_pool.cpp)
+add_library(cvvdp_core STATIC src/lib/display_model.cpp src/lib/config_files.cpp
+            src/lib/parameters.cpp src/lib/temporal.cpp src/lib/bands.cpp src/lib/csf.cpp
+            src/lib/masking.cpp src/lib/cuda_memory_pool.cpp)
 set_target_properties(cvvdp_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(cvvdp_core PUBLIC ${cvvdp_pipelines} cvvdp_runtime)
 # dladdr (display_model.cpp finds the library's own folder with it): libdl on
 # older Linux; empty on Windows and where it's part of libc.
 target_link_libraries(cvvdp_core PUBLIC ${CMAKE_DL_LIBS})
-# src/lib: the generated headers include src/lib headers (e.g.
-# cvvdp_versions.h includes cvvdp_params.h). MSVC finds those through the
-# including .cpp's folder, but GCC only looks next to the generated header and
-# in these folders.
+# src/lib: the library's headers, for the test tools that use cvvdp_core's
+# C++ functions directly.
 # include: the display models are the C API's cvvdp_display_model (cvvdp.h).
 target_include_directories(cvvdp_core PUBLIC src/lib include "${CMAKE_BINARY_DIR}/generated")
 # third_party: nlohmann/json (one header, MIT licence, copied into the repo),
-# which display_model.cpp reads the display JSON files with.
+# which display_model.cpp and parameters.cpp read the JSON files with.
 target_include_directories(cvvdp_core PRIVATE third_party)
 # What this build has, for the code that picks the pipelines (PUBLIC: for
 # src/lib/cvvdp.cpp, in the cvvdp library).
@@ -378,6 +390,9 @@ endif ()
 if (CVVDP_VULKAN)
   target_compile_definitions(cvvdp_core PUBLIC CVVDP_VULKAN)  # the Vulkan pipelines
 endif ()
+if (CVVDP_OPENCL)
+  target_compile_definitions(cvvdp_core PUBLIC CVVDP_OPENCL)  # the OpenCL pipelines
+endif ()
 
 # cvvdp, the library (shared: cvvdp.dll, libcvvdp.so, libcvvdp.dylib): the C
 # interface in include/cvvdp.h (src/lib/cvvdp.cpp) over cvvdp_core. Only the
@@ -395,14 +410,17 @@ set_target_properties(cvvdp PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_I
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_options(cvvdp PRIVATE "LINKER:--exclude-libs,ALL")
 endif ()
-# The display models, read at run time from the library's own folder (also
-# the folder of the programs built here, which link cvvdp_core directly).
+# The parameters and display models, read at run time from the library's
+# own folder (also the folder of the programs built here, which link
+# cvvdp_core directly).
 add_custom_command(TARGET cvvdp POST_BUILD
                    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                           "${CMAKE_SOURCE_DIR}/data/cvvdp_parameters.json"
+                           "${CMAKE_SOURCE_DIR}/data/cvvdp_parameters-0_5_8.json"
                            "${CMAKE_SOURCE_DIR}/data/display_models.json"
                            "${CMAKE_SOURCE_DIR}/data/color_spaces.json"
                            "$<TARGET_FILE_DIR:cvvdp>"
-                   COMMENT "Copying the display JSON files next to the library")
+                   COMMENT "Copying the parameter and display JSON files next to the library")
 
 # cvvdp-halide, the command-line program (src/cli): reads the arguments and
 # the files (FFmpeg for videos, PNG/JPEG for images, OpenEXR for .exr), scores
@@ -424,6 +442,29 @@ foreach (target IN ITEMS cvvdp_core cvvdp cvvdp-halide)
     target_compile_options(${target} PRIVATE -Wall -Wextra)
   endif ()
 endforeach ()
+
+# ---- Installing (Linux and macOS): cmake --install <build folder> ------------
+# The usual layout under the install prefix (CMAKE_INSTALL_PREFIX or --prefix):
+#   bin/cvvdp-halide, lib/libcvvdp.so (.dylib), include/cvvdp.h, and the JSON
+#   files in share/cvvdp-halide/, where the library looks for them
+#   (../share/cvvdp-halide from its own folder; src/lib/config_files.h).
+# The installed program finds the library through its rpath (../lib). Windows
+# has no install rules: there the JSON files stay next to the DLL.
+if (NOT WIN32)
+  include(GNUInstallDirs)
+  if (APPLE)
+    set_target_properties(cvvdp-halide PROPERTIES INSTALL_RPATH "@loader_path/../${CMAKE_INSTALL_LIBDIR}")
+  else ()
+    set_target_properties(cvvdp-halide PROPERTIES INSTALL_RPATH "$ORIGIN/../${CMAKE_INSTALL_LIBDIR}")
+  endif ()
+  install(TARGETS cvvdp cvvdp-halide
+          RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}"
+          LIBRARY DESTINATION "${CMAKE_INSTALL_LIBDIR}")
+  install(FILES include/cvvdp.h DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}")
+  install(FILES data/cvvdp_parameters.json data/cvvdp_parameters-0_5_8.json
+                data/display_models.json data/color_spaces.json
+          DESTINATION "${CMAKE_INSTALL_DATADIR}/cvvdp-halide")
+endif ()
 
 # ---- Tests (run with: ctest --preset release) --------------------------------
 enable_testing()
@@ -521,6 +562,8 @@ else ()
   target_compile_options(api_check PRIVATE -Wall -Wextra)
   target_link_libraries(api_check PRIVATE m)  # fabs, isnan
 endif ()
+# Its files go in api_check_work: not api_check, which on Linux and macOS is
+# the program itself.
 file(MAKE_DIRECTORY "${CMAKE_BINARY_DIR}/api_check_work")
 add_test(NAME library_api_matches_program
          COMMAND api_check $<TARGET_FILE:cvvdp-halide> "${CMAKE_BINARY_DIR}/api_check_work")
@@ -596,7 +639,7 @@ if (EXISTS "${CVVDP_TEST_PYTHON}")
   # The Python bindings (python/cvvdp_halide, on the cvvdp library) against
   # the official metric: every sample type and layout, linear HDR, videos
   # streamed and all at once, displays from config_paths; and OpenEXR images
-  # read by the program. Needs build/official (tests/install_official.py).
+  # read by the program. Needs test_data/official (tests/install_official.py).
   add_test(NAME python_bindings_match_pytorch
            COMMAND "${CVVDP_TEST_PYTHON}" tests/compare_python.py $<TARGET_FILE:cvvdp>
                    --exe $<TARGET_FILE:cvvdp-halide>

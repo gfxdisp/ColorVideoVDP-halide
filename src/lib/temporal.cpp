@@ -21,14 +21,15 @@ int temporal_filter_length(double fps) {
     return 2 * static_cast<int>(std::ceil(0.125 * fps)) + 1;
 }
 
-Halide::Runtime::Buffer<float, 2> temporal_filters(double fps) {
+Halide::Runtime::Buffer<float, 2> temporal_filters(double fps, const float sigma_tf[4],
+                                                   const float beta_tf[4]) {
     // From the official get_temporal_filters ("default" transient filter).
     // 1. The frequency response at n_omega frequencies spaced evenly from 0
     //    to fps/2 (torch.linspace):
     //      sustained (channels 0-2): exp(-omega^beta / sigma)
     //      transient (channel 3):    exp(-(omega^beta - 5^beta)^2 / sigma),
     //                                peaking at 5 Hz
-    //    with beta, sigma = kBetaTf[channel], kSigmaTf[channel].
+    //    with beta, sigma = beta_tf[channel], sigma_tf[channel].
     // 2. An inverse real DFT with fl points (torch.fft.irfft(R, n=fl)). The
     //    response is real, so for odd fl this is
     //      r[t] = (R[0] + 2 * sum_{k>=1} R[k] * cos(2*pi*k*t / fl)) / fl.
@@ -40,8 +41,8 @@ Halide::Runtime::Buffer<float, 2> temporal_filters(double fps) {
     Halide::Runtime::Buffer<float, 2> filters(fl, 4);
 
     for (int channel = 0; channel < 4; channel++) {
-        const double beta = kBetaTf[channel];
-        const double sigma = kSigmaTf[channel];
+        const double beta = beta_tf[channel];
+        const double sigma = sigma_tf[channel];
         std::vector<double> response(n_omega);
         for (int k = 0; k < n_omega; k++) {
             const double omega = (fps / 2.0) * k / (n_omega - 1);
@@ -78,10 +79,10 @@ int symmetric_frame_index(int frame_index, int frame_count) {
 }
 
 std::vector<int> padding_frame_sources(int filter_length, int frames_decoded,
-                                       TemporalPadding padding) {
+                                       TempPadding padding) {
     std::vector<int> sources;
     for (int k = filter_length - 1; k >= 1; k--) {
-        sources.push_back(padding == TemporalPadding::Symmetric
+        sources.push_back(padding == TempPadding::Symmetric
                               ? symmetric_frame_index(-k, frames_decoded)
                               : 0);
     }
