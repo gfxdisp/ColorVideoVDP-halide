@@ -33,4 +33,8 @@ bool find_config_files(const std::string &name, const char *const *config_paths,
 // The folder of the module (DLL, shared library or program) this code is in.
 std::filesystem::path module_folder();
 
+// The folders with the library's own JSON files, in the order they're tried
+// (step 4 above): its own folder, then ../share/cvvdp-halide from it.
+std::vector<std::filesystem::path> own_config_folders();
+
 }  // namespace cvvdp

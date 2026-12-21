@@ -106,16 +106,20 @@ bool find_config_files(const std::string &name, const char *const *config_paths,
             add(found, path / file_name);
         }
     }
-    // 4. The library's own files: next to it, then (installed on Linux or
-    // macOS, the library in lib/) in ../share/cvvdp-halide.
-    const std::filesystem::path folder = module_folder();
-    for (const std::filesystem::path &own :
-         {folder / file_name, folder / ".." / "share" / "cvvdp-halide" / file_name}) {
-        if (is_file(own)) {
-            add(found, own);
+    // 4. The library's own files.
+    for (const std::filesystem::path &folder : own_config_folders()) {
+        if (is_file(folder / file_name)) {
+            add(found, folder / file_name);
         }
     }
     return true;
+}
+
+std::vector<std::filesystem::path> own_config_folders() {
+    // Next to the library, then (installed on Linux or macOS, the library in
+    // lib/) ../share/cvvdp-halide.
+    const std::filesystem::path folder = module_folder();
+    return {folder, folder / ".." / "share" / "cvvdp-halide"};
 }
 
 std::filesystem::path module_folder() {
