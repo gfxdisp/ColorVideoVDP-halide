@@ -14,23 +14,30 @@ import sys
 
 if sys.platform == "win32":
     LIBRARY_NAME = "cvvdp.dll"
+    BUILD_FOLDER = "build-win/Release"
 elif sys.platform == "darwin":
     LIBRARY_NAME = "libcvvdp.dylib"
+    BUILD_FOLDER = "build-macos"
 else:
     LIBRARY_NAME = "libcvvdp.so"
+    BUILD_FOLDER = "build-linux"
 
-# The environment variable naming the library file, for development against
-# a build (e.g. build-win/Release/cvvdp.dll), used if the package has none.
+# The environment variable naming the library file, or the folder it's in, for
+# development against a build (e.g. build-linux/libcvvdp.so or build-linux),
+# used if the package has none.
 LIBRARY_VARIABLE = "CVVDP_LIBRARY"
 
 
 def _load():
     """Loads the library: the one in this package's folder (where a wheel
-    puts it), else the file CVVDP_LIBRARY names."""
+    puts it), else the file CVVDP_LIBRARY names, or LIBRARY_NAME in the folder
+    it names."""
     tried = []
     candidates = [os.path.join(os.path.dirname(os.path.abspath(__file__)), LIBRARY_NAME)]
-    if os.environ.get(LIBRARY_VARIABLE):
-        candidates.append(os.environ[LIBRARY_VARIABLE])
+    variable = os.environ.get(LIBRARY_VARIABLE)
+    if variable:
+        candidates.append(os.path.join(variable, LIBRARY_NAME) if os.path.isdir(variable)
+                          else variable)
     for path in candidates:
         if not os.path.isfile(path):
             tried.append(f"{path} (not found)")
@@ -45,8 +52,8 @@ def _load():
         except OSError as e:
             tried.append(f"{path} ({e})")
     raise ImportError(f"cvvdp_halide: can't load the {LIBRARY_NAME} library. Tried: "
-                      + "; ".join(tried) + f". Set {LIBRARY_VARIABLE} to the library's path "
-                      "(e.g. build-win/Release/cvvdp.dll) to use a build.")
+                      + "; ".join(tried) + f". Set {LIBRARY_VARIABLE} to the library or its folder "
+                      f"(e.g. {BUILD_FOLDER}/{LIBRARY_NAME} or {BUILD_FOLDER}) to use a build.")
 
 
 lib = _load()

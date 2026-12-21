@@ -438,11 +438,18 @@ An image sequence is a file name with a frame number in it, e.g. `frames/test_%0
 
 `python/cvvdp_halide` is a Python interface to the library. It needs no other package: numpy
 arrays, torch tensors and Pillow images are read through their own descriptions of their memory, and the library is called through `ctypes`.
-It loads the library from its own folder, or from the file the `CVVDP_LIBRARY` environment variable names. To
-use a build:
+It loads the library from its own folder, or from the file the `CVVDP_LIBRARY` environment variable names,
+or the folder with it. To use a build or an installed library (Linux and macOS):
+
+```bash
+export CVVDP_LIBRARY=build-linux               # or build-linux/libcvvdp.so, or /usr/local/lib
+export PYTHONPATH=python
+```
+
+On Windows:
 
 ```bat
-set CVVDP_LIBRARY=build-win\\Release\\cvvdp.dll
+set CVVDP_LIBRARY=build-win\\Release
 set PYTHONPATH=python
 ```
 

@@ -19,8 +19,8 @@
 
 Needs no other package: numpy and torch arrays are read through their own
 memory descriptions. The library (cvvdp.dll, libcvvdp.so or libcvvdp.dylib)
-is loaded from this package's folder, or from the file the CVVDP_LIBRARY
-environment variable names.
+is loaded from this package's folder, or from the file (or the folder with
+it) that the CVVDP_LIBRARY environment variable names.
 """
 
 from .metric import (BT709, BT2020, EOTF_GAMMA, EOTF_HLG, EOTF_LINEAR, EOTF_PQ, EOTF_SRGB, FLOAT,

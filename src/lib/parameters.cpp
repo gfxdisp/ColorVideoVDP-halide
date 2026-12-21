@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <system_error>
 #include <vector>
 
 #include "config_files.h"
@@ -233,10 +234,24 @@ bool load_parameters(const std::string &name, const char *const *config_paths,
         error = "unknown version '" + name + "' (" + kVersionNames + ")";
         return false;
     }
-    // As pycvvdp's cvvdp_0_5_8, which puts its file first in config_paths.
-    const std::string own_0_5_8 = (module_folder() / "cvvdp_parameters-0_5_8.json").u8string();
+    // As pycvvdp's cvvdp_0_5_8, which puts its file first in config_paths:
+    // the library's own, found where its other files are (own_config_folders).
+    std::string own_0_5_8;
     std::vector<const char *> paths;
     if (name == "0.5.8") {
+        for (const std::filesystem::path &folder : own_config_folders()) {
+            const std::filesystem::path path = folder / "cvvdp_parameters-0_5_8.json";
+            std::error_code ignored;
+            if (std::filesystem::is_regular_file(path, ignored)) {
+                own_0_5_8 = path.u8string();
+                break;
+            }
+        }
+        if (own_0_5_8.empty()) {
+            error = "the library's cvvdp_parameters-0_5_8.json wasn't found (in '" +
+                    module_folder().u8string() + "' or its ../share/cvvdp-halide)";
+            return false;
+        }
         paths.push_back(own_0_5_8.c_str());
     }
     for (const char *const *entry = config_paths; entry != nullptr && *entry != nullptr; entry++) {
