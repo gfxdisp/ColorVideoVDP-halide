@@ -312,7 +312,8 @@ typedef enum cvvdp_resize {
 typedef struct cvvdp_config {
     /* Where it runs (as the program's --device):
      *   "auto"    a GPU if there is one (CUDA, then Metal, then Vulkan, then
-     *             OpenCL), else the CPU (the default)
+     *             OpenCL), else the CPU (the default). A CUDA GPU older than
+     *             compute capability 6.1 is skipped
      *   "cpu"     the CPU
      *   "cuda"    the first NVIDIA GPU (= "cuda:0"); "cuda:N" GPU number N, as
      *             nvidia-smi numbers them

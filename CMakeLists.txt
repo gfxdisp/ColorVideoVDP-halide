@@ -130,9 +130,7 @@ option(CVVDP_PROFILE "Build the frame pipelines with Halide's profiler" OFF)
 # building needs no CUDA toolkit, Vulkan SDK or OpenCL SDK; running needs only the GPU
 # driver.
 #   CVVDP_CUDA (on by default, except on macOS, which has no NVIDIA driver):
-#     NVIDIA GPUs, built for one compute capability (CVVDP_CUDA_CAPABILITY,
-#     below). The program then runs on GPUs of that capability or newer, not
-#     older ones.
+#     NVIDIA GPUs of compute capability 6.1 (GTX 10xx) or newer (below).
 #   CVVDP_METAL (on by default on macOS; macOS only): Apple's GPU API, for
 #     the Mac's own GPU.
 #   CVVDP_VULKAN (off by default; experimental): any GPU with a Vulkan 1.3
@@ -156,47 +154,12 @@ if (CVVDP_METAL AND NOT APPLE)
   message(FATAL_ERROR "CVVDP_METAL is only for macOS: configure with -DCVVDP_METAL=OFF")
 endif ()
 
-# The CUDA compute capability to build for, as Halide names it: 61 is 6.1
-# (Pascal, GTX 10xx), 86 is 8.6 (e.g. A10, RTX 30xx), 90 is 9.0 (H100).
-#   auto (the default): this machine's GPU's (nvidia-smi, the first GPU),
-#     or the nearest one below it that Halide has (e.g. 8.7 -> 86); 61 if
-#     there's no NVIDIA GPU (nvidia-smi isn't found or finds none).
-#   a number from cuda_capabilities, e.g. -DCVVDP_CUDA_CAPABILITY=86: that one.
-# Changing it rebuilds every CUDA pipeline.
-set(cuda_capabilities 30 32 35 50 61 70 75 80 86 89 90 100 120)  # Halide 22's
-set(CVVDP_CUDA_CAPABILITY "auto" CACHE STRING
-    "CUDA compute capability to build for (auto, or e.g. 61, 86, 90)")
-if (CVVDP_CUDA_CAPABILITY STREQUAL "auto")
-  set(cuda_capability 61)
-  set(cuda_capability_why "no NVIDIA GPU found")
-  find_program(NVIDIA_SMI nvidia-smi)
-  if (NVIDIA_SMI)
-    execute_process(COMMAND "${NVIDIA_SMI}" --query-gpu=compute_cap --format=csv,noheader
-                    OUTPUT_VARIABLE gpu_capability RESULT_VARIABLE nvidia_smi_result
-                    ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
-    # One line per GPU, e.g. "8.6"; the first GPU's, as Halide's number ("86").
-    string(REGEX MATCH "^[0-9]+\\.[0-9]+" gpu_capability "${gpu_capability}")
-    if (nvidia_smi_result EQUAL 0 AND gpu_capability)
-      string(REPLACE "." "" detected "${gpu_capability}")
-      foreach (capability IN LISTS cuda_capabilities)
-        if (capability LESS_EQUAL detected)
-          set(cuda_capability ${capability})
-        endif ()
-      endforeach ()
-      set(cuda_capability_why "this machine's GPU is ${gpu_capability}")
-    endif ()
-  endif ()
-  if (CVVDP_CUDA)
-    message(STATUS "CUDA: building for compute capability ${cuda_capability} "
-                   "(${cuda_capability_why}; set CVVDP_CUDA_CAPABILITY to choose)")
-  endif ()
-elseif (CVVDP_CUDA_CAPABILITY IN_LIST cuda_capabilities)
-  set(cuda_capability ${CVVDP_CUDA_CAPABILITY})
-else ()
-  string(REPLACE ";" ", " capability_list "${cuda_capabilities}")
-  message(FATAL_ERROR "CVVDP_CUDA_CAPABILITY is '${CVVDP_CUDA_CAPABILITY}': use auto or one of "
-                      "${capability_list}")
-endif ()
+# The CUDA pipelines are always built for compute capability 6.1 (Pascal,
+# GTX 10xx). Halide embeds PTX, which the NVIDIA driver compiles for the GPU
+# it runs on, so they run on 6.1 and every newer GPU, at the same speed:
+# building for 8.6 gave the same PTX apart from its .version/.target lines.
+# A GPU older than 6.1 is skipped (cvvdp.cpp's cuda_too_old).
+set(cuda_capability 61)
 set(cuda_features cuda cuda_capability_${cuda_capability})
 # (Metal has float16 and 8/16-bit types built in: no extra features.)
 set(metal_features metal)
@@ -382,7 +345,10 @@ if (CVVDP_HEATMAP)
   target_compile_definitions(cvvdp_core PUBLIC CVVDP_HEATMAP)  # the heatmap pipelines
 endif ()
 if (CVVDP_CUDA)
-  target_compile_definitions(cvvdp_core PUBLIC CVVDP_CUDA)  # the CUDA pipelines
+  # The CUDA pipelines, and the compute capability they're built for (the
+  # library refuses older GPUs with a clear message).
+  target_compile_definitions(cvvdp_core PUBLIC CVVDP_CUDA
+                             CVVDP_CUDA_CAPABILITY=${cuda_capability})
 endif ()
 if (CVVDP_METAL)
   target_compile_definitions(cvvdp_core PUBLIC CVVDP_METAL)  # the Metal pipelines

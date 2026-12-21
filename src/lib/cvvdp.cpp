@@ -157,6 +157,20 @@ cvvdp_status pipeline_failed(const char *what, int err) {
     while (!halide.empty() && (halide.back() == '\n' || halide.back() == '\r')) {
         halide.pop_back();
     }
+#ifdef CVVDP_CUDA
+    // The driver couldn't load the CUDA code. The GPU's compute capability is
+    // checked when the session starts (cuda_too_old), so it's most likely
+    // the driver: too old for the code Halide generates.
+    if (halide.find("CUDA_ERROR_INVALID_PTX") != std::string::npos ||
+        halide.find("CUDA_ERROR_UNSUPPORTED_PTX_VERSION") != std::string::npos ||
+        halide.find("CUDA_ERROR_NO_BINARY_FOR_GPU") != std::string::npos) {
+        halide += ". The NVIDIA driver couldn't load this build's CUDA code (built for compute "
+                  "capability " + std::to_string(CVVDP_CUDA_CAPABILITY / 10) + "." +
+                  std::to_string(CVVDP_CUDA_CAPABILITY % 10) +
+                  "): the driver may be too old for it; update it, or use another device "
+                  "(e.g. cpu)";
+    }
+#endif
     return fail(status, "%s failed (Halide error %d)%s%s", what, err, halide.empty() ? "" : ": ",
                 halide.c_str());
 }
@@ -259,7 +273,39 @@ void size_device_state(size_t count) {
 bool is_cuda(const GpuApi &api) {
     return std::strcmp(api.name, "cuda") == 0;
 }
+
+// Why CUDA GPU number `index` can't run this build's CUDA pipelines: its
+// compute capability is older than the one they're built for (6.1,
+// CVVDP_CUDA_CAPABILITY from CMakeLists.txt), whose code the driver can't
+// load on it. Empty if
+// it can, or the driver can't tell. Only once Halide has used CUDA.
+std::string cuda_too_old(int index) {
+    std::string name;
+    int capability = 0;
+    if (!cvvdp::cuda_gpu_info(index, name, capability) || capability >= CVVDP_CUDA_CAPABILITY) {
+        return std::string();
+    }
+    char text[512];
+    std::snprintf(text, sizeof(text), "'%s' has compute capability %d.%d, but this build's CUDA "
+                  "pipelines need %d.%d or newer: use another device (e.g. cpu)", name.c_str(),
+                  capability / 10, capability % 10, CVVDP_CUDA_CAPABILITY / 10,
+                  CVVDP_CUDA_CAPABILITY % 10);
+    return text;
+}
 #endif
+
+// Why GPU `index` of API `api` can't run this build's pipelines although
+// Halide can use it (api_available): for CUDA, a too old GPU. Empty if it can.
+std::string cant_run(const GpuApi &api, int index) {
+#ifdef CVVDP_CUDA
+    if (is_cuda(api)) {
+        return cuda_too_old(index);
+    }
+#endif
+    (void)api;
+    (void)index;
+    return std::string();
+}
 
 // Makes API number `api`'s pipelines run on its GPU number `index` (CUDA:
 // from 0, as nvidia-smi numbers them; OpenCL: the GPUs of the first OpenCL
@@ -384,13 +430,18 @@ cvvdp_status acquire_device(const char *device, bool image, Device &out) {
             }
             return fail(CVVDP_ERROR_DEVICE, "device %s, but %s", name.c_str(), apis[api].missing);
         }
+        const std::string why = cant_run(apis[api], gpu_index);
+        if (!why.empty()) {
+            return fail(CVVDP_ERROR_DEVICE, "device %s: %s", name.c_str(), why.c_str());
+        }
     } else {
         // auto: the first GPU API that works (for CUDA and OpenCL, the GPU
         // in use, if one is), else the CPU.
         for (size_t i = 0; i < apis.size(); i++) {
             const int a = static_cast<int>(i);
             const int index = (apis[i].numbered && api_in_use(a)) ? g_gpu_index[a] : 0;
-            if (api_available(apis, a, index)) {
+            // A GPU too old for this build's pipelines is skipped.
+            if (api_available(apis, a, index) && cant_run(apis[i], index).empty()) {
                 api = a;
                 gpu_index = index;
                 break;
@@ -1432,15 +1483,19 @@ const char *cvvdp_devices(void) {
     for (size_t i = 0; i < apis.size(); i++) {
         const int api = static_cast<int>(i);
         if (!apis[i].numbered) {
-            if (api_available(apis, api, 0)) {
+            if (api_available(apis, api, 0) && cant_run(apis[i], 0).empty()) {
                 text += " " + std::string(apis[i].name);
             }
         } else if (api_in_use(api)) {
             in_use = true;
             text += " " + gpu_label(apis[i], g_gpu_index[api]);
         } else {
+            // Every GPU there is, except those too old for this build's
+            // pipelines.
             for (int index = 0; index < 64 && api_available(apis, api, index); index++) {
-                text += " " + gpu_label(apis[i], index);
+                if (cant_run(apis[i], index).empty()) {
+                    text += " " + gpu_label(apis[i], index);
+                }
             }
         }
     }

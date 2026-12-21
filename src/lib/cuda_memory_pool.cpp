@@ -70,6 +70,12 @@ using CtxDestroyFn = CUresult(CVVDP_CUDAAPI *)(CUcontext);
 using CtxGetCurrentFn = CUresult(CVVDP_CUDAAPI *)(CUcontext *);
 using CtxPushCurrentFn = CUresult(CVVDP_CUDAAPI *)(CUcontext);
 using CtxPopCurrentFn = CUresult(CVVDP_CUDAAPI *)(CUcontext *);
+using CUdevice = int;
+constexpr int kAttributeCapabilityMajor = 75;  // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
+constexpr int kAttributeCapabilityMinor = 76;  // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR
+using DeviceGetFn = CUresult(CVVDP_CUDAAPI *)(CUdevice *, int);
+using DeviceGetAttributeFn = CUresult(CVVDP_CUDAAPI *)(int *, int, CUdevice);
+using DeviceGetNameFn = CUresult(CVVDP_CUDAAPI *)(char *, int, CUdevice);
 
 // The pool's state. One CUDA context at a time in practice, but blocks are
 // kept per context to be safe.
@@ -82,6 +88,9 @@ struct Pool {
     // To make a block's context current while freeing it outside Halide.
     CtxPushCurrentFn real_context_push = nullptr;
     CtxPopCurrentFn real_context_pop = nullptr;
+    // The driver library Halide loaded (seen when it looks up cuInit), for
+    // cuda_gpu_info.
+    void *driver = nullptr;
 
     std::mutex mutex;
     // Every block the pool has allocated (in use or free): its context and size.
@@ -196,6 +205,9 @@ void *pooled_get_library_symbol(void *lib, const char *name) {
         return nullptr;
     }
     Pool &p = pool();
+    if (std::strcmp(name, "cuInit") == 0) {
+        p.driver = lib;
+    }
     const bool is_alloc = std::strcmp(name, "cuMemAlloc_v2") == 0;
     const bool is_free = std::strcmp(name, "cuMemFree_v2") == 0;
     const bool is_destroy = std::strcmp(name, "cuCtxDestroy_v2") == 0;
@@ -227,6 +239,33 @@ void *pooled_get_library_symbol(void *lib, const char *name) {
 
 void install_cuda_memory_pool() {
     halide_set_custom_get_library_symbol(pooled_get_library_symbol);
+}
+
+bool cuda_gpu_info(int index, std::string &name, int &capability) {
+    void *driver = pool().driver;
+    if (driver == nullptr) {
+        return false;  // Halide hasn't used CUDA
+    }
+    const DeviceGetFn device_get =
+        reinterpret_cast<DeviceGetFn>(halide_default_get_library_symbol(driver, "cuDeviceGet"));
+    const DeviceGetAttributeFn get_attribute = reinterpret_cast<DeviceGetAttributeFn>(
+        halide_default_get_library_symbol(driver, "cuDeviceGetAttribute"));
+    const DeviceGetNameFn get_name = reinterpret_cast<DeviceGetNameFn>(
+        halide_default_get_library_symbol(driver, "cuDeviceGetName"));
+    CUdevice device = 0;
+    int major = 0;
+    int minor = 0;
+    char text[256] = {};
+    if (device_get == nullptr || get_attribute == nullptr || get_name == nullptr ||
+        device_get(&device, index) != kCudaSuccess ||
+        get_attribute(&major, kAttributeCapabilityMajor, device) != kCudaSuccess ||
+        get_attribute(&minor, kAttributeCapabilityMinor, device) != kCudaSuccess ||
+        get_name(text, static_cast<int>(sizeof(text)) - 1, device) != kCudaSuccess) {
+        return false;
+    }
+    name = text;
+    capability = major * 10 + minor;
+    return true;
 }
 
 void release_cuda_pool() {

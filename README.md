@@ -275,9 +275,8 @@ Pass these to the configure step on any system, e.g. `cmake --preset linux -DCVV
 
 | Option               | Default | What it does |
 |----------------------|---------|--------------|
-| `CVVDP_CUDA`         | `ON` (`OFF` on macOS) | Also build the CUDA versions of the video pipelines. `OFF` gives a CPU-only program and a much shorter build. |
+| `CVVDP_CUDA`         | `ON` (`OFF` on macOS) | Also build the CUDA versions of the video pipelines, for NVIDIA GPUs of compute capability 6.1 (GTX 10-series) or newer. `OFF` gives a CPU-only program and a much shorter build. |
 | `CVVDP_METAL`        | `ON` on macOS, else `OFF` | Also build the Metal versions of the video pipelines, for the Mac's GPU (macOS only). Run them with `--device metal`. |
-| `CVVDP_CUDA_CAPABILITY` | `auto` | The NVIDIA compute capability the CUDA pipelines are built for, e.g. `61` (GTX 10-series), `86` (A10, RTX 30-series), `90` (H100). `auto` uses this machine's GPU, or `61` if it has none. The program runs on GPUs of that capability or newer only. |
 | `CVVDP_VULKAN`       | `OFF`   | Also build Vulkan versions of the video pipelines (experimental), for any GPU with a Vulkan 1.3 driver, e.g. AMD or Intel. Run them with `--device vulkan`; `auto` tries CUDA first. |
 | `CVVDP_OPENCL`       | `OFF`   | Also build OpenCL versions of the video pipelines (experimental), for GPUs whose OpenCL driver has float16 (`cl_khr_fp16`), e.g. most AMD and Intel GPUs, but not NVIDIA's. Run them with `--device opencl`; `auto` tries them last. |
 | `CVVDP_HEATMAP`      | `ON`    | Build the heatmap pipelines, for `--heatmap` (on the CPU and every GPU API that's on). `OFF` gives a shorter build, and `--heatmap` is then an error. |
@@ -392,7 +391,7 @@ Videos run on the CPU or a GPU, chosen with `--device D`. Images always run on t
 
 | `--device` | Runs on |
 |------------|---------|
-| `auto` (default) | The first CUDA GPU if there is one, else the Mac's GPU through Metal, else a Vulkan GPU, else an OpenCL GPU, else the CPU. |
+| `auto` (default) | The first CUDA GPU if there is one, else the Mac's GPU through Metal, else a Vulkan GPU, else an OpenCL GPU, else the CPU. A CUDA GPU older than compute capability 6.1 (GTX 10-series) is skipped. |
 | `cpu` | The CPU. |
 | `cuda` | The first NVIDIA GPU (the same as `cuda:0`). |
 | `cuda:N` | NVIDIA GPU number `N`, counted from 0 as `nvidia-smi` numbers them, e.g. `cuda:1` for the second. |
