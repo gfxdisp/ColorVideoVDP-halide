@@ -32,6 +32,7 @@
 #include "masking.h"
 #include "temporal.h"
 #include "video_reader.h"
+#include "ycbcr.h"
 #include "vk_scalar_check.h"
 #include "vk_scalar_check_vulkan.h"
 #include "vk_band_sum_check.h"
@@ -76,15 +77,16 @@ int count_nans(const Halide::Runtime::Buffer<float, 3> &a) {
 
 // One frame's colour inputs.
 struct ColourArgs {
-    int bit_depth;
-    bool csx, csy, bt2020;
+    bool csx, csy;
+    cvvdp::YcbcrCoefficients k;
     cvvdp::DisplayParams dm;
     Halide::Runtime::Buffer<float, 2> rgb2dkl;
 };
 
 int colour(decltype(&cvvdp_colour_yuv_cpu_u8) pipeline, VideoFrame &frame, ColourArgs &a,
            Halide::Runtime::Buffer<float, 3> &out) {
-    return pipeline(frame.y, frame.u, frame.v, a.bit_depth, a.csx, a.csy, a.bt2020,
+    return pipeline(frame.y, frame.u, frame.v, a.csx, a.csy, a.k.y_div, a.k.y_sub, a.k.c_div,
+                    a.k.c_sub, a.k.cr_r, a.k.cb_g, a.k.cr_g, a.k.cb_b,
                     static_cast<int>(cvvdp::ResizeMode::None), static_cast<int>(a.dm.eotf),
                     a.dm.y_peak, a.dm.y_black, a.dm.y_refl, a.dm.gamma, a.dm.exposure, a.rgb2dkl,
                     out);
@@ -122,9 +124,15 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    ColourArgs args{8, reader->chroma_subsampling() != ChromaSubsampling::Yuv444,
+    // (Limited-range BT.709 or BT.2020 only: this checks the Vulkan pipelines,
+    // not the reading of other ranges and matrices.)
+    ColourArgs args{reader->chroma_subsampling() != ChromaSubsampling::Yuv444,
                     reader->chroma_subsampling() == ChromaSubsampling::Yuv420,
-                    reader->color_matrix() == ColorMatrix::Bt2020, *display,
+                    cvvdp::ycbcr_coefficients(8, CVVDP_RANGE_LIMITED,
+                                              reader->color_matrix() == ColorMatrix::Bt2020
+                                                  ? CVVDP_BT2020
+                                                  : CVVDP_BT709),
+                    *display,
                     cvvdp::rgb2dkl_buffer(*display)};
 
     // ---- A: colour into a plain buffer. ----

@@ -48,29 +48,37 @@ using namespace cvvdp::schedule;
 
 // ---- Stage 1: input -> display-encoded RGB (0..1) ------------------------------
 
-// Video: limited-range Y'CbCr planes -> R'G'B', as the official does it
+// Video: Y'CbCr planes -> R'G'B', as the official does it
 // (pycvvdp/video_source_file.py, video_reader_yuv_pytorch):
-//   Y' = clamp(Y / (2^(bits-8) * 219) - 16/219, 0, 1)
-//   Cb = clamp(U / (2^(bits-8) * 224) - 128/224, -0.5, 0.5)    (same for Cr)
+//   Y' = clamp(Y / y_div - y_sub, 0, 1)
+//   Cb = clamp(U / c_div - c_sub, -0.5, 0.5)    (same for Cr)
 //   chroma upsampled to full size with bilinear interpolation
-//   R'G'B' = clamp(matrix * [Y' Cb Cr], 0, 1)  with the BT.709 or BT.2020 matrix
+//   R'G'B' = clamp(matrix * [Y' Cb Cr], 0, 1)
+// The range (y_div, y_sub, c_div, c_sub) and the matrix (cr_r, cb_g, cr_g,
+// cb_b) are inputs, worked out by the library for each format
+// (src/lib/ycbcr.h): limited or full range, BT.709, BT.2020 or BT.601. The
+// official reads every video as limited range with the BT.709 or BT.2020
+// matrix.
 //
 // y_plane, u_plane, v_plane: the planes, 2D (x, y). U and V are half width
 // when chroma_subsampling_x is true and half height when chroma_subsampling_y
 // is true (4:2:0: both; 4:2:2: x only; 4:4:4: neither).
 // clamp_result: false leaves out the final clamp of R'G'B' to 0..1, for
 // full-screen resizing, which the official does before that clamp.
+// The range and matrix inputs (see above), as expressions.
+struct YcbcrExprs {
+    Expr y_div, y_sub, c_div, c_sub;
+    Expr cr_r, cb_g, cr_g, cb_b;
+};
+
 template<typename Plane>
 Func yuv_to_rgb(const Plane &y_plane, const Plane &u_plane, const Plane &v_plane,
-                Expr bit_depth, Expr chroma_subsampling_x, Expr chroma_subsampling_y, Expr bt2020,
+                const YcbcrExprs &k, Expr chroma_subsampling_x, Expr chroma_subsampling_y,
                 const std::string &name, bool clamp_result = true) {
     Var x("x"), y("y"), c("c");
 
-    // 8-bit: 1; 10-bit: 4; ... (the samples are scaled down to 8-bit range).
-    Expr scale = cast<float>(Expr(1) << (bit_depth - 8));
-
     Func luma(name + "_luma");
-    luma(x, y) = clamp(cast<float>(y_plane(x, y)) / (scale * 219.0f) - 16.0f / 219.0f, 0.0f, 1.0f);
+    luma(x, y) = clamp(cast<float>(y_plane(x, y)) / k.y_div - k.y_sub, 0.0f, 1.0f);
 
     // Chroma at its own (subsampled) size. repeat_edge: reads past the edge
     // return the edge value, as the official's bilinear upsampling does.
@@ -79,8 +87,7 @@ Func yuv_to_rgb(const Plane &y_plane, const Plane &u_plane, const Plane &v_plane
     Func chroma(name + "_chroma");
     Var ch("ch");  // 0: Cb, 1: Cr
     chroma(x, y, ch) =
-        clamp(cast<float>(select(ch == 0, u_edge(x, y), v_edge(x, y))) / (scale * 224.0f) -
-                  128.0f / 224.0f,
+        clamp(cast<float>(select(ch == 0, u_edge(x, y), v_edge(x, y))) / k.c_div - k.c_sub,
               -0.5f, 0.5f);
 
     // Bilinear 2x upsampling, matching torch's interpolate(scale_factor=2,
@@ -106,9 +113,9 @@ Func yuv_to_rgb(const Plane &y_plane, const Plane &u_plane, const Plane &v_plane
     Expr luma_v = luma(x, y);
     Expr cb = chroma_full(x, y, 0);
     Expr cr = chroma_full(x, y, 1);
-    Expr r = luma_v + select(bt2020, 1.47460f, 1.5748f) * cr;
-    Expr g = luma_v - select(bt2020, 0.16455f, 0.1873f) * cb - select(bt2020, 0.57135f, 0.4681f) * cr;
-    Expr b = luma_v + select(bt2020, 1.88140f, 1.8556f) * cb;
+    Expr r = luma_v + k.cr_r * cr;
+    Expr g = luma_v - k.cb_g * cb - k.cr_g * cr;
+    Expr b = luma_v + k.cb_b * cb;
     Func rgb(name + "_rgb");
     if (clamp_result) {
         rgb(x, y, c) = clamp(mux(c, {r, g, b}), 0.0f, 1.0f);
@@ -484,10 +491,17 @@ public:
     Halide::GeneratorInput<Buffer<T, 2>> u_plane{"u_plane"};
     Halide::GeneratorInput<Buffer<T, 2>> v_plane{"v_plane"};
     // How to read them.
-    Halide::GeneratorInput<int> bit_depth{"bit_depth"};            // 8, 10, 12 or 16
     Halide::GeneratorInput<bool> chroma_subsampling_x{"chroma_subsampling_x"};  // U/V half width
     Halide::GeneratorInput<bool> chroma_subsampling_y{"chroma_subsampling_y"};  // U/V half height
-    Halide::GeneratorInput<bool> bt2020{"bt2020"};                 // else BT.709
+    // The range and matrix (cvvdp::YcbcrCoefficients, src/lib/ycbcr.h).
+    Halide::GeneratorInput<float> y_div{"y_div"};
+    Halide::GeneratorInput<float> y_sub{"y_sub"};
+    Halide::GeneratorInput<float> c_div{"c_div"};
+    Halide::GeneratorInput<float> c_sub{"c_sub"};
+    Halide::GeneratorInput<float> cr_r{"cr_r"};
+    Halide::GeneratorInput<float> cb_g{"cb_g"};
+    Halide::GeneratorInput<float> cr_g{"cr_g"};
+    Halide::GeneratorInput<float> cb_b{"cb_b"};
     // A cvvdp::ResizeMode value: --full-screen-resize. The frame is scaled to
     // the output's size (main makes the ring buffers the display's size);
     // with None the output must be the planes' size.
@@ -510,8 +524,9 @@ public:
 
     void generate() {
         const DisplayExprs dm{eotf, y_peak, y_black, y_refl, gamma, exposure};
-        Func unclamped = yuv_to_rgb(y_plane, u_plane, v_plane, bit_depth, chroma_subsampling_x,
-                                    chroma_subsampling_y, bt2020, "frame", false);
+        const YcbcrExprs k{y_div, y_sub, c_div, c_sub, cr_r, cb_g, cr_g, cb_b};
+        Func unclamped = yuv_to_rgb(y_plane, u_plane, v_plane, k, chroma_subsampling_x,
+                                    chroma_subsampling_y, "frame", false);
         frame_rgb = resized_rgb(unclamped, y_plane.dim(0).extent(), y_plane.dim(1).extent(),
                                 resize_mode, dkl.dim(0).extent(), dkl.dim(1).extent(), "frame");
         Func colour = rgb_to_dkl(display_model(frame_rgb.rgb, dm, "frame"), rgb2dkl, "frame");
@@ -520,14 +535,21 @@ public:
 
     void schedule() {
         if (this->using_autoscheduler()) {
-            // 4:2:0 (U and V half size), BT.709; 8-bit, or 10-bit for u16.
+            // 4:2:0 (U and V half size), limited range, BT.709; 8-bit, or
+            // 10-bit for u16 (cvvdp::ycbcr_coefficients' numbers).
             y_plane.set_estimates({{0, kEstimateWidth}, {0, kEstimateHeight}});
             u_plane.set_estimates({{0, kEstimateWidth / 2}, {0, kEstimateHeight / 2}});
             v_plane.set_estimates({{0, kEstimateWidth / 2}, {0, kEstimateHeight / 2}});
-            bit_depth.set_estimate(sizeof(T) == 1 ? 8 : 10);
             chroma_subsampling_x.set_estimate(true);
             chroma_subsampling_y.set_estimate(true);
-            bt2020.set_estimate(false);
+            y_div.set_estimate(sizeof(T) == 1 ? 219.0f : 876.0f);
+            y_sub.set_estimate(16.0f / 219.0f);
+            c_div.set_estimate(sizeof(T) == 1 ? 224.0f : 896.0f);
+            c_sub.set_estimate(128.0f / 224.0f);
+            cr_r.set_estimate(1.5748f);
+            cb_g.set_estimate(0.1873f);
+            cr_g.set_estimate(0.4681f);
+            cb_b.set_estimate(1.8556f);
             set_display_estimates(*this);
             return;
         }

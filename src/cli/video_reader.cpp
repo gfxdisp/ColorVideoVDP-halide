@@ -21,21 +21,21 @@ std::string av_error_string(int err) {
 struct PlanarYuvLayout {
     int bit_depth;  // 8..16
     ChromaSubsampling chroma;
+    bool full_range;  // the yuvj formats
 };
 
 // Checks that `format` is planar YUV that we can read directly: three
 // separate planes (Y, U, V) in that order, one 8-bit or little-endian 16-bit
 // sample per pixel, and 4:2:0, 4:2:2 or 4:4:4 subsampling. That covers
 // yuv420p, yuv422p, yuv444p and their 10/12/16-bit versions (yuv420p10le,
-// ...), which is what software decoders produce for almost all video.
-// Returns nullopt for anything else.
+// ...), which is what software decoders produce for almost all video, and
+// the full-range ("JPEG") yuvj420p, yuvj422p and yuvj444p. Returns nullopt
+// for anything else.
 std::optional<PlanarYuvLayout> planar_yuv_layout(AVPixelFormat format) {
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(format);
-    // The yuvj* formats are full-range ("JPEG") YUV. The official
-    // ColorVideoVDP rejects them too, since it assumes limited range.
     const bool full_range = format == AV_PIX_FMT_YUVJ420P || format == AV_PIX_FMT_YUVJ422P ||
                             format == AV_PIX_FMT_YUVJ444P;
-    const bool planar_yuv = desc != nullptr && !full_range && desc->nb_components == 3 &&
+    const bool planar_yuv = desc != nullptr && desc->nb_components == 3 &&
                             (desc->flags & AV_PIX_FMT_FLAG_PLANAR) &&
                             !(desc->flags & (AV_PIX_FMT_FLAG_RGB | AV_PIX_FMT_FLAG_PAL |
                                              AV_PIX_FMT_FLAG_HWACCEL | AV_PIX_FMT_FLAG_BE));
@@ -50,13 +50,13 @@ std::optional<PlanarYuvLayout> planar_yuv_layout(AVPixelFormat format) {
         }
         if (simple_planes) {
             if (desc->log2_chroma_w == 1 && desc->log2_chroma_h == 1) {
-                return PlanarYuvLayout{depth, ChromaSubsampling::Yuv420};
+                return PlanarYuvLayout{depth, ChromaSubsampling::Yuv420, full_range};
             }
             if (desc->log2_chroma_w == 1 && desc->log2_chroma_h == 0) {
-                return PlanarYuvLayout{depth, ChromaSubsampling::Yuv422};
+                return PlanarYuvLayout{depth, ChromaSubsampling::Yuv422, full_range};
             }
             if (desc->log2_chroma_w == 0 && desc->log2_chroma_h == 0) {
-                return PlanarYuvLayout{depth, ChromaSubsampling::Yuv444};
+                return PlanarYuvLayout{depth, ChromaSubsampling::Yuv444, full_range};
             }
         }
     }
@@ -198,8 +198,25 @@ std::optional<VideoReader> VideoReader::open(const std::string &path) {
     if (const std::optional<PlanarYuvLayout> layout = planar_yuv_layout(codec->pix_fmt)) {
         reader.bit_depth_ = layout->bit_depth;
         reader.chroma_ = layout->chroma;
-        reader.matrix_ = codec->colorspace == AVCOL_SPC_BT2020_NCL ? ColorMatrix::Bt2020
-                                                                    : ColorMatrix::Bt709;
+        reader.full_range_ = layout->full_range || codec->color_range == AVCOL_RANGE_JPEG;
+        switch (codec->colorspace) {
+        case AVCOL_SPC_BT709:
+        case AVCOL_SPC_UNSPECIFIED:
+            reader.matrix_ = ColorMatrix::Bt709;
+            break;
+        case AVCOL_SPC_BT2020_NCL:
+            reader.matrix_ = ColorMatrix::Bt2020;
+            break;
+        case AVCOL_SPC_BT470BG:
+        case AVCOL_SPC_SMPTE170M:
+            reader.matrix_ = ColorMatrix::Bt601;
+            break;
+        default:
+            std::fprintf(stderr, "error: '%s' uses the Y'CbCr matrix %s; only bt709, bt2020nc and "
+                         "BT.601 (bt470bg, smpte170m) are supported\n", path.c_str(),
+                         av_color_space_name(codec->colorspace));
+            return std::nullopt;
+        }
         return reader;
     }
     if (const std::optional<int> depth = rgb_bit_depth(codec->pix_fmt)) {
@@ -219,7 +236,7 @@ std::optional<VideoReader> VideoReader::open(const std::string &path) {
         return reader;
     }
     std::fprintf(stderr,
-                 "error: '%s' uses pixel format %s; only limited-range planar YUV 4:2:0, 4:2:2 "
+                 "error: '%s' uses pixel format %s; only planar YUV 4:2:0, 4:2:2 "
                  "or 4:4:4, or RGB (8 to 16 bits) is supported\n",
                  path.c_str(), pixel_format_name(codec->pix_fmt));
     return std::nullopt;

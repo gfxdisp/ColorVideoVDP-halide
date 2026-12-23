@@ -44,6 +44,7 @@
 #include "masking.h"
 #include "parameters.h"
 #include "temporal.h"
+#include "ycbcr.h"
 // The pipelines. Colour (stages 1-3, input -> A, RG, YV), one video per call,
 // for 8- and 16-bit samples, and RGB also for float16 and float32:
 #include "cvvdp_colour_rgb_cpu_f16.h"
@@ -506,10 +507,9 @@ struct ColourPipeline {
     decltype(&cvvdp_colour_yuv_cpu_u8) yuv_pipeline = nullptr;
     decltype(&cvvdp_colour_rgb_cpu_u8) rgb_pipeline = nullptr;
     // Y'CbCr only: how to read the planes.
-    int bit_depth = 8;
     bool chroma_subsampling_x = false;  // U/V are half width (4:2:0, 4:2:2)
     bool chroma_subsampling_y = false;  // U/V are half height (4:2:0)
-    bool bt2020 = false;
+    cvvdp::YcbcrCoefficients ycbcr{};   // the bit depth, range and matrix
 };
 
 // One device's colour pipelines, by layout and sample type. (Every RGB one
@@ -566,11 +566,10 @@ ColourPipeline colour_pipeline(const cvvdp_format &format, const halide_device_i
     const bool is_16_bit = format.bit_depth > 8;
     ColourPipeline c;
     c.rgb = format.layout == CVVDP_RGB;
-    c.bit_depth = format.bit_depth;
     c.chroma_subsampling_x = format.layout == CVVDP_YUV420 || format.layout == CVVDP_YUV422;
     c.chroma_subsampling_y = format.layout == CVVDP_YUV420;
-    c.bt2020 = format.colour_space == CVVDP_BT2020;
     if (!c.rgb) {
+        c.ycbcr = cvvdp::ycbcr_coefficients(format.bit_depth, format.range, format.colour_space);
         c.yuv_pipeline = is_16_bit ? pipelines.yuv_u16 : pipelines.yuv_u8;
     } else if (is_float) {
         c.rgb_pipeline = format.bit_depth == 16 ? pipelines.rgb_f16 : pipelines.rgb_f32;
@@ -630,9 +629,11 @@ cvvdp_status run_colour_pipeline(const ColourPipeline &c, Frame &frame, int resi
         err = c.rgb_pipeline(frame.rgb, resize_mode, eotf, dm.y_peak, dm.y_black, dm.y_refl,
                              dm.gamma, dm.exposure, rgb2dkl, out);
     } else {
-        err = c.yuv_pipeline(frame.y, frame.u, frame.v, c.bit_depth, c.chroma_subsampling_x,
-                             c.chroma_subsampling_y, c.bt2020, resize_mode, eotf, dm.y_peak,
-                             dm.y_black, dm.y_refl, dm.gamma, dm.exposure, rgb2dkl, out);
+        const cvvdp::YcbcrCoefficients &k = c.ycbcr;
+        err = c.yuv_pipeline(frame.y, frame.u, frame.v, c.chroma_subsampling_x,
+                             c.chroma_subsampling_y, k.y_div, k.y_sub, k.c_div, k.c_sub, k.cr_r,
+                             k.cb_g, k.cr_g, k.cb_b, resize_mode, eotf, dm.y_peak, dm.y_black,
+                             dm.y_refl, dm.gamma, dm.exposure, rgb2dkl, out);
     }
     if (err != 0) {
         return pipeline_failed("the colour pipeline", err);
@@ -874,9 +875,14 @@ cvvdp_status check_format(const cvvdp_format *format, const char *which) {
         return fail(CVVDP_ERROR_ARGUMENT, "the %s format's layout (%d) is unknown", which,
                     static_cast<int>(format->layout));
     }
-    if (format->colour_space != CVVDP_BT709 && format->colour_space != CVVDP_BT2020) {
+    if (format->colour_space != CVVDP_BT709 && format->colour_space != CVVDP_BT2020 &&
+        format->colour_space != CVVDP_BT601) {
         return fail(CVVDP_ERROR_ARGUMENT, "the %s format's colour space (%d) is unknown", which,
                     static_cast<int>(format->colour_space));
+    }
+    if (format->range != CVVDP_RANGE_LIMITED && format->range != CVVDP_RANGE_FULL) {
+        return fail(CVVDP_ERROR_ARGUMENT, "the %s format's range (%d) is unknown", which,
+                    static_cast<int>(format->range));
     }
     if (format->sample_type != CVVDP_SAMPLES_UINT && format->sample_type != CVVDP_SAMPLES_FLOAT) {
         return fail(CVVDP_ERROR_ARGUMENT, "the %s format's sample type (%d) is unknown", which,

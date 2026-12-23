@@ -663,8 +663,19 @@ const char *chroma_name(ChromaSubsampling chroma) {
     return "?";
 }
 
-// One input, for messages: e.g. "1920x1080, 25 fps, 8-bit 4:2:0 BT.709" or
-// "1920x1080, 30 fps, 16-bit RGB".
+// A Y'CbCr matrix's name, for messages.
+const char *matrix_name(ColorMatrix matrix) {
+    switch (matrix) {
+    case ColorMatrix::Bt709: return "BT.709";
+    case ColorMatrix::Bt2020: return "BT.2020";
+    case ColorMatrix::Bt601: return "BT.601";
+    }
+    return "?";
+}
+
+// One input, for messages: e.g. "1920x1080, 25 fps, 8-bit 4:2:0 BT.709",
+// "1920x1080, 25 fps, 8-bit 4:2:0 BT.601 full range" or "1920x1080, 30 fps,
+// 16-bit RGB".
 std::string describe_source(const FrameSource &source) {
     char text[160];
     if (source.is_rgb()) {
@@ -672,10 +683,11 @@ std::string describe_source(const FrameSource &source) {
                       source.height(), source.frames_per_second(), source.bit_depth(),
                       source.is_float() ? "float " : "");
     } else {
-        std::snprintf(text, sizeof(text), "%dx%d, %g fps, %d-bit %s %s", source.width(),
+        std::snprintf(text, sizeof(text), "%dx%d, %g fps, %d-bit %s %s%s", source.width(),
                       source.height(), source.frames_per_second(), source.bit_depth(),
                       chroma_name(source.chroma_subsampling()),
-                      source.color_matrix() == ColorMatrix::Bt2020 ? "BT.2020" : "BT.709");
+                      matrix_name(source.color_matrix()),
+                      source.full_range() ? " full range" : "");
     }
     return text;
 }
@@ -684,7 +696,7 @@ std::string describe_source(const FrameSource &source) {
 // R'G'B' frames hold 8- or 16-bit samples (more than 8 bits are scaled to 16
 // by the reader), which is what the library takes.
 cvvdp_format source_format(const FrameSource &source, double fps) {
-    cvvdp_format format;
+    cvvdp_format format{};
     format.width = source.width();
     format.height = source.height();
     format.fps = fps;
@@ -702,8 +714,10 @@ cvvdp_format source_format(const FrameSource &source, double fps) {
                                                                                    : CVVDP_YUV444;
         format.bit_depth = source.bit_depth();
     }
-    format.colour_space =
-        source.color_matrix() == ColorMatrix::Bt2020 ? CVVDP_BT2020 : CVVDP_BT709;
+    format.colour_space = source.color_matrix() == ColorMatrix::Bt2020  ? CVVDP_BT2020
+                          : source.color_matrix() == ColorMatrix::Bt601 ? CVVDP_BT601
+                                                                        : CVVDP_BT709;
+    format.range = source.full_range() ? CVVDP_RANGE_FULL : CVVDP_RANGE_LIMITED;
     return format;
 }
 

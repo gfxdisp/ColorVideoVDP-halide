@@ -211,8 +211,19 @@ CVVDP_API const char *cvvdp_devices(void);
  * matrix to R'G'B'. (A display's primaries are its rgb2xyz matrix.) */
 typedef enum cvvdp_colour_space {
     CVVDP_BT709,   /* the same primaries as sRGB */
-    CVVDP_BT2020
+    CVVDP_BT2020,  /* non-constant luminance (FFmpeg's bt2020nc) */
+    CVVDP_BT601    /* standard definition (FFmpeg's bt470bg and smpte170m). The
+                      official reads these as BT.709, so its JOD differs */
 } cvvdp_colour_space;
+
+/* A Y'CbCr video's range (cvvdp_format.range); R'G'B' is always full range. */
+typedef enum cvvdp_range {
+    CVVDP_RANGE_LIMITED = 0,  /* black 16, white 235 at 8 bits (FFmpeg's "tv"
+                                 range; almost all video; the default) */
+    CVVDP_RANGE_FULL          /* black 0, white 255 at 8 bits (FFmpeg's "pc" range,
+                                 and its yuvj formats). The official reads these as
+                                 limited range, so its JOD differs */
+} cvvdp_range;
 
 /* How a display turns its pixel values into light (the official's EOTF). */
 typedef enum cvvdp_eotf {
@@ -392,10 +403,12 @@ typedef struct cvvdp_format {
     cvvdp_colour_space colour_space;  /* Y'CbCr: its matrix; unused for RGB (the
                                          display's primaries are used) */
     cvvdp_sample_type sample_type;    /* default (0) CVVDP_SAMPLES_UINT */
+    cvvdp_range range;                /* Y'CbCr: its range, default (0)
+                                         CVVDP_RANGE_LIMITED; unused for RGB */
 } cvvdp_format;
 
 /* One frame in memory, as a decoder gives it: display-encoded values (not
- * linear), limited range for Y'CbCr, full range for RGB; or, for a display
+ * linear), in the format's range for Y'CbCr, full range for RGB; or, for a display
  * whose EOTF is CVVDP_EOTF_LINEAR, linear values in cd/m^2 (float RGB).
  * Samples are in the machine's byte order:
  *   unsigned 8-bit: 1 byte; 9-16 bits: 2 bytes, for Y'CbCr with the value in

@@ -69,7 +69,9 @@ STATUS_NAMES = {OK: "OK", AGAIN: "AGAIN", END: "END", ERROR_ARGUMENT: "ERROR_ARG
                 ERROR_MEMORY: "ERROR_MEMORY", ERROR_STATE: "ERROR_STATE",
                 ERROR_PIPELINE: "ERROR_PIPELINE"}
 
-# cvvdp_colour_space (a Y'CbCr video's matrix), cvvdp_eotf
+# cvvdp_colour_space (a Y'CbCr video's matrix; also used here for a display's
+# primaries, DisplayModel.colorspace), cvvdp_eotf. CVVDP_BT601 (2) is a video
+# matrix only, and the arrays Python passes are RGB, so it isn't used here.
 BT709, BT2020 = 0, 1
 # The primaries' RGB -> XYZ matrices (color_spaces.json's "BT.709" and
 # "BT.2020-linear" RGB2X, RGB2Y, RGB2Z), for DisplayModel.colorspace.
@@ -137,6 +139,7 @@ class FormatStruct(ctypes.Structure):
         ("bit_depth", ctypes.c_int),
         ("colour_space", ctypes.c_int),
         ("sample_type", ctypes.c_int),
+        ("range", ctypes.c_int),  # cvvdp_range; Y'CbCr only, so 0 (limited) for the RGB arrays
     ]
 
 

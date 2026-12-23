@@ -36,11 +36,14 @@ enum class ChromaSubsampling {
     Yuv444,  // full size
 };
 
-// Which YCbCr -> RGB matrix the video uses. Like the official code, anything
-// not marked as BT.2020 is treated as BT.709.
+// Which YCbCr -> RGB matrix the video uses: as marked in the file (BT.601:
+// FFmpeg's bt470bg or smpte170m), and BT.709 if it isn't marked. (The
+// official reads everything not marked BT.2020 as BT.709.) Other matrices
+// are refused when the video is opened.
 enum class ColorMatrix {
     Bt709,
     Bt2020,
+    Bt601,
 };
 
 // One decoded frame: Y'CbCr planes, or interleaved R'G'B'. It holds its own
@@ -95,6 +98,9 @@ public:
     virtual bool is_rgb() const = 0;
     virtual ChromaSubsampling chroma_subsampling() const = 0;
     virtual ColorMatrix color_matrix() const = 0;
+    // Y'CbCr only: true for full-range samples (black 0, white 2^bits - 1),
+    // false for limited range (black 16, white 235 at 8 bits).
+    virtual bool full_range() const { return false; }
 
     // Reads the next frame into `frame`. On Status::End there are no more
     // frames; on Status::Error the reason has been printed.
@@ -115,6 +121,7 @@ public:
     bool is_rgb() const override { return rgb_; }
     ChromaSubsampling chroma_subsampling() const override { return chroma_; }
     ColorMatrix color_matrix() const override { return matrix_; }
+    bool full_range() const override { return full_range_; }
 
     Status next_frame(VideoFrame &frame) override;
 
@@ -145,5 +152,6 @@ private:
     int source_format_ = -1;  // the decoder's AVPixelFormat (checked every frame)
     ChromaSubsampling chroma_ = ChromaSubsampling::Yuv420;
     ColorMatrix matrix_ = ColorMatrix::Bt709;
+    bool full_range_ = false;
     bool flushing_ = false;  // input exhausted; draining the decoder
 };

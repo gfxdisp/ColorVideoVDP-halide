@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+libdir=${prefix}/@cvvdp_pc_libdir@
+includedir=${prefix}/@cvvdp_pc_includedir@
+
+Name: cvvdp
+Description: ColorVideoVDP video and image quality metric (Halide version)
+URL: https://github.com/gfxdisp/ColorVideoVDP-halide
+Version: @cvvdp_pc_version@
+Libs: -L${libdir} -lcvvdp
+Cflags: -I${includedir}

@@ -10,7 +10,8 @@ if (CMAKE_TOOLCHAIN_FILE AND NOT EXISTS "${CMAKE_TOOLCHAIN_FILE}")
   message(FATAL_ERROR "No vcpkg at ${CMAKE_TOOLCHAIN_FILE}: in this folder, run\n"
                       "  git clone https://github.com/microsoft/vcpkg .vcpkg")
 endif ()
-project(cvvdp-halide LANGUAGES C CXX)  # C: tests/api_check.c
+project(cvvdp-halide VERSION 0.1.0 LANGUAGES C CXX)  # C: tests/api_check.c
+# The version is the library's, given to other builds by cvvdp.pc (below).
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -411,9 +412,11 @@ endforeach ()
 
 # ---- Installing (Linux and macOS): cmake --install <build folder> ------------
 # The usual layout under the install prefix (CMAKE_INSTALL_PREFIX or --prefix):
-#   bin/cvvdp-halide, lib/libcvvdp.so (.dylib), include/cvvdp.h, and the JSON
+#   bin/cvvdp-halide, lib/libcvvdp.so (.dylib), include/cvvdp.h, the JSON
 #   files in share/cvvdp-halide/, where the library looks for them
-#   (../share/cvvdp-halide from its own folder; src/lib/config_files.h).
+#   (../share/cvvdp-halide from its own folder; src/lib/config_files.h), and
+#   lib/pkgconfig/cvvdp.pc, which tells other builds (e.g. FFmpeg's configure,
+#   through pkg-config) where the header and library are.
 # The installed program finds the library through its rpath (../lib). Windows
 # has no install rules: there the JSON files stay next to the DLL.
 if (NOT WIN32)
@@ -430,6 +433,22 @@ if (NOT WIN32)
   install(FILES data/cvvdp_parameters.json data/cvvdp_parameters-0_5_8.json
                 data/display_models.json data/color_spaces.json
           DESTINATION "${CMAKE_INSTALL_DATADIR}/cvvdp-halide")
+  # cvvdp.pc is written when installing, not configuring, so that its paths
+  # are the install's prefix, including one given by cmake --install --prefix.
+  # The first part passes it this configure's values; the second fills in
+  # cmake/cvvdp.pc.in, and adds the file to install_manifest.txt.
+  install(CODE "set(cvvdp_pc_libdir \"${CMAKE_INSTALL_LIBDIR}\")
+                set(cvvdp_pc_includedir \"${CMAKE_INSTALL_INCLUDEDIR}\")
+                set(cvvdp_pc_version \"${PROJECT_VERSION}\")
+                set(cvvdp_pc_template \"${CMAKE_CURRENT_SOURCE_DIR}/cmake/cvvdp.pc.in\")")
+  install(CODE [[
+    file(READ "${cvvdp_pc_template}" template)
+    string(CONFIGURE "${template}" content @ONLY)
+    set(pc_file "$ENV{DESTDIR}${CMAKE_INSTALL_PREFIX}/${cvvdp_pc_libdir}/pkgconfig/cvvdp.pc")
+    message(STATUS "Installing: ${pc_file}")
+    file(WRITE "${pc_file}" "${content}")
+    list(APPEND CMAKE_INSTALL_MANIFEST_FILES "${pc_file}")
+  ]])
 endif ()
 
 # ---- Tests (run with: ctest --preset release) --------------------------------

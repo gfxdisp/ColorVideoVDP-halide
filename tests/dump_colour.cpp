@@ -5,7 +5,8 @@
 // Usage: dump_colour <video> <display> <output.raw>
 // Writes width*height*3 float32 values: A, then RG, then YV, each a full
 // image with x varying fastest. Prints how it read the video:
-// "<width> <height> <bit depth> <chroma subsampling x><chroma subsampling y> (1/0) <bt709|bt2020>".
+// "<width> <height> <bit depth> <chroma subsampling x><chroma subsampling y> (1/0) <bt709|bt2020|bt601>",
+// followed by " full" for full-range video.
 
 #include <algorithm>
 #include <cmath>
@@ -23,6 +24,7 @@
 #include "display_model.h"
 #include "temporal.h"      // cvvdp::kRingType
 #include "video_reader.h"
+#include "ycbcr.h"         // cvvdp::ycbcr_coefficients
 
 int main(int argc, char **argv) {
     if (argc != 4) {
@@ -69,11 +71,16 @@ int main(int argc, char **argv) {
     Halide::Runtime::Buffer<void, 3> test_ring_write_slot = test_ring.sliced(3, write_ring_index);
     const bool chroma_subsampling_x = reader->chroma_subsampling() != ChromaSubsampling::Yuv444;
     const bool chroma_subsampling_y = reader->chroma_subsampling() == ChromaSubsampling::Yuv420;
-    const bool bt2020 = reader->color_matrix() == ColorMatrix::Bt2020;
+    const cvvdp_colour_space matrix = reader->color_matrix() == ColorMatrix::Bt2020  ? CVVDP_BT2020
+                                      : reader->color_matrix() == ColorMatrix::Bt601 ? CVVDP_BT601
+                                                                                     : CVVDP_BT709;
+    const cvvdp::YcbcrCoefficients k = cvvdp::ycbcr_coefficients(
+        reader->bit_depth(), reader->full_range() ? CVVDP_RANGE_FULL : CVVDP_RANGE_LIMITED, matrix);
     decltype(&cvvdp_colour_yuv_cpu_u8) colour =
         reader->bit_depth() > 8 ? cvvdp_colour_yuv_cpu_u16 : cvvdp_colour_yuv_cpu_u8;
-    const int err = colour(frame.y, frame.u, frame.v, reader->bit_depth(), chroma_subsampling_x,
-                           chroma_subsampling_y, bt2020, static_cast<int>(cvvdp::ResizeMode::None),
+    const int err = colour(frame.y, frame.u, frame.v, chroma_subsampling_x, chroma_subsampling_y,
+                           k.y_div, k.y_sub, k.c_div, k.c_sub, k.cr_r, k.cb_g, k.cr_g, k.cb_b,
+                           static_cast<int>(cvvdp::ResizeMode::None),
                            static_cast<int>(display->eotf), display->y_peak, display->y_black,
                            display->y_refl, display->gamma, display->exposure, rgb2dkl,
                            test_ring_write_slot);
@@ -109,8 +116,9 @@ int main(int argc, char **argv) {
     }
     std::fwrite(values.data(), sizeof(float), values.size(), out);
     std::fclose(out);
-    std::printf("%d %d %d %d%d %s\n", reader->width(), reader->height(), reader->bit_depth(),
+    std::printf("%d %d %d %d%d %s%s\n", reader->width(), reader->height(), reader->bit_depth(),
                 chroma_subsampling_x ? 1 : 0, chroma_subsampling_y ? 1 : 0,
-                bt2020 ? "bt2020" : "bt709");
+                matrix == CVVDP_BT2020 ? "bt2020" : matrix == CVVDP_BT601 ? "bt601" : "bt709",
+                reader->full_range() ? " full" : "");
     return 0;
 }

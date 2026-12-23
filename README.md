@@ -51,6 +51,32 @@ runs. Each after a warm-up run. Only the metric is timed: both programs start fr
 frames in memory. Measured with `timing/run_benchmarks.py` (its test videos aren't in this
 repository); more machines' plots are in [`timing/plots/`](timing/plots/).*
 
+## Installing without building
+
+Ready-built Windows (x64) and Linux (x86-64, glibc 2.38 or newer, e.g. Ubuntu 24.04) versions,
+with CUDA, Vulkan, OpenCL and heatmaps, come in two forms. For now they are test releases, on
+TestPyPI as `cvvdp-halide-test`.
+
+**With Python (pip).** The `cvvdp-halide` program, the library and its Python interface, and
+distogram plots (`cvvdp-plot-distogram`); pip also installs matplotlib for the plots:
+
+```bash
+pip install -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ cvvdp-halide-test
+cvvdp-halide -t test.mp4 -r ref.mp4
+```
+
+To have only the commands, kept apart from your other Python packages, use
+`pipx install` (or `uv tool install`) with the same arguments.
+
+**Without Python (a download).** A zip (Windows) or .tar.gz (Linux) with the `cvvdp-halide`
+program, the library (`cvvdp.dll` or `libcvvdp.so`), its header `cvvdp.h` for C and C++
+programs, and the parameter and display files. Unpack it anywhere and run `cvvdp-halide` from
+that folder; nothing else needs installing. Everything but the Python interface and the
+distogram plots (`--distogram` still saves the distogram data).
+
+Both include an LGPL build of FFmpeg, used by the program to read video files; its licence is
+in the package as `LICENSE.ffmpeg`.
+
 ## Building on Linux
 
 Tested on **Ubuntu 24.04**. Other distributions need the same packages, under their own names.
@@ -130,6 +156,9 @@ sudo cmake --install build-linux --prefix /usr/local
 That gives `bin/cvvdp-halide`, `lib/libcvvdp.so`, `include/cvvdp.h` and, in
 `share/cvvdp-halide/`, the parameter and display files (`cvvdp_parameters*.json`,
 `display_models.json`, `color_spaces.json`), which the library finds there by itself.
+It also gives `lib/pkgconfig/cvvdp.pc`, for building other programs against the library with
+pkg-config, e.g. `cc my_tool.c $(pkg-config --cflags --libs cvvdp)`. pkg-config looks in
+`/usr/local/lib/pkgconfig`; for another prefix, add its `lib/pkgconfig` to `PKG_CONFIG_PATH`.
 
 ### Troubleshooting
 
@@ -266,7 +295,7 @@ step, e.g. `cmake --preset macos -DCVVDP_HEATMAP=OFF`. Videos run on the GPU
 through Metal by default (`--device metal`); `--device cpu` runs them on the CPU.
 
 To install: `cmake --install build-macos --prefix <folder>` gives `bin/`, `lib/`
-(`libcvvdp.dylib`), `include/` and `share/cvvdp-halide/` (the JSON files).
+(`libcvvdp.dylib`), `include/`, `share/cvvdp-halide/` (the JSON files) and `lib/pkgconfig/cvvdp.pc`.
 
 ## Build options
 
@@ -295,6 +324,12 @@ as pycvvdp reads them: compare them on a display with a linear EOTF, e.g.
 `-d standard_hdr_linear`. A one-frame video is scored as an image, as
 pycvvdp does. `cvvdp-halide --help` lists every option; they're all described
 [below](#all-options).
+
+Y'CbCr videos are read with the range and matrix their file gives: limited range (the usual) or
+full range (FFmpeg's `pc` range and `yuvj` formats), and the BT.709, BT.2020 or BT.601 matrix
+(FFmpeg's `bt470bg` and `smpte170m`); a video that doesn't say is read as limited-range BT.709.
+pycvvdp reads every video as limited range, and BT.601 as BT.709, so for full-range or BT.601
+videos its JOD differs from ours.
 
 For each pair it prints where it ran, the metric's set-up (in pycvvdp's format), the result
 and the time taken; e.g. for the example images in `images/`:
@@ -409,7 +444,7 @@ Videos run on the CPU or a GPU, chosen with `--device D`. Images always run on t
 | `-v`, `--verbose` | Also print the details (the inputs, the temporal filter, the spatial bands) and, for videos, where the time goes: set-up, padding, and each frame's decoding, pipeline call and GPU wait. |
 | `--result FILE` | Also write the JODs to a CSV file, as pycvvdp: a row per pair (`test, reference, cvvdp`). |
 | `--heatmap TYPE` | Also save a per-pixel heatmap of the differences: `raw`, `threshold` (0–1 JOD) or `supra-threshold` (0–3 JOD); `none` (default) saves none. A `.png` for images, an `.mp4` for videos, named `<test name>_heatmap`. Needs a build with `CVVDP_HEATMAP` on (the default). |
-| `-g`, `--distogram` | Also save each frame's quality per band and channel (the data pycvvdp draws its distogram from) as `<test name>_distogram.json`. Draw it with `python scripts/plot_distogram.py <test name>_distogram.json` (needs numpy and matplotlib; `--jod-max` sets the colour scale's top, default 10). |
+| `-g`, `--distogram` | Also save each frame's quality per band and channel (the data pycvvdp draws its distogram from) as `<test name>_distogram.json`. Draw it with `cvvdp-plot-distogram <test name>_distogram.json` (installed with the pip package; or `cvvdp_halide.plot_distogram(...)` in Python; needs matplotlib). `--jod-max` sets the colour scale's top (default: the largest difference; pycvvdp uses 10). |
 | `-o`, `--output-dir DIR` | Where heatmaps and distograms are saved (default: the current folder; created if missing). |
 | `--frame-q FILE` | Also save each frame's quality (before pooling over frames) to FILE, one value per line. |
 
@@ -600,6 +635,18 @@ Errors from the library raise `cvh.CvvdpError`, with the library's message and i
 `tests/compare_python.py build-win/Release/cvvdp.dll` checks the interface against pycvvdp, for
 every sample type and layout, linear HDR (and `.exr` files through the program), videos streamed
 and all at once, and displays from `config_paths`.
+
+## FFmpeg
+
+[`ffmpeg_integration/`](ffmpeg_integration/) has `libcvvdp`, an FFmpeg filter that scores a
+test video against a reference inside an `ffmpeg` command, as FFmpeg's `libvmaf` filter does:
+
+```bash
+ffmpeg -i test.mp4 -i ref.mp4 -lavfi "[0:v][1:v]libcvvdp=version=0.5.8" -f null -
+```
+
+It isn't part of FFmpeg yet; its [README](ffmpeg_integration/README.md) explains how to build
+FFmpeg with it (Linux and macOS) and its options.
 
 ## License
 
