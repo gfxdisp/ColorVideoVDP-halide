@@ -297,6 +297,26 @@ through Metal by default (`--device metal`); `--device cpu` runs them on the CPU
 To install: `cmake --install build-macos --prefix <folder>` gives `bin/`, `lib/`
 (`libcvvdp.dylib`), `include/`, `share/cvvdp-halide/` (the JSON files) and `lib/pkgconfig/cvvdp.pc`.
 
+### Known issue: `nearest` resizing on Metal
+
+With `--full-screen-resize nearest` and videos of a different size from the display, Metal's
+JOD can differ from pycvvdp's by more than the tests allow. In the full comparison
+(`tests/compare_jod.py`) on a Mac, only the two `cli-resize-nearest-different_sizes-standard_fhd`
+cases failed, for 0.5.8 and 0.6.0. The same cases pass with CUDA and on the CPU on Linux and
+Windows, and the other resize filters pass on Metal.
+
+The likely cause, not yet confirmed, is that Apple's Metal compiler uses fast, slightly
+approximate division by default. Nearest resizing picks each source pixel as
+`floor(output position × input size / output size)`. When that product should land exactly on a
+whole number, a division a little too small drops it to the pixel before, so a few rows or
+columns come from the neighbouring pixel. The other filters blend neighbouring pixels, so the
+same tiny error makes no visible difference. If the cause is confirmed, the fix is to work out
+the step size on the CPU and pass it to the GPU pipelines, which needs them regenerated.
+
+Until then, use another filter on Metal, or `--device cpu`. The CPU pipelines don't use Metal's
+division, so they should match, but that hasn't been checked on a Mac yet. To check, run:
+`.venv/bin/python tests/compare_jod.py build-macos/cvvdp-halide --device cpu --only nearest-different_sizes`.
+
 ## Build options
 
 Pass these to the configure step on any system, e.g. `cmake --preset linux -DCVVDP_CUDA=OFF`
