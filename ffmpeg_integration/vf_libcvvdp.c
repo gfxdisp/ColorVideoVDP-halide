@@ -40,20 +40,19 @@
 
 typedef struct LIBCVVDPContext {
     const AVClass *class;
-    FFFrameSync fs;
+    FFFrameSync fs;                 ///< pairs the test and reference frames
 
-    /* options */
-    char *display;
-    char *version;
-    char *device;
-    char *config_paths;
-    char *log_path;
+    char *display;                  ///< option: display model name
+    char *version;                  ///< option: ColorVideoVDP version, NULL for the library's
+    char *device;                   ///< option: where the metric runs
+    char *config_paths;             ///< option: '|'-separated files and folders
+    char *log_path;                 ///< option: CSV file for each frame's quality
 
-    char *config_paths_buf;      /* config_paths with each '|' replaced by '\0' */
-    const char **config_paths_list; /* NULL-terminated pointers into config_paths_buf */
-    cvvdp_session *session;
-    double fps;
-    unsigned frame_cnt;
+    char *config_paths_buf;         ///< config_paths with each '|' replaced by '\0'
+    const char **config_paths_list; ///< NULL-terminated pointers into config_paths_buf
+    cvvdp_session *session;         ///< opened on the first frame pair
+    double fps;                     ///< the inputs' frame rate
+    unsigned frame_cnt;             ///< frame pairs scored so far
 } LIBCVVDPContext;
 
 #define OFFSET(x) offsetof(LIBCVVDPContext, x)
@@ -70,9 +69,11 @@ static const AVOption libcvvdp_options[] = {
 
 FRAMESYNC_DEFINE_CLASS(libcvvdp, LIBCVVDPContext, fs);
 
-/* The library takes planar Y'CbCr (8 to 16 bits, limited or full range) and
- * interleaved R'G'B' (8 or 16 bits). Other formats (e.g. nv12) are converted
- * to one of these by FFmpeg. */
+/**
+ * The formats the library takes: planar Y'CbCr (8 to 16 bits, limited or
+ * full range) and interleaved R'G'B' (8 or 16 bits). Other formats (e.g.
+ * nv12) are converted to one of these by FFmpeg.
+ */
 static const enum AVPixelFormat pix_fmts[] = {
     AV_PIX_FMT_YUV420P,   AV_PIX_FMT_YUV422P,   AV_PIX_FMT_YUV444P,
     AV_PIX_FMT_YUV420P10, AV_PIX_FMT_YUV422P10, AV_PIX_FMT_YUV444P10,
@@ -83,11 +84,13 @@ static const enum AVPixelFormat pix_fmts[] = {
     AV_PIX_FMT_NONE
 };
 
-/* Each input negotiates its formats on its own, so FFmpeg never converts one
+/**
+ * Each input negotiates its formats on its own, so FFmpeg never converts one
  * input to match the other (e.g. a 10-bit reference to 8 bits, or BT.601 to
  * BT.709): the library takes test and reference in different formats,
- * ranges and matrices, and converts each exactly. The output, the main input's frames,
- * shares the main input's lists. */
+ * ranges and matrices, and converts each exactly. The output, the main
+ * input's frames, shares the main input's lists.
+ */
 static int query_formats(const AVFilterContext *ctx,
                          AVFilterFormatsConfig **cfg_in,
                          AVFilterFormatsConfig **cfg_out)
@@ -103,7 +106,7 @@ static int query_formats(const AVFilterContext *ctx,
             (ret = ff_formats_ref(spaces,  &cfg_in[i]->color_spaces)) < 0 ||
             (ret = ff_formats_ref(ranges,  &cfg_in[i]->color_ranges)) < 0)
             return ret;
-        if (i == 0 &&
+        if (!i &&
             ((ret = ff_formats_ref(formats, &cfg_out[0]->formats)) < 0 ||
              (ret = ff_formats_ref(spaces,  &cfg_out[0]->color_spaces)) < 0 ||
              (ret = ff_formats_ref(ranges,  &cfg_out[0]->color_ranges)) < 0))
@@ -117,8 +120,15 @@ static int is_rgb(enum AVPixelFormat format)
     return format == AV_PIX_FMT_RGB24 || format == AV_PIX_FMT_RGB48;
 }
 
-/* The library's description of a frame's format, or an error for a Y'CbCr
- * matrix it doesn't have (other than BT.709, BT.2020 and BT.601). */
+/**
+ * Describe a frame's format for the library.
+ *
+ * @param which  the input's name, for the error message
+ * @param fps    the inputs' frame rate
+ * @param format set to the frame's size, layout, bit depth, range and matrix
+ * @return 0, or AVERROR(EINVAL) for a Y'CbCr matrix other than BT.709,
+ *         BT.2020 (non-constant luminance) and BT.601
+ */
 static int get_format(AVFilterContext *ctx, const AVFrame *frame, const char *which,
                       double fps, cvvdp_format *format)
 {
@@ -156,19 +166,24 @@ static int get_format(AVFilterContext *ctx, const AVFrame *frame, const char *wh
         break;
     default:
         av_log(ctx, AV_LOG_ERROR, "The %s's Y'CbCr matrix is %s; only bt709, bt2020nc and "
-               "BT.601 (bt470bg, smpte170m) are supported.\n", which, av_color_space_name(frame->colorspace));
+               "BT.601 (bt470bg, smpte170m) are supported.\n",
+               which, av_color_space_name(frame->colorspace));
         return AVERROR(EINVAL);
     }
 
     if (desc->log2_chroma_w == 1 && desc->log2_chroma_h == 1)
         format->layout = CVVDP_YUV420;
-    else if (desc->log2_chroma_w == 1 && desc->log2_chroma_h == 0)
+    else if (desc->log2_chroma_w == 1 && !desc->log2_chroma_h)
         format->layout = CVVDP_YUV422;
     else
         format->layout = CVVDP_YUV444;
     return 0;
 }
 
+/**
+ * The library's view of a frame's pixels (planes and row strides), without
+ * copying them.
+ */
 static cvvdp_frame get_frame(const AVFrame *frame)
 {
     cvvdp_frame out = { 0 };
@@ -181,8 +196,12 @@ static cvvdp_frame get_frame(const AVFrame *frame)
     return out;
 }
 
-/* Opens the session on the first frame pair, when the frames' formats,
- * ranges and matrices are known. */
+/**
+ * Open the library's session, on the first frame pair: only then are the
+ * frames' formats, ranges and matrices known.
+ *
+ * @return 0, or a negative AVERROR code
+ */
 static int open_session(AVFilterContext *ctx, const AVFrame *test, const AVFrame *ref)
 {
     LIBCVVDPContext *s = ctx->priv;
@@ -216,6 +235,9 @@ static int open_session(AVFilterContext *ctx, const AVFrame *test, const AVFrame
     return 0;
 }
 
+/**
+ * Score one frame pair and pass the test frame on.
+ */
 static int do_cvvdp(FFFrameSync *fs)
 {
     AVFilterContext *ctx = fs->parent;
@@ -329,6 +351,9 @@ static int activate(AVFilterContext *ctx)
     return ff_framesync_activate(&s->fs);
 }
 
+/**
+ * Write each frame's quality and the JOD to log_path, as CSV.
+ */
 static void write_log(AVFilterContext *ctx, double jod)
 {
     LIBCVVDPContext *s = ctx->priv;
@@ -400,6 +425,7 @@ const FFFilter ff_vf_libcvvdp = {
     .p.name        = "libcvvdp",
     .p.description = NULL_IF_CONFIG_SMALL("Calculate the ColorVideoVDP quality (JOD) between two video streams."),
     .p.priv_class  = &libcvvdp_class,
+    .p.flags       = AVFILTER_FLAG_METADATA_ONLY,
     .preinit       = libcvvdp_framesync_preinit,
     .init          = init,
     .uninit        = uninit,
