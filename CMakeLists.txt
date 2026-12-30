@@ -10,7 +10,7 @@ if (CMAKE_TOOLCHAIN_FILE AND NOT EXISTS "${CMAKE_TOOLCHAIN_FILE}")
   message(FATAL_ERROR "No vcpkg at ${CMAKE_TOOLCHAIN_FILE}: in this folder, run\n"
                       "  git clone https://github.com/microsoft/vcpkg .vcpkg")
 endif ()
-project(cvvdp-halide VERSION 0.1.0 LANGUAGES C CXX)  # C: tests/api_check.c
+project(cvvdp-halide VERSION 0.6.0 LANGUAGES C CXX)  # C: tests/api_check.c
 # The version is the library's, given to other builds by cvvdp.pc (below).
 
 set(CMAKE_CXX_STANDARD 17)

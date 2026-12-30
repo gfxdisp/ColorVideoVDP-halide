@@ -85,7 +85,7 @@ def configure(text):
         after_last_smaller=False))
     # Finding the library with pkg-config.
     text = insert_sorted(text, r"enabled (lib\w+) +&& (?:require|check)",
-                         'enabled libcvvdp          && require_pkg_config libcvvdp "cvvdp >= 0.1.0" '
+                         'enabled libcvvdp          && require_pkg_config libcvvdp "cvvdp >= 0.6.0" '
                          'cvvdp.h cvvdp_session_open',
                          lambda m: m.group(1))
     return text

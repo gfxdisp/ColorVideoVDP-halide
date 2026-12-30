@@ -50,7 +50,7 @@ This installs `cvvdp.h`, the library, its parameter and display files, and
 `/usr/local/lib/pkgconfig/cvvdp.pc`. Check that `pkg-config` finds it:
 
 ```bash
-PKG_CONFIG_PATH=/usr/local/lib/pkgconfig pkg-config --modversion cvvdp    # 0.1.0
+PKG_CONFIG_PATH=/usr/local/lib/pkgconfig pkg-config --modversion cvvdp    # 0.6.0
 ```
 
 **2. Get FFmpeg's source and add the filter.** FFmpeg's build needs `nasm` and `pkg-config`:
@@ -65,7 +65,7 @@ python3 ffmpeg_integration/apply.py FFmpeg
 alphabetical order, to FFmpeg's:
 
 - `configure`: the `--enable-libcvvdp` option, and a check that `pkg-config` finds
-  `cvvdp >= 0.1.0`;
+  `cvvdp >= 0.6.0`;
 - `libavfilter/allfilters.c`: the filter's registration;
 - `libavfilter/Makefile`: building `vf_cvvdp.o`;
 - `doc/filters.texi`: the documentation from `cvvdp.texi`, in alphabetical order among the video filters;

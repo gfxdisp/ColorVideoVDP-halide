@@ -8,6 +8,10 @@ gives the same JOD scores as pycvvdp, the PyTorch version
 ([gfxdisp/ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP), versions 0.5.8 and
 0.6.0). It runs on the CPU or on an NVIDIA GPU.
 
+The default version is **0.5.8**, the standardised one; 0.6.0 is used when asked for
+(`--metric 0.6.0` for the program, `version="0.6.0"` in Python, `version=0.6.0` in the FFmpeg
+filter).
+
 ## Performance
 
 <table>
@@ -435,7 +439,7 @@ method is refused with an error naming the setting.
 
 | Option | What it does |
 |--------|--------------|
-| `--metric M` | The ColorVideoVDP version to compute: `0.5.8` (default; the 0.5.7 release's parameters) or `0.6.0`. Its parameters are read when the program runs from pycvvdp's files next to the library, `cvvdp_parameters-0_5_8.json` or `cvvdp_parameters.json` (see [Parameter files](#parameter-files)). |
+| `--metric M` | The ColorVideoVDP version to compute: `0.5.8` (default, as it's the standardised version; the 0.5.7 release's parameters) or `0.6.0`. Its parameters are read when the program runs from pycvvdp's files next to the library, `cvvdp_parameters-0_5_8.json` or `cvvdp_parameters.json` (see [Parameter files](#parameter-files)). |
 | `-d`, `--display NAME` | The display model (default `standard_4k`); `-d ?` lists them. The displays are read when the program runs from `display_models.json` and `color_spaces.json` next to the library (copies of PyCvvdp's, from `data/`), in pycvvdp's format. |
 | `--config-paths PATH...` | Files and folders with their own `display_models.json`, `color_spaces.json` and/or `cvvdp_parameters.json` (pycvvdp's formats), looked for before the library's, as pycvvdp's `--config-paths`: to add displays, replace ones of the same name, or use other 0.6.0 parameters (see [Parameter files](#parameter-files)). |
 | `--pix-per-deg PPD` | Use this many pixels per degree instead of the display's. |
