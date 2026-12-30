@@ -1338,10 +1338,12 @@ std::optional<double> run_images(const Options &options) {
     images.ref.rgb = interleaved_copy(*ref);
     const cvvdp_format test_format = {
         test->width(), test->height(), 0.0, CVVDP_RGB, test_samples.bit_depth, CVVDP_BT709,
-        test_samples.is_float ? CVVDP_SAMPLES_FLOAT : CVVDP_SAMPLES_UINT};
+        test_samples.is_float ? CVVDP_SAMPLES_FLOAT : CVVDP_SAMPLES_UINT,
+        CVVDP_RANGE_LIMITED};  // range: unused for RGB
     const cvvdp_format ref_format = {
         ref->width(), ref->height(), 0.0, CVVDP_RGB, ref_samples.bit_depth, CVVDP_BT709,
-        ref_samples.is_float ? CVVDP_SAMPLES_FLOAT : CVVDP_SAMPLES_UINT};
+        ref_samples.is_float ? CVVDP_SAMPLES_FLOAT : CVVDP_SAMPLES_UINT,
+        CVVDP_RANGE_LIMITED};  // range: unused for RGB
     bool given = false;
     return score(options, test_format, ref_format, [&](FramePair &pair) {
         if (given) {

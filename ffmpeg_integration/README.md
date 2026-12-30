@@ -6,6 +6,8 @@ ColorVideoVDP, inside an `ffmpeg` command, as FFmpeg's `libvmaf` filter does for
 ```bash
 ffmpeg -i test.mp4 -i ref.mp4 -lavfi "[0:v][1:v]libcvvdp=version=0.5.8:display=standard_4k" -f null -
 ...
+[Parsed_libcvvdp_0 @ ...] ColorVideoVDP v0.5.8, 75.4 [pix/deg], Lpeak=200, Lblack=0.5979 [cd/m^2], (standard_4k)
+...
 [Parsed_libcvvdp_0 @ ...] ColorVideoVDP JOD: 7.918689 (50 frames)
 ```
 

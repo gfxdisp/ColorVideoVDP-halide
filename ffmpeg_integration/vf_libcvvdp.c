@@ -24,6 +24,7 @@
 
 #include <math.h>
 #include <stdio.h>
+#include <string.h>
 
 #include <cvvdp.h>
 
@@ -208,6 +209,8 @@ static int open_session(AVFilterContext *ctx, const AVFrame *test, const AVFrame
     cvvdp_format test_format, ref_format;
     cvvdp_display_model display;
     cvvdp_config config;
+    const char *info;
+    size_t first_line;
     int ret;
 
     if ((ret = get_format(ctx, test, "main (test) input", s->fps, &test_format)) < 0 ||
@@ -230,8 +233,12 @@ static int open_session(AVFilterContext *ctx, const AVFrame *test, const AVFrame
         av_log(ctx, AV_LOG_ERROR, "Opening the cvvdp session failed: %s\n", cvvdp_last_error());
         return AVERROR_EXTERNAL;
     }
+    info = cvvdp_session_info(s->session);
+    first_line = strcspn(info, "\n");
+    /* e.g. "ColorVideoVDP v0.6.0, 75.4 [pix/deg], Lpeak=200, ... (standard_4k)" */
+    av_log(ctx, AV_LOG_INFO, "%.*s\n", (int)first_line, info);
     av_log(ctx, AV_LOG_VERBOSE, "Device: %s\n%s\n", cvvdp_session_device(s->session),
-           cvvdp_session_info(s->session));
+           info[first_line] ? info + first_line + 1 : "");
     return 0;
 }
 

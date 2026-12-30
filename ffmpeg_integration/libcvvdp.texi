@@ -13,8 +13,9 @@ Vulkan or OpenCL) and gives the same scores as the PyTorch implementation
 (@url{https://github.com/gfxdisp/ColorVideoVDP-halide}).
 
 The first input is the test video, and the second input is the reference
-video. The test video is passed through unchanged. The JOD is printed through
-the logging system when the filter is uninitialized.
+video. The test video is passed through unchanged. The metric's version and
+display parameters are printed through the logging system when the first
+frames arrive, and the JOD when the filter is uninitialized.
 
 Both inputs must have the same size and frame rate. Y'CbCr inputs are read
 with their own range (limited or full) and matrix (BT.709, BT.2020
