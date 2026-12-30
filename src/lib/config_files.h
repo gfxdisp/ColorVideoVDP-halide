@@ -30,7 +30,9 @@ namespace cvvdp {
 bool find_config_files(const std::string &name, const char *const *config_paths,
                        std::vector<std::filesystem::path> &found, std::string &error);
 
-// The folder of the module (DLL, shared library or program) this code is in.
+// The file of the module (DLL, shared library or program) this code is in,
+// and its folder (empty if it can't be found).
+std::filesystem::path module_path();
 std::filesystem::path module_folder();
 
 // The folders with the library's own JSON files, in the order they're tried

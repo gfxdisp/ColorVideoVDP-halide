@@ -9,6 +9,9 @@ wrong values, not an error. (The enums are C ints.)
 import ctypes
 import os
 import sys
+import warnings
+
+from ._version import __version__
 
 # ---- Finding the library ----------------------------------------------------------
 
@@ -193,6 +196,24 @@ def _declare(name, restype, *argtypes):
 last_error = _declare("cvvdp_last_error", ctypes.c_char_p)
 last_status = _declare("cvvdp_last_status", ctypes.c_int)
 versions = _declare("cvvdp_versions", ctypes.c_char_p)
+
+
+def _check_library_version():
+    """Warns if the library loaded isn't this package's release: e.g. an
+    older build that CVVDP_LIBRARY points at, or this package's Python files
+    from a source folder on PYTHONPATH with another release's library."""
+    try:
+        found = _declare("cvvdp_library_version", ctypes.c_char_p)().decode()
+        path = _declare("cvvdp_library_path", ctypes.c_char_p)().decode("utf-8", "replace")
+    except AttributeError:  # libraries before 0.6.0 don't say
+        found, path = "older than 0.6.0", lib._name
+    if found != __version__:
+        warnings.warn(f"cvvdp_halide {__version__} is using the library of release {found}, "
+                      f"from '{path}'. Use the library of the same release: check "
+                      f"{LIBRARY_VARIABLE} and PYTHONPATH.", RuntimeWarning, stacklevel=2)
+
+
+_check_library_version()
 displays = _declare("cvvdp_displays", ctypes.c_char_p, _paths)
 devices = _declare("cvvdp_devices", ctypes.c_char_p)
 display_model_init = _declare("cvvdp_display_model_init", ctypes.c_int,

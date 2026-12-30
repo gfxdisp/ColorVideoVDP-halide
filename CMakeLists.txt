@@ -10,8 +10,27 @@ if (CMAKE_TOOLCHAIN_FILE AND NOT EXISTS "${CMAKE_TOOLCHAIN_FILE}")
   message(FATAL_ERROR "No vcpkg at ${CMAKE_TOOLCHAIN_FILE}: in this folder, run\n"
                       "  git clone https://github.com/microsoft/vcpkg .vcpkg")
 endif ()
-project(cvvdp-halide VERSION 0.6.0 LANGUAGES C CXX)  # C: tests/api_check.c
-# The version is the library's, given to other builds by cvvdp.pc (below).
+# The release's version is set in include/cvvdp.h (CVVDP_VERSION_MAJOR, _MINOR,
+# _PATCH), the one place it's written; read from there. It's given to other
+# builds by cvvdp.pc (below).
+file(STRINGS include/cvvdp.h version_lines REGEX "^#define CVVDP_VERSION_(MAJOR|MINOR|PATCH) ")
+foreach (part IN ITEMS MAJOR MINOR PATCH)
+  string(REGEX MATCH "CVVDP_VERSION_${part} ([0-9]+)" match "${version_lines}")
+  if (NOT match)
+    message(FATAL_ERROR "CVVDP_VERSION_${part} not found in include/cvvdp.h")
+  endif ()
+  set(version_${part} ${CMAKE_MATCH_1})
+endforeach ()
+project(cvvdp-halide VERSION ${version_MAJOR}.${version_MINOR}.${version_PATCH}
+        LANGUAGES C CXX)  # C: tests/api_check.c
+# The Python package says its release in python/cvvdp_halide/_version.py (it
+# warns if the library it loads is another): the same, or a release would mix
+# them.
+file(STRINGS python/cvvdp_halide/_version.py python_version REGEX "^__version__ = ")
+if (NOT python_version STREQUAL "__version__ = \"${PROJECT_VERSION}\"")
+  message(FATAL_ERROR "python/cvvdp_halide/_version.py says ${python_version}, but "
+                      "include/cvvdp.h says ${PROJECT_VERSION}: make them the same")
+endif ()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -401,8 +420,6 @@ target_link_libraries(cvvdp-halide PRIVATE cvvdp Halide::Runtime Halide::ImageIO
 target_include_directories(cvvdp-halide PRIVATE src/cli ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(cvvdp-halide PRIVATE ${FFMPEG_LIBRARY_DIRS})
 target_link_libraries(cvvdp-halide PRIVATE ${FFMPEG_LIBRARIES})
-# For --version: the release, from project() above.
-target_compile_definitions(cvvdp-halide PRIVATE CVVDP_HALIDE_VERSION="${PROJECT_VERSION}")
 
 foreach (target IN ITEMS cvvdp_core cvvdp cvvdp-halide)
   if (MSVC)

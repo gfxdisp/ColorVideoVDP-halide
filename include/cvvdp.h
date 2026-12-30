@@ -165,6 +165,33 @@
 extern "C" {
 #endif
 
+/* ---- Version ----------------------------------------------------------------------- */
+
+/* The cvvdp-halide release this header belongs to. This is the one place the
+ * version is set: CMakeLists.txt reads it from here (for the program, the
+ * Python package check and cvvdp.pc). */
+#define CVVDP_VERSION_MAJOR 0
+#define CVVDP_VERSION_MINOR 6
+#define CVVDP_VERSION_PATCH 0
+#define CVVDP_VERSION_STR_(x) #x
+#define CVVDP_VERSION_STR(x) CVVDP_VERSION_STR_(x)
+/* "0.6.0" */
+#define CVVDP_VERSION                                                                    \
+    CVVDP_VERSION_STR(CVVDP_VERSION_MAJOR) "." CVVDP_VERSION_STR(CVVDP_VERSION_MINOR) "." \
+        CVVDP_VERSION_STR(CVVDP_VERSION_PATCH)
+
+/* The release of the library actually loaded: its CVVDP_VERSION when it was
+ * built. A program built against this header can compare the two, e.g.
+ * strcmp(cvvdp_library_version(), CVVDP_VERSION) != 0, to find out that it
+ * runs with a different version of the library (an older copy found first on
+ * the library search path, say), and warn. A static string: don't free it. */
+CVVDP_API const char *cvvdp_library_version(void);
+
+/* The path of the loaded library file, in UTF-8 (e.g.
+ * "/usr/local/lib/libcvvdp.so"), for such a warning; "" if it can't be
+ * found. A static string: don't free it. */
+CVVDP_API const char *cvvdp_library_path(void);
+
 /* ---- Errors ------------------------------------------------------------------------ */
 
 typedef enum cvvdp_status {

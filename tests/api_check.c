@@ -298,7 +298,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("Versions: %s\nDevices: %s\n\n", cvvdp_versions(), cvvdp_devices());
+    printf("Library: %s (%s)\nVersions: %s\nDevices: %s\n\n", cvvdp_library_version(),
+           cvvdp_library_path(), cvvdp_versions(), cvvdp_devices());
+    check(strcmp(cvvdp_library_version(), CVVDP_VERSION) == 0,
+          "the library's release is the header's (cvvdp_library_version)");
+    check(cvvdp_library_path()[0] != '\0', "the library knows its file (cvvdp_library_path)");
 
     const char *versions[2] = {"0.5.8", "0.6.0"};
     for (int v = 0; v < 2; v++) {

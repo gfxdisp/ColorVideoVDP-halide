@@ -38,6 +38,7 @@
 #include "HalideBuffer.h"
 #include "HalideRuntime.h"
 #include "bands.h"
+#include "config_files.h"
 #include "csf.h"
 #include "cvvdp_params.h"
 #include "display_model.h"
@@ -1458,6 +1459,16 @@ cvvdp_status cvvdp_last_status(void) {
 
 const char *cvvdp_versions(void) {
     return cvvdp::kVersionNames;
+}
+
+const char *cvvdp_library_version(void) {
+    return CVVDP_VERSION;  // as this library was built
+}
+
+const char *cvvdp_library_path(void) {
+    // Found once (the library doesn't move while it's loaded).
+    static const std::string path = cvvdp::module_path().u8string();
+    return path.c_str();
 }
 
 const char *cvvdp_displays(const char *const *config_paths) {

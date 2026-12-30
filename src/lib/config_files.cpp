@@ -122,14 +122,14 @@ std::vector<std::filesystem::path> own_config_folders() {
     return {folder, folder / ".." / "share" / "cvvdp-halide"};
 }
 
-std::filesystem::path module_folder() {
+std::filesystem::path module_path() {
 #ifdef _WIN32
     HMODULE module = nullptr;
     // The module that contains this function's address; its reference count
     // isn't changed, so it needn't be released.
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&module_folder), &module)) {
+                            reinterpret_cast<LPCWSTR>(&module_path), &module)) {
         return std::filesystem::path();
     }
     std::wstring path(MAX_PATH, L'\0');
@@ -144,14 +144,18 @@ std::filesystem::path module_folder() {
         }
         path.resize(path.size() * 2);  // too long for the buffer: try a bigger one
     }
-    return std::filesystem::path(path).parent_path();
+    return std::filesystem::path(path);
 #else
     Dl_info info;
-    if (dladdr(reinterpret_cast<void *>(&module_folder), &info) == 0 || info.dli_fname == nullptr) {
+    if (dladdr(reinterpret_cast<void *>(&module_path), &info) == 0 || info.dli_fname == nullptr) {
         return std::filesystem::path();
     }
-    return std::filesystem::path(info.dli_fname).parent_path();
+    return std::filesystem::path(info.dli_fname);
 #endif
+}
+
+std::filesystem::path module_folder() {
+    return module_path().parent_path();
 }
 
 }  // namespace cvvdp

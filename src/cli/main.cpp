@@ -27,6 +27,7 @@
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -1512,10 +1513,12 @@ int run_command(Options options) {
         return 0;
     }
     if (options.show_version) {
-        // CVVDP_HALIDE_VERSION: the release, from CMakeLists.txt's project().
-        // cvvdp_versions() lists the default first.
-        std::printf("cvvdp-halide %s\nColorVideoVDP versions: %s (the first is the default)\n",
-                    CVVDP_HALIDE_VERSION, cvvdp_versions());
+        // CVVDP_VERSION: this program's release (cvvdp.h when it was built);
+        // the library's is the loaded one's. cvvdp_versions() lists the
+        // default first.
+        std::printf("cvvdp-halide %s\nlibrary: %s (%s)\nColorVideoVDP versions: %s (the first "
+                    "is the default)\n", CVVDP_VERSION, cvvdp_library_version(),
+                    cvvdp_library_path(), cvvdp_versions());
         return 0;
     }
     std::ofstream csv;
@@ -1548,9 +1551,22 @@ int run_command(Options options) {
     return exit_code;
 }
 
+// Warns (once, on stderr) if the library loaded isn't the release this
+// program was built with: e.g. an older copy found first on the library
+// search path (LD_LIBRARY_PATH, PATH), which can give wrong results or crash.
+void warn_if_library_differs() {
+    if (std::strcmp(cvvdp_library_version(), CVVDP_VERSION) != 0) {
+        std::fprintf(stderr, "warning: cvvdp-halide %s is using the library of release %s, "
+                     "from '%s'. Use the library built with this program: remove or update that "
+                     "copy, or check LD_LIBRARY_PATH (Linux) or PATH (Windows).\n",
+                     CVVDP_VERSION, cvvdp_library_version(), cvvdp_library_path());
+    }
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
+    warn_if_library_differs();
     const std::vector<std::string> args(argv + 1, argv + argc);
     const std::optional<Options> options = parse_args(args);
     if (!options) {

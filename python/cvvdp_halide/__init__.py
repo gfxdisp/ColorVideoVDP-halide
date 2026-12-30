@@ -29,12 +29,13 @@ it) that the CVVDP_LIBRARY environment variable names.
 from .metric import (BT709, BT2020, EOTF_GAMMA, EOTF_HLG, EOTF_LINEAR, EOTF_PQ, EOTF_SRGB, FLOAT,
                      UINT, CvvdpError, DisplayModel, Format, HeatmapFrame, Session, devices,
                      displays, predict, versions)
+from ._version import __version__
 from .cli_metric import CLISession, predict_files
 from .plot import plot_distogram
 
 __all__ = [
     "Session", "CLISession", "predict", "predict_files", "plot_distogram", "Format", "DisplayModel", "HeatmapFrame", "CvvdpError",
-    "versions", "displays", "devices",
+    "versions", "displays", "devices", "__version__",
     "UINT", "FLOAT", "BT709", "BT2020",
     "EOTF_SRGB", "EOTF_PQ", "EOTF_HLG", "EOTF_LINEAR", "EOTF_GAMMA",
 ]

@@ -8,7 +8,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "cvvdp-halide"
-version = "0.6.0"  # also: CMakeLists.txt's project(), ChangeLog.md
+dynamic = ["version"]  # from src/cvvdp_halide/_version.py (see [tool.hatch.version])
 description = "ColorVideoVDP image and video quality metric, in Halide: the same JOD scores as pycvvdp, on the CPU or a GPU"
 readme = "pypi_description.md"
 license = "MIT"  # the bundled libraries' licences are the LICENSE.* files in the package
@@ -21,6 +21,11 @@ cvvdp-plot-distogram = "cvvdp_halide.plot:main"
 
 [project.urls]
 Homepage = "https://github.com/gfxdisp/ColorVideoVDP-halide"
+
+[tool.hatch.version]
+# The package's own record of its release (python/cvvdp_halide/_version.py in
+# the repository), which CMake checks against include/cvvdp.h.
+path = "src/cvvdp_halide/_version.py"
 
 [tool.hatch.build]
 # The library, program and DLLs match the repository's .gitignore (*.dll,

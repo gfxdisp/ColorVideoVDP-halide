@@ -280,6 +280,12 @@ static av_cold int init(AVFilterContext *ctx)
 {
     CVVDPContext *s = ctx->priv;
 
+    /* A different libcvvdp than the one this filter was built against (e.g.
+     * an older copy found first on the library search path) may misbehave. */
+    if (strcmp(cvvdp_library_version(), CVVDP_VERSION))
+        av_log(ctx, AV_LOG_WARNING, "built with libcvvdp %s, but using libcvvdp %s from '%s'\n",
+               CVVDP_VERSION, cvvdp_library_version(), cvvdp_library_path());
+
     if (s->config_paths) {
         int count = 1;
         char *p;
