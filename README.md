@@ -488,6 +488,7 @@ Videos run on the CPU or a GPU, chosen with `--device D`. Images always run on t
 |--------|--------------|
 | `-i`, `--interactive` | Read command lines (with these options) from the input, one per line, until it ends, so the program only starts up once. After each line it prints `#done <exit code>` on stdout (0, 1 if a pair failed, 2 for bad arguments), so a program driving it knows the line is finished. |
 | `-h`, `--help` | Print the list of options. |
+| `--version` | Print the program's version (e.g. `cvvdp-halide 0.6.0`) and the ColorVideoVDP versions it computes, the default first. |
 
 An image sequence is a file name with a frame number in it, e.g. `frames/test_%04d.png`: frames 0,
 1, 2, … until one is missing (or the ones `--frames` picks). It needs `--fps`.

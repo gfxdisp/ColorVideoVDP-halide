@@ -68,6 +68,7 @@ cvvdp_test/bin/pip install <repo>/dist/<wheel>        # Windows: cvvdp_test\Scri
 Then, with the venv activated:
 ```
 python -c "import cvvdp_halide; print(cvvdp_halide.__file__, cvvdp_halide.devices())"
+cvvdp-halide --version                                                          # cvvdp-halide <version>
 cvvdp-halide -t <repo>/images/blurry_parrot.png -r <repo>/images/parrot.jpg              # JOD 9.799390
 cvvdp-halide -t <repo>/images/blurry_parrot.png -r <repo>/images/parrot.jpg --metric 0.6.0  # JOD 9.619341
 cvvdp-halide -t <test video> -r <reference video> --device cuda --heatmap raw --distogram
@@ -75,6 +76,7 @@ cvvdp-plot-distogram <test video name>_distogram.json
 ```
 - The first command must print a path inside the venv (`site-packages`), not the repository,
   and list the GPUs (e.g. `cpu cuda:0 vulkan opencl:0`).
+- `cvvdp-halide --version` must print the version being released.
 - The program must exit cleanly after the last JOD (check `echo $?` is 0 on Linux).
 - On Linux, test on a new system (e.g. Ubuntu 24.04) and on an old one. The build container is
   an old one (glibc 2.28), and can use the GPU:
