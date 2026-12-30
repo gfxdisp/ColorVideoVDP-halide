@@ -84,3 +84,6 @@ __pycache__/
 videos/
 test_media/
 distograms/
+
+# Built pip packages (packaging/build_windows_wheel.py, build_linux_wheel.sh)
+dist/

@@ -1,0 +1,31 @@
+# The pip package. build_windows_wheel.py and manylinux_build.sh copy this,
+# with the built library, program and Python files, into a staging folder and
+# build the wheel there (see publish_release.md).
+
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cvvdp-halide"
+version = "0.6.0"  # also: CMakeLists.txt's project(), ChangeLog.md
+description = "ColorVideoVDP image and video quality metric, in Halide: the same JOD scores as pycvvdp, on the CPU or a GPU"
+readme = "pypi_description.md"
+license = "MIT"  # the bundled libraries' licences are the LICENSE.* files in the package
+requires-python = ">=3.9"
+dependencies = ["matplotlib"]  # for cvvdp-plot-distogram (it brings numpy)
+
+[project.scripts]
+cvvdp-halide = "cvvdp_halide._cli:main"
+cvvdp-plot-distogram = "cvvdp_halide.plot:main"
+
+[project.urls]
+Homepage = "https://github.com/gfxdisp/ColorVideoVDP-halide"
+
+[tool.hatch.build]
+# The library, program and DLLs match the repository's .gitignore (*.dll,
+# *.so, *.exe), which hatchling would otherwise also apply here.
+ignore-vcs = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cvvdp_halide"]
