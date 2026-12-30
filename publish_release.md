@@ -22,8 +22,9 @@ There is no macOS wheel yet; Mac users build from source (README.md).
 
 ### Publish release
 - Summarize the changes in the [changelog](ChangeLog.md).
-- Increment the version number in [`CMakeLists.txt`](CMakeLists.txt) (`project(... VERSION x.y.z)`),
-  [`packaging/pyproject.toml`](packaging/pyproject.toml) and the changelog. If the C API changed in
+- Increment the version number in [`include/cvvdp.h`](include/cvvdp.h) (`CVVDP_VERSION_MAJOR`,
+  `_MINOR`, `_PATCH`), [`python/cvvdp_halide/_version.py`](python/cvvdp_halide/_version.py) and the
+  changelog. CMake and the pip package read it from there; CMake stops if the two files differ. If the C API changed in
   a way the FFmpeg filter depends on, also the minimum in
   [`ffmpeg_integration/apply.py`](ffmpeg_integration/apply.py) (`cvvdp >= x.y.z`).
 - Commit and push, then build both wheels from that commit. `git status` must show no changes
