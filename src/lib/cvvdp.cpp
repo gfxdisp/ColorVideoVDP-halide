@@ -346,6 +346,22 @@ bool api_in_use(int api) {
     return api < static_cast<int>(g_sessions_per_api.size()) && g_sessions_per_api[api] > 0;
 }
 
+// Releases Vulkan (API number `api`; does nothing for the other APIs) unless
+// an open session uses it. Vulkan must never stay set up without a session:
+// on Linux, Halide's runtime would release it when the program exits, after
+// the Vulkan drivers' libraries have shut down, and crash. Call it with
+// g_device_mutex locked.
+void release_idle_vulkan(const GpuApi &gpu, int api) {
+#ifdef CVVDP_VULKAN
+    if (gpu.gpu == halide_vulkan_device_interface() && !api_in_use(api)) {
+        halide_device_release(nullptr, gpu.gpu);
+    }
+#else
+    (void)gpu;
+    (void)api;
+#endif
+}
+
 // The device a session runs on.
 struct Device {
     const halide_device_interface_t *gpu = nullptr;  // Halide's interface; nullptr: the CPU
@@ -465,11 +481,10 @@ cvvdp_status acquire_device(const char *device, bool image, Device &out) {
 }
 
 // One session less on GPU API `api` (-1: the CPU, nothing to do). After the
-// last one, the GPU memory kept for reuse (Halide's cache, and the CUDA
-// pool) is really freed; the device stays set up, except Vulkan, which is
-// released (on Linux with the NVIDIA driver, Halide's runtime would
-// otherwise release it at exit, after the driver's library has shut down,
-// and crash). Call it after the session's own buffers are freed.
+// last one, the GPU memory kept for reuse (on CUDA, Halide's cache and the
+// pool; on Vulkan, all of it) is really freed; the device stays set up,
+// except Vulkan (see release_idle_vulkan). Call it after the session's own
+// buffers are freed.
 void release_device(int api) {
     if (api < 0) {
         return;
@@ -479,22 +494,16 @@ void release_device(int api) {
         return;
     }
     const GpuApi gpu = built_gpu_apis()[api];
-    // Turning reuse off frees Halide's cache of unused allocations (on CUDA
-    // into the pool, which release_cuda_pool then frees); back on for the
-    // next session.
-    halide_reuse_device_allocations(nullptr, false);
-    halide_reuse_device_allocations(nullptr, true);
 #ifdef CVVDP_CUDA
     if (is_cuda(gpu)) {
+        // Halide's cache of unused allocations goes into the pool, which is
+        // then freed. (Not halide_reuse_device_allocations(false): that
+        // empties every API's cache, and Vulkan's is set up just for that.)
+        halide_cuda_release_unused_device_allocations(nullptr);
         cvvdp::release_cuda_pool();
     }
 #endif
-#ifdef CVVDP_VULKAN
-    if (gpu.gpu == halide_vulkan_device_interface()) {
-        halide_device_release(nullptr, gpu.gpu);
-    }
-#endif
-    (void)gpu;  // unused in builds without CUDA and Vulkan
+    release_idle_vulkan(gpu, api);
 }
 
 // ---- Colour pipelines (stages 1-3) -------------------------------------------------
@@ -1492,6 +1501,7 @@ const char *cvvdp_devices(void) {
             if (api_available(apis, api, 0) && cant_run(apis[i], 0).empty()) {
                 text += " " + std::string(apis[i].name);
             }
+            release_idle_vulkan(apis[i], api);  // only set up to look for it
         } else if (api_in_use(api)) {
             in_use = true;
             text += " " + gpu_label(apis[i], g_gpu_index[api]);
