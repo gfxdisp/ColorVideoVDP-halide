@@ -125,6 +125,7 @@ struct Options {
     std::string frame_q_path;  // empty: don't save the per-frame Q values
     std::string device = "auto";  // as cvvdp_config.device takes it (videos; images use the CPU)
     bool list_devices = false;    // --device ?
+    bool show_version = false;    // --version
     bool verbose = false;         // print a breakdown of where the time goes
     bool interactive = false;     // -i: read further command lines from the input
     // Overrides (0 / default: the display's, video's or version's own value).
@@ -223,6 +224,8 @@ void print_usage() {
                  "  -i, --interactive  read command lines (these options) from the input,\n"
                  "                   one per line, until it ends: saves start-up time.\n"
                  "                   Each line ends with \"#done <exit code>\" on stdout\n"
+                 "  --version        print this program's version and the ColorVideoVDP\n"
+                 "                   versions it computes\n"
                  "Videos only:\n"
                  "  --temp-padding P  how frames before the first are filled for the\n"
                  "                   temporal filters: replicate or symmetric (default:\n"
@@ -372,6 +375,10 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
         }
         if (arg == "-i" || arg == "--interactive") {
             options.interactive = true;
+            continue;
+        }
+        if (arg == "--version") {
+            options.show_version = true;
             continue;
         }
         if (arg == "-g" || arg == "--distogram") {
@@ -564,8 +571,10 @@ std::optional<Options> parse_args(const std::vector<std::string> &args) {
             return std::nullopt;
         }
     }
-    // -d ?, --device ? and -i need nothing else (run_command and main handle them).
-    if (options.list_displays || options.list_devices || options.interactive) {
+    // -d ?, --device ?, --version and -i need nothing else (run_command and
+    // main handle them).
+    if (options.list_displays || options.list_devices || options.show_version ||
+        options.interactive) {
         return options;
     }
     if (options.test_paths.empty() || options.ref_paths.empty()) {
@@ -1500,6 +1509,13 @@ int run_command(Options options) {
     }
     if (options.list_devices) {
         std::printf("Devices: %s\n", cvvdp_devices());
+        return 0;
+    }
+    if (options.show_version) {
+        // CVVDP_HALIDE_VERSION: the release, from CMakeLists.txt's project().
+        // cvvdp_versions() lists the default first.
+        std::printf("cvvdp-halide %s\nColorVideoVDP versions: %s (the first is the default)\n",
+                    CVVDP_HALIDE_VERSION, cvvdp_versions());
         return 0;
     }
     std::ofstream csv;

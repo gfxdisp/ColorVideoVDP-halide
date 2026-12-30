@@ -401,6 +401,8 @@ target_link_libraries(cvvdp-halide PRIVATE cvvdp Halide::Runtime Halide::ImageIO
 target_include_directories(cvvdp-halide PRIVATE src/cli ${FFMPEG_INCLUDE_DIRS})
 target_link_directories(cvvdp-halide PRIVATE ${FFMPEG_LIBRARY_DIRS})
 target_link_libraries(cvvdp-halide PRIVATE ${FFMPEG_LIBRARIES})
+# For --version: the release, from project() above.
+target_compile_definitions(cvvdp-halide PRIVATE CVVDP_HALIDE_VERSION="${PROJECT_VERSION}")
 
 foreach (target IN ITEMS cvvdp_core cvvdp cvvdp-halide)
   if (MSVC)
