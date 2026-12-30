@@ -658,11 +658,11 @@ and all at once, and displays from `config_paths`.
 
 ## FFmpeg
 
-[`ffmpeg_integration/`](ffmpeg_integration/) has `libcvvdp`, an FFmpeg filter that scores a
+[`ffmpeg_integration/`](ffmpeg_integration/) has `cvvdp`, an FFmpeg filter that scores a
 test video against a reference inside an `ffmpeg` command, as FFmpeg's `libvmaf` filter does:
 
 ```bash
-ffmpeg -i test.mp4 -i ref.mp4 -lavfi "[0:v][1:v]libcvvdp=version=0.5.8" -f null -
+ffmpeg -i test.mp4 -i ref.mp4 -lavfi "[0:v][1:v]cvvdp=version=0.5.8" -f null -
 ```
 
 It isn't part of FFmpeg yet; its [README](ffmpeg_integration/README.md) explains how to build

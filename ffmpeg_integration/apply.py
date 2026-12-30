@@ -1,11 +1,14 @@
-"""Adds the libcvvdp filter to an FFmpeg source tree.
+"""Adds the cvvdp filter (which uses the libcvvdp library) to an FFmpeg
+source tree.
 
 Usage: python3 apply.py <FFmpeg folder>
-Copies vf_libcvvdp.c into libavfilter/ and adds the filter to configure,
+Copies vf_cvvdp.c into libavfilter/ and adds the filter to configure,
 libavfilter/allfilters.c and libavfilter/Makefile, each in alphabetical
-order, its documentation (libcvvdp.texi) to doc/filters.texi, before
-libplacebo's, and a line to Changelog's next version. Running it again
-changes nothing.
+order, its documentation (cvvdp.texi) to doc/filters.texi's video filters,
+in alphabetical order, and a line to Changelog's next version. The
+library's configure option stays --enable-libcvvdp, as FFmpeg names
+options after libraries (e.g. --enable-libzimg for the zscale filter).
+Running it again changes nothing.
 """
 import re
 import shutil
@@ -55,10 +58,18 @@ def insert_sorted(text, pattern, line, key, after_last_smaller=True):
     return "\n".join(lines)
 
 
+def in_section(text, start, end, change):
+    """Applies change() to the part of text from the line `start` to the
+    next `end` only."""
+    a = text.index(start)
+    b = text.index(end, a + len(start))
+    return text[:a] + change(text[a:b]) + text[b:]
+
+
 def configure(text):
     # The option's help text.
     text = insert_sorted(text, r"  --enable-(lib\w+) ",
-                         "  --enable-libcvvdp        enable ColorVideoVDP filter via libcvvdp [no]",
+                         "  --enable-libcvvdp        enable cvvdp filter via libcvvdp [no]",
                          lambda m: m.group(1), after_last_smaller=False)
     # EXTERNAL_LIBRARY_LIST (libraries whose licence needs no --enable-gpl
     # or --enable-nonfree), the list libvmaf is in.
@@ -66,9 +77,12 @@ def configure(text):
     end = text.index("\"", start + len("EXTERNAL_LIBRARY_LIST=\""))
     block = insert_sorted(text[start:end], r"    (lib\w+)$", "    libcvvdp", lambda m: m.group(1))
     text = text[:start] + block + text[end:]
-    # The filter needs the library.
-    text = insert_sorted(text, r"(lib\w+)_filter_deps=", 'libcvvdp_filter_deps="libcvvdp"',
-                         lambda m: m.group(1))
+    # The filter needs the library: in the "# filters" section's A-Z list
+    # (before the first filter that sorts after it; the section ends with
+    # some out of order).
+    text = in_section(text, "\n# filters\n", "\n\n", lambda t: insert_sorted(
+        t, r"(\w+)_filter_deps=", 'cvvdp_filter_deps="libcvvdp"', lambda m: m.group(1),
+        after_last_smaller=False))
     # Finding the library with pkg-config.
     text = insert_sorted(text, r"enabled (lib\w+) +&& (?:require|check)",
                          'enabled libcvvdp          && require_pkg_config libcvvdp "cvvdp >= 0.1.0" '
@@ -77,33 +91,43 @@ def configure(text):
     return text
 
 
-shutil.copy(here / "vf_libcvvdp.c", ffmpeg / "libavfilter" / "vf_libcvvdp.c")
-print("copied vf_libcvvdp.c")
+shutil.copy(here / "vf_cvvdp.c", ffmpeg / "libavfilter" / "vf_cvvdp.c")
+print("copied vf_cvvdp.c")
 edit(ffmpeg / "configure", configure)
+# The video filters (before the first that sorts after cvvdp).
 edit(ffmpeg / "libavfilter" / "allfilters.c",
-     lambda t: insert_sorted(t, r"extern const FFFilter ff_vf_(lib\w+);",
-                             "extern const FFFilter ff_vf_libcvvdp;", lambda m: m.group(1)))
+     lambda t: insert_sorted(t, r"extern const FFFilter ff_vf_(\w+);",
+                             "extern const FFFilter ff_vf_cvvdp;", lambda m: m.group(1),
+                             after_last_smaller=False))
 edit(ffmpeg / "libavfilter" / "Makefile",
-     lambda t: insert_sorted(t, r"OBJS-\$\(CONFIG_(LIB\w+)_FILTER\)",
-                             "OBJS-$(CONFIG_LIBCVVDP_FILTER)               += vf_libcvvdp.o framesync.o",
-                             lambda m: m.group(1)))
+     lambda t: in_section(t, "\n# video filters\n", "\n# ", lambda v: insert_sorted(
+         v, r"OBJS-\$\(CONFIG_(\w+)_FILTER\)",
+         "OBJS-$(CONFIG_CVVDP_FILTER)                  += vf_cvvdp.o framesync.o",
+         lambda m: m.group(1), after_last_smaller=False)))
 
 
 def filters_texi(text):
     """The documentation, as its own section, in the video filters' A-Z
-    order (before libplacebo's, after lcevc's)."""
-    section = (here / "libcvvdp.texi").read_text(encoding="utf-8")
-    if "@section libcvvdp\n" in text:
+    order: before the first section that sorts after it (and before that
+    section's @anchor, if it has one)."""
+    section = (here / "cvvdp.texi").read_text(encoding="utf-8")
+    if "@section cvvdp\n" in text:
         return text
-    anchor = "@anchor{libplacebo}\n@section libplacebo\n"
-    if text.count(anchor) != 1:
-        raise SystemExit("no place found for the documentation in doc/filters.texi")
-    return text.replace(anchor, section + anchor)
+    start = text.index("\n@chapter Video Filters\n")
+    end = text.index("\n@chapter ", start + 1)
+    for m in re.finditer(r"^@section (\S+)\n", text[start:end], re.M):
+        if m.group(1) > "cvvdp":
+            at = start + m.start()
+            anchor = text.rfind("\n", 0, at - 1) + 1  # the line before
+            if text.startswith("@anchor{", anchor):
+                at = anchor
+            return text[:at] + section + text[at:]
+    raise SystemExit("no place found for the documentation in doc/filters.texi")
 
 
 def changelog(text):
     """A line for the next version, after its others (they are oldest first)."""
-    line = "- libcvvdp filter for ColorVideoVDP quality\n"
+    line = "- cvvdp filter for ColorVideoVDP quality\n"
     if line in text:
         return text
     start = text.index("version <next>:\n") + len("version <next>:\n")

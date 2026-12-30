@@ -1,4 +1,4 @@
-@section libcvvdp
+@section cvvdp
 
 Calculate the ColorVideoVDP quality of a test video against a reference
 video, in JOD (just-objectionable differences; 10 means no visible
@@ -65,19 +65,19 @@ reference video @file{reference.mp4}.
 @item
 Basic usage:
 @example
-ffmpeg -i test.mp4 -i reference.mp4 -lavfi libcvvdp -f null -
+ffmpeg -i test.mp4 -i reference.mp4 -lavfi cvvdp -f null -
 @end example
 
 @item
 ColorVideoVDP 0.6.0 for an HDR display, on a CUDA GPU, with a log file:
 @example
-ffmpeg -i test.mp4 -i reference.mp4 -lavfi libcvvdp=version=0.6.0:display=standard_hdr_pq:device=cuda:log_path=frames.csv -f null -
+ffmpeg -i test.mp4 -i reference.mp4 -lavfi cvvdp=version=0.6.0:display=standard_hdr_pq:device=cuda:log_path=frames.csv -f null -
 @end example
 
 @item
 Inputs with different frame rates, set to a common one with the fps filter:
 @example
-ffmpeg -i test.mp4 -i reference.mp4 -lavfi "[0:v]fps=30[test];[1:v]fps=30[ref];[test][ref]libcvvdp" -f null -
+ffmpeg -i test.mp4 -i reference.mp4 -lavfi "[0:v]fps=30[test];[1:v]fps=30[ref];[test][ref]cvvdp" -f null -
 @end example
 @end itemize
 

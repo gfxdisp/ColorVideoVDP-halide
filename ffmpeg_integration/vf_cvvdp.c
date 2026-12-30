@@ -39,7 +39,7 @@
 #include "framesync.h"
 #include "video.h"
 
-typedef struct LIBCVVDPContext {
+typedef struct CVVDPContext {
     const AVClass *class;
     FFFrameSync fs;                 ///< pairs the test and reference frames
 
@@ -54,12 +54,12 @@ typedef struct LIBCVVDPContext {
     cvvdp_session *session;         ///< opened on the first frame pair
     double fps;                     ///< the inputs' frame rate
     unsigned frame_cnt;             ///< frame pairs scored so far
-} LIBCVVDPContext;
+} CVVDPContext;
 
-#define OFFSET(x) offsetof(LIBCVVDPContext, x)
+#define OFFSET(x) offsetof(CVVDPContext, x)
 #define FLAGS AV_OPT_FLAG_FILTERING_PARAM|AV_OPT_FLAG_VIDEO_PARAM
 
-static const AVOption libcvvdp_options[] = {
+static const AVOption cvvdp_options[] = {
     { "display",      "Set the display model, from the library's display_models.json or config_paths.", OFFSET(display),      AV_OPT_TYPE_STRING, {.str="standard_4k"}, 0, 0, FLAGS },
     { "version",      "Set the ColorVideoVDP version (0.5.8 or 0.6.0); default: the library's.",         OFFSET(version),      AV_OPT_TYPE_STRING, {.str=NULL},          0, 0, FLAGS },
     { "device",       "Set where it runs: auto, cpu, cuda, cuda:N, metal, vulkan, opencl or opencl:N.",  OFFSET(device),       AV_OPT_TYPE_STRING, {.str="auto"},        0, 0, FLAGS },
@@ -68,7 +68,7 @@ static const AVOption libcvvdp_options[] = {
     { NULL }
 };
 
-FRAMESYNC_DEFINE_CLASS(libcvvdp, LIBCVVDPContext, fs);
+FRAMESYNC_DEFINE_CLASS(cvvdp, CVVDPContext, fs);
 
 /**
  * The formats the library takes: planar Y'CbCr (8 to 16 bits, limited or
@@ -205,7 +205,7 @@ static cvvdp_frame get_frame(const AVFrame *frame)
  */
 static int open_session(AVFilterContext *ctx, const AVFrame *test, const AVFrame *ref)
 {
-    LIBCVVDPContext *s = ctx->priv;
+    CVVDPContext *s = ctx->priv;
     cvvdp_format test_format, ref_format;
     cvvdp_display_model display;
     cvvdp_config config;
@@ -248,7 +248,7 @@ static int open_session(AVFilterContext *ctx, const AVFrame *test, const AVFrame
 static int do_cvvdp(FFFrameSync *fs)
 {
     AVFilterContext *ctx = fs->parent;
-    LIBCVVDPContext *s = ctx->priv;
+    CVVDPContext *s = ctx->priv;
     AVFrame *test, *ref;
     cvvdp_frame test_frame, ref_frame;
     int ret;
@@ -278,7 +278,7 @@ static int do_cvvdp(FFFrameSync *fs)
 
 static av_cold int init(AVFilterContext *ctx)
 {
-    LIBCVVDPContext *s = ctx->priv;
+    CVVDPContext *s = ctx->priv;
 
     if (s->config_paths) {
         int count = 1;
@@ -323,7 +323,7 @@ static int config_input_ref(AVFilterLink *inlink)
 static int config_output(AVFilterLink *outlink)
 {
     AVFilterContext *ctx = outlink->src;
-    LIBCVVDPContext *s = ctx->priv;
+    CVVDPContext *s = ctx->priv;
     AVFilterLink *mainlink = ctx->inputs[0];
     FilterLink *main_l = ff_filter_link(mainlink);
     FilterLink *ref_l  = ff_filter_link(ctx->inputs[1]);
@@ -334,7 +334,7 @@ static int config_output(AVFilterLink *outlink)
         av_cmp_q(main_l->frame_rate, ref_l->frame_rate)) {
         av_log(ctx, AV_LOG_ERROR, "The inputs' frame rates must be known and the same (%d/%d "
                "and %d/%d); set both with the fps filter, e.g. "
-               "[0:v]fps=30[t];[1:v]fps=30[r];[t][r]libcvvdp\n",
+               "[0:v]fps=30[t];[1:v]fps=30[r];[t][r]cvvdp\n",
                main_l->frame_rate.num, main_l->frame_rate.den,
                ref_l->frame_rate.num, ref_l->frame_rate.den);
         return AVERROR(EINVAL);
@@ -354,7 +354,7 @@ static int config_output(AVFilterLink *outlink)
 
 static int activate(AVFilterContext *ctx)
 {
-    LIBCVVDPContext *s = ctx->priv;
+    CVVDPContext *s = ctx->priv;
     return ff_framesync_activate(&s->fs);
 }
 
@@ -363,7 +363,7 @@ static int activate(AVFilterContext *ctx)
  */
 static void write_log(AVFilterContext *ctx, double jod)
 {
-    LIBCVVDPContext *s = ctx->priv;
+    CVVDPContext *s = ctx->priv;
     const float *q = NULL;
     int frames = 0;
     FILE *file;
@@ -386,7 +386,7 @@ static void write_log(AVFilterContext *ctx, double jod)
 
 static av_cold void uninit(AVFilterContext *ctx)
 {
-    LIBCVVDPContext *s = ctx->priv;
+    CVVDPContext *s = ctx->priv;
 
     ff_framesync_uninit(&s->fs);
 
@@ -408,7 +408,7 @@ static av_cold void uninit(AVFilterContext *ctx)
     av_freep(&s->config_paths_buf);
 }
 
-static const AVFilterPad libcvvdp_inputs[] = {
+static const AVFilterPad cvvdp_inputs[] = {
     {
         .name         = "main",
         .type         = AVMEDIA_TYPE_VIDEO,
@@ -420,7 +420,7 @@ static const AVFilterPad libcvvdp_inputs[] = {
     },
 };
 
-static const AVFilterPad libcvvdp_outputs[] = {
+static const AVFilterPad cvvdp_outputs[] = {
     {
         .name          = "default",
         .type          = AVMEDIA_TYPE_VIDEO,
@@ -428,17 +428,17 @@ static const AVFilterPad libcvvdp_outputs[] = {
     },
 };
 
-const FFFilter ff_vf_libcvvdp = {
-    .p.name        = "libcvvdp",
+const FFFilter ff_vf_cvvdp = {
+    .p.name        = "cvvdp",
     .p.description = NULL_IF_CONFIG_SMALL("Calculate the ColorVideoVDP quality (JOD) between two video streams."),
-    .p.priv_class  = &libcvvdp_class,
+    .p.priv_class  = &cvvdp_class,
     .p.flags       = AVFILTER_FLAG_METADATA_ONLY,
-    .preinit       = libcvvdp_framesync_preinit,
+    .preinit       = cvvdp_framesync_preinit,
     .init          = init,
     .uninit        = uninit,
     .activate      = activate,
-    .priv_size     = sizeof(LIBCVVDPContext),
-    FILTER_INPUTS(libcvvdp_inputs),
-    FILTER_OUTPUTS(libcvvdp_outputs),
+    .priv_size     = sizeof(CVVDPContext),
+    FILTER_INPUTS(cvvdp_inputs),
+    FILTER_OUTPUTS(cvvdp_outputs),
     FILTER_QUERY_FUNC2(query_formats),
 };

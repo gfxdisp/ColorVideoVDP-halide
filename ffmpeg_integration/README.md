@@ -1,14 +1,14 @@
-# FFmpeg integration: the `libcvvdp` filter
+# FFmpeg integration: the `cvvdp` filter
 
-`libcvvdp` is an FFmpeg filter that scores a test video against a reference with
+`cvvdp` is an FFmpeg filter that scores a test video against a reference with
 ColorVideoVDP, inside an `ffmpeg` command, as FFmpeg's `libvmaf` filter does for VMAF:
 
 ```bash
-ffmpeg -i test.mp4 -i ref.mp4 -lavfi "[0:v][1:v]libcvvdp=version=0.5.8:display=standard_4k" -f null -
+ffmpeg -i test.mp4 -i ref.mp4 -lavfi "[0:v][1:v]cvvdp=version=0.5.8:display=standard_4k" -f null -
 ...
-[Parsed_libcvvdp_0 @ ...] ColorVideoVDP v0.5.8, 75.4 [pix/deg], Lpeak=200, Lblack=0.5979 [cd/m^2], (standard_4k)
+[Parsed_cvvdp_0 @ ...] ColorVideoVDP v0.5.8, 75.4 [pix/deg], Lpeak=200, Lblack=0.5979 [cd/m^2], (standard_4k)
 ...
-[Parsed_libcvvdp_0 @ ...] ColorVideoVDP JOD: 7.918689 (50 frames)
+[Parsed_cvvdp_0 @ ...] ColorVideoVDP JOD: 7.918689 (50 frames)
 ```
 
 The filter isn't part of FFmpeg yet. Until it is, FFmpeg has to be built from source with it,
@@ -16,7 +16,7 @@ as below.
 
 ## How it fits together
 
-The filter, `vf_libcvvdp.c`, only connects FFmpeg to this project's library. It turns FFmpeg's
+The filter, `vf_cvvdp.c`, only connects FFmpeg to this project's library. It turns FFmpeg's
 frames into the library's frames and calls the C API in [`include/cvvdp.h`](../include/cvvdp.h).
 The metric itself, with its Halide pipelines and parameter files, stays in the library. So:
 
@@ -26,10 +26,14 @@ The metric itself, with its Halide pipelines and parameter files, stays in the l
    filter against it.
 3. When `ffmpeg` runs, it loads the installed library, which does the work on the CPU or a GPU.
 
+The filter is called `cvvdp`, and the library it uses, and so the `configure` option, `libcvvdp`.
+That's how most of FFmpeg's filters that use an outside library are named: `zscale` is turned on
+with `--enable-libzimg`, `rubberband` with `--enable-librubberband`.
+
 | File | What it is |
 |---|---|
-| `vf_libcvvdp.c` | the filter. It goes into FFmpeg's `libavfilter/` folder. |
-| `libcvvdp.texi` | the filter's documentation, a section of FFmpeg's `doc/filters.texi` |
+| `vf_cvvdp.c` | the filter. It goes into FFmpeg's `libavfilter/` folder. |
+| `cvvdp.texi` | the filter's documentation, a section of FFmpeg's `doc/filters.texi` |
 | `apply.py` | adds the filter and its documentation to an FFmpeg source folder, for building it before it is part of FFmpeg, and for making the patch to submit |
 
 ## Building FFmpeg with the filter (Linux and macOS)
@@ -57,17 +61,17 @@ git clone --depth 1 --branch n8.1.4 https://github.com/FFmpeg/FFmpeg.git
 python3 ffmpeg_integration/apply.py FFmpeg
 ```
 
-`apply.py` copies `vf_libcvvdp.c` into `FFmpeg/libavfilter/`. It also adds the filter, in
+`apply.py` copies `vf_cvvdp.c` into `FFmpeg/libavfilter/`. It also adds the filter, in
 alphabetical order, to FFmpeg's:
 
 - `configure`: the `--enable-libcvvdp` option, and a check that `pkg-config` finds
   `cvvdp >= 0.1.0`;
 - `libavfilter/allfilters.c`: the filter's registration;
-- `libavfilter/Makefile`: building `vf_libcvvdp.o`;
-- `doc/filters.texi`: the documentation from `libcvvdp.texi`, before `libplacebo`'s;
+- `libavfilter/Makefile`: building `vf_cvvdp.o`;
+- `doc/filters.texi`: the documentation from `cvvdp.texi`, in alphabetical order among the video filters;
 - `Changelog`: a line for the next version.
 
-Running it again changes nothing, except that it copies `vf_libcvvdp.c` again, so after you change
+Running it again changes nothing, except that it copies `vf_cvvdp.c` again, so after you change
 the filter, run it again to copy the new version. (To update the documentation, start from a clean
 FFmpeg folder: `git checkout -- .` there.)
 
@@ -77,7 +81,7 @@ FFmpeg folder: `git checkout -- .` there.)
 cd FFmpeg
 PKG_CONFIG_PATH=/usr/local/lib/pkgconfig ./configure --enable-libcvvdp --disable-doc
 make -j$(nproc)         # macOS: make -j$(sysctl -n hw.ncpu)
-./ffmpeg -hide_banner -h filter=libcvvdp
+./ffmpeg -hide_banner -h filter=cvvdp
 ```
 
 The last line lists the filter's options; if it says the filter is unknown, `configure` didn't
@@ -99,7 +103,7 @@ test video through unchanged, so it is usually followed by `-f null -`. At the e
 JOD:
 
 ```bash
-ffmpeg -i test.mp4 -i ref.mp4 -lavfi "[0:v][1:v]libcvvdp" -f null -
+ffmpeg -i test.mp4 -i ref.mp4 -lavfi "[0:v][1:v]cvvdp" -f null -
 ```
 
 | Option | Default | What it does |
@@ -110,19 +114,19 @@ ffmpeg -i test.mp4 -i ref.mp4 -lavfi "[0:v][1:v]libcvvdp" -f null -
 | `config_paths` | none | files and folders to look for display and parameter files in, separated by `\|` |
 | `log_path` | none | a CSV file for each frame's quality (`frame,q` lines) and the JOD (a last `jod,…` line) |
 
-Options go after `libcvvdp=`, separated by `:`:
+Options go after `cvvdp=`, separated by `:`:
 
 ```bash
 ffmpeg -i test.mp4 -i ref.mp4 \
-    -lavfi "[0:v][1:v]libcvvdp=version=0.6.0:display=standard_hdr_pq:device=cuda:log_path=frames.csv" -f null -
+    -lavfi "[0:v][1:v]cvvdp=version=0.6.0:display=standard_hdr_pq:device=cuda:log_path=frames.csv" -f null -
 ```
 
 **What the inputs can be.** Both inputs must have the same size and frame rate:
 
 - **Different sizes** are refused. Scale one input first, e.g.
-  `"[0:v]scale=1920:1080[t];[t][1:v]libcvvdp"`.
+  `"[0:v]scale=1920:1080[t];[t][1:v]cvvdp"`.
 - **Different frame rates** are refused. Use FFmpeg's `fps` filter on both, e.g.
-  `"[0:v]fps=30[t];[1:v]fps=30[r];[t][r]libcvvdp"`.
+  `"[0:v]fps=30[t];[1:v]fps=30[r];[t][r]cvvdp"`.
 
 The formats it reads directly are:
 
@@ -152,13 +156,13 @@ are only known at the end too, so they go to `log_path`, not to each frame's met
 - **Not yet tested:** building it on macOS, and the version of the filter that reads full-range
   and BT.601 inputs. The earlier version, which refused them, was tested.
 - **Next:** submitting the filter to FFmpeg, as `libvmaf` was. The patch is what `apply.py` does
-  to a clean FFmpeg `master`: `vf_libcvvdp.c`, the lines in `configure`, `allfilters.c` and the
+  to a clean FFmpeg `master`: `vf_cvvdp.c`, the lines in `configure`, `allfilters.c` and the
   `Makefile`, the documentation and the Changelog line. Once FFmpeg has it, `apply.py` is no
   longer needed; `--enable-libcvvdp` works in any FFmpeg source.
 
 ## Licence
 
-`vf_libcvvdp.c` is under FFmpeg's licence, the LGPL 2.1 or later (see its header), because it is
+`vf_cvvdp.c` is under FFmpeg's licence, the LGPL 2.1 or later (see its header), because it is
 written to become part of FFmpeg. The rest of this project, including the library it calls, is
 under the MIT licence in [`LICENSE`](../LICENSE). An FFmpeg built with `--enable-libcvvdp` stays
 LGPL, unless other `configure` options such as `--enable-gpl` change that.
