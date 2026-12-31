@@ -63,6 +63,17 @@ desktops and laptops, and measured no faster), and M1 on macOS.
   use Homebrew's libraries, which are built for the newest macOS only and whose FFmpeg is GPL.
   The script stops if the package uses a library that isn't in it or part of macOS, or if any
   file needs a macOS newer than 13. The wheel is in `dist/`.
+- **No-Python downloads**: always make them too, from the wheels, once all the wheels are in
+  `dist/` (on any system):
+  ```
+  python packaging/make_downloads.py
+  ```
+  It makes `cvvdp-halide-<version>-windows-x64.zip`, `-linux-x86_64.tar.gz` and
+  `-macos-arm64.tar.gz` in `dist/`: each wheel's program, library, JSON files, libraries and
+  licences, plus `cvvdp.h` and `LICENSE`, without the Python files. They go on the GitHub
+  release for the version's tag (Releases → Draft a new release → choose the tag → attach the
+  three files), not on PyPI. Test each by unpacking it and running `cvvdp-halide --version` and
+  a video from that folder, with no Python on the `PATH`.
 - Check the content of the packages: `python -m zipfile -l dist/<wheel>`. Each has the
   program, the library, the four JSON files, the Python files and the `LICENSE.*` files.
 - Check the package metadata (e.g., whether the description will render on the PyPI page):

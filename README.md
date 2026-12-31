@@ -76,11 +76,14 @@ cvvdp-halide -t test.mp4 -r ref.mp4
 To have only the commands, kept apart from your other Python packages, use
 `pipx install` (or `uv tool install`) with the same arguments.
 
-**Without Python (a download, Windows and Linux).** A zip (Windows) or .tar.gz (Linux) with the `cvvdp-halide`
-program, the library (`cvvdp.dll` or `libcvvdp.so`), its header `cvvdp.h` for C and C++
-programs, and the parameter and display files. Unpack it anywhere and run `cvvdp-halide` from
+**Without Python (a download).** A zip (Windows) or .tar.gz (Linux, macOS), on the
+[GitHub release](https://github.com/gfxdisp/ColorVideoVDP-halide/releases) page, with the
+`cvvdp-halide` program, the library (`cvvdp.dll`, `libcvvdp.so` or `libcvvdp.dylib`), its header
+`cvvdp.h` for C and C++ programs, and the parameter and display files. Unpack it anywhere and run `cvvdp-halide` from
 that folder; nothing else needs installing. Everything but the Python interface and the
-distogram plots (`--distogram` still saves the distogram data).
+distogram plots (`--distogram` still saves the distogram data). On macOS, the program isn't
+signed with an Apple developer certificate, so macOS blocks it until it's allowed once: run
+`xattr -dr com.apple.quarantine cvvdp-halide-<version>-macos-arm64` on the unpacked folder.
 
 Both include an LGPL build of FFmpeg, used by the program to read video files; its licence is
 in the package as `LICENSE.ffmpeg`.
