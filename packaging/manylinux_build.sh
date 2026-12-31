@@ -45,9 +45,17 @@ python -m venv .venv && .venv/bin/pip install -q -r requirements.txt
 export PKG_CONFIG_PATH=/opt/ffmpeg/lib/pkgconfig:$D/lib64/pkgconfig:$D/lib/pkgconfig
 export CMAKE_PREFIX_PATH=$D
 export LD_LIBRARY_PATH=/opt/ffmpeg/lib:$D/lib64:$D/lib
-cmake --preset linux -DCVVDP_CUDA=ON -DCVVDP_VULKAN=ON -DCVVDP_OPENCL=ON -DCVVDP_HEATMAP=ON > /tmp/configure.log
+# A fixed CPU level, AVX2 (every x86-64 CPU from about 2013 on), not the
+# build machine's: otherwise a build on a server with AVX-512 crashes on most
+# desktops and laptops. AVX-512 was measured to give no speed-up here.
+cmake --preset linux -DCVVDP_CUDA=ON -DCVVDP_VULKAN=ON -DCVVDP_OPENCL=ON -DCVVDP_HEATMAP=ON \
+      -DHalide_TARGET=x86-64-linux-avx-avx2-f16c-fma-sse41 > /tmp/configure.log
 cmake --build --preset linux-release --parallel $J > /tmp/build.log 2>&1 || { tail -30 /tmp/build.log; exit 1; }
 echo "compiler warnings: $(grep -c 'warning:' /tmp/build.log || true)"
+# No AVX-512 instructions (they use the %zmm registers) anywhere in the library.
+zmm=$(objdump -d build-linux/libcvvdp.so | grep -c '%zmm' || true)
+echo "AVX-512 instructions: $zmm"
+[ "$zmm" = 0 ] || { echo "the library needs AVX-512: check Halide_TARGET"; exit 1; }
 cmake --install build-linux --prefix /tmp/inst > /dev/null
 build-linux/cvvdp-halide -t images/blurry_parrot.png -r images/parrot.jpg | grep JOD   # 9.799390
 

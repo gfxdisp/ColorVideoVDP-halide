@@ -241,8 +241,10 @@ if (CVVDP_AUTOSCHEDULE)
 endif ()
 
 # One Halide runtime shared by all the pipelines, with whatever the
-# pipelines need: the profiler, each GPU API's device interface.
-set(runtime_target host)
+# pipelines need: the profiler, each GPU API's device interface. For the same
+# CPU as the pipelines: Halide_TARGET (default: this machine's CPU), e.g. a
+# fixed x86-64-linux-avx-avx2-f16c-fma-sse41 for wheels that run anywhere.
+set(runtime_target ${Halide_TARGET})
 set(frame_features "")
 if (CVVDP_PROFILE)
   string(APPEND runtime_target "-profile")
