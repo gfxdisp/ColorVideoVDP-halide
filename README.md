@@ -57,22 +57,26 @@ repository); more machines' plots are in [`timing/plots/`](timing/plots/).*
 
 ## Installing without building
 
-Ready-built Windows (x64) and Linux (x86-64, glibc 2.38 or newer, e.g. Ubuntu 24.04) versions,
-with CUDA, Vulkan, OpenCL and heatmaps, come in two forms. For now they are test releases, on
-TestPyPI as `cvvdp-halide-test`.
+Ready-built versions, all with heatmaps, are available for:
+- **Windows** (x64), with CUDA, Vulkan and OpenCL;
+- **Linux** (x86-64 with AVX2, glibc 2.28 or newer, e.g. Ubuntu 20.04 on, RHEL 8 on), with CUDA,
+  Vulkan and OpenCL;
+- **macOS 13 or newer on Apple Silicon** (M1 on), with Metal.
+
+For now they are test releases, on TestPyPI.
 
 **With Python (pip).** The `cvvdp-halide` program, the library and its Python interface, and
 distogram plots (`cvvdp-plot-distogram`); pip also installs matplotlib for the plots:
 
 ```bash
-pip install -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ cvvdp-halide-test
+pip install -i https://test.pypi.org/simple/ --extra-index-url https://pypi.org/simple/ cvvdp-halide==0.6.0
 cvvdp-halide -t test.mp4 -r ref.mp4
 ```
 
 To have only the commands, kept apart from your other Python packages, use
 `pipx install` (or `uv tool install`) with the same arguments.
 
-**Without Python (a download).** A zip (Windows) or .tar.gz (Linux) with the `cvvdp-halide`
+**Without Python (a download, Windows and Linux).** A zip (Windows) or .tar.gz (Linux) with the `cvvdp-halide`
 program, the library (`cvvdp.dll` or `libcvvdp.so`), its header `cvvdp.h` for C and C++
 programs, and the parameter and display files. Unpack it anywhere and run `cvvdp-halide` from
 that folder; nothing else needs installing. Everything but the Python interface and the

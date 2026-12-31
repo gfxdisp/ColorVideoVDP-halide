@@ -10,8 +10,11 @@ that system:
 |---|---|---|
 | `cvvdp_halide-<version>-py3-none-win_amd64.whl` | Windows | [`packaging/build_windows_wheel.py`](packaging/build_windows_wheel.py) |
 | `cvvdp_halide-<version>-py3-none-manylinux_2_28_x86_64.whl` | Linux with Docker | [`packaging/build_linux_wheel.sh`](packaging/build_linux_wheel.sh) |
+| `cvvdp_halide-<version>-py3-none-macosx_13_0_arm64.whl` | Mac with Apple Silicon | [`packaging/build_macos_wheel.sh`](packaging/build_macos_wheel.sh) |
 
-There is no macOS wheel yet; Mac users build from source (README.md).
+Each wheel is built for a fixed CPU level that all machines of its kind have, not for the build
+machine's CPU: AVX2 on Linux (x86-64 CPUs from 2013 on; a wheel with AVX-512 would crash on most
+desktops and laptops, and measured no faster), and M1 on macOS.
 
 ### Prerequisites
 - Install: `python -m pip install --upgrade build wheel twine`
@@ -19,15 +22,18 @@ There is no macOS wheel yet; Mac users build from source (README.md).
   account) for testing. Create an API token on each.
 - For the Linux wheel: a Linux machine with Docker (e.g. a Lambda instance); no GPU needed to
   build, one is needed to test CUDA.
+- For the macOS wheel: a Mac with Apple Silicon, with the Xcode command-line tools
+  (`xcode-select --install`), and CMake, pkg-config and Python 3.12 (e.g. from Homebrew:
+  `brew install cmake pkg-config python@3.12`).
 
 ### Publish release
 - Summarize the changes in the [changelog](ChangeLog.md).
 - Increment the version number in [`include/cvvdp.h`](include/cvvdp.h) (`CVVDP_VERSION_MAJOR`,
   `_MINOR`, `_PATCH`), [`python/cvvdp_halide/_version.py`](python/cvvdp_halide/_version.py) and the
-  changelog. CMake and the pip package read it from there; CMake stops if the two files differ. If the C API changed in
-  a way the FFmpeg filter depends on, also the minimum in
+  changelog. CMake and the pip package read it from there; CMake stops if the two files differ.
+  If the C API changed in a way the FFmpeg filter depends on, also the minimum in
   [`ffmpeg_integration/apply.py`](ffmpeg_integration/apply.py) (`cvvdp >= x.y.z`).
-- Commit and push, then build both wheels from that commit. `git status` must show no changes
+- Commit and push, then build the wheels from that commit. `git status` must show no changes
   or untracked files in `python/`, `src/`, `include/`, `data/` and `packaging/`, or they end up
   in the package.
 - **Windows wheel**: a full build (CUDA, Vulkan, OpenCL and heatmaps), as in README.md, then:
@@ -44,9 +50,19 @@ There is no macOS wheel yet; Mac users build from source (README.md).
   git clone https://github.com/gfxdisp/ColorVideoVDP-halide.git && cd ColorVideoVDP-halide
   bash packaging/build_linux_wheel.sh
   ```
-  The wheel is in `dist/`. The script stops if the wheel would need a glibc
-  newer than 2.28. Copy the wheel to the computer you upload from (`scp`): a cloud machine's
-  files are gone when it stops, and the PyPI token should stay off it.
+  The wheel is in `dist/`. The script stops if the wheel would need a glibc newer than 2.28,
+  or if the library has AVX-512 instructions. Copy the wheel to the computer you upload from
+  (`scp`): a cloud machine's files are gone when it stops, and the PyPI token should stay off it.
+- **macOS wheel**: on the Mac, from a clone of the repository:
+  ```
+  bash packaging/build_macos_wheel.sh
+  ```
+  It builds everything in `build-macos-wheel/` and installs nothing outside it: libpng,
+  libjpeg-turbo, Imath and OpenEXR (static) and an LGPL FFmpeg (shared), all from source for
+  macOS 13, then our build (Metal and heatmaps), and bundles FFmpeg into the package. It doesn't
+  use Homebrew's libraries, which are built for the newest macOS only and whose FFmpeg is GPL.
+  The script stops if the package uses a library that isn't in it or part of macOS, or if any
+  file needs a macOS newer than 13. The wheel is in `dist/`.
 - Check the content of the packages: `python -m zipfile -l dist/<wheel>`. Each has the
   program, the library, the four JSON files, the Python files and the `LICENSE.*` files.
 - Check the package metadata (e.g., whether the description will render on the PyPI page):
@@ -76,9 +92,9 @@ cvvdp-halide -t <test video> -r <reference video> --device cuda --heatmap raw --
 cvvdp-plot-distogram <test video name>_distogram.json
 ```
 - The first command must print a path inside the venv (`site-packages`), not the repository,
-  and list the GPUs (e.g. `cpu cuda:0 vulkan opencl:0`).
+  and list the GPUs (e.g. `cpu cuda:0 vulkan opencl:0`; on a Mac `cpu metal`).
 - `cvvdp-halide --version` must print the version being released.
-- The program must exit cleanly after the last JOD (check `echo $?` is 0 on Linux).
+- The program must exit cleanly after the last JOD (check `echo $?` is 0 on Linux and macOS).
 - On Linux, test on a new system (e.g. Ubuntu 24.04) and on an old one. The build container is
   an old one (glibc 2.28), and can use the GPU:
   ```
@@ -99,7 +115,7 @@ resolution.
   ```
   Always give the version (`==<version>`): without it, pip falls back to any older version
   whose wheel fits the system, without saying so.
-- Run the same checks as in step 1, on Windows and Linux.
+- Run the same checks as in step 1, on Windows, Linux and macOS.
 - A version number can be uploaded only once (to TestPyPI and to PyPI), but more wheels can be
   added to an uploaded version (e.g. the Linux one after the Windows one). If you need to fix
   something after uploading to TestPyPI, use pre-release numbers for testing (e.g. `0.6.0rc1`,
